@@ -156,3 +156,24 @@ def test_claude_cli_recreates_workdir_if_removed(tmp_path, monkeypatch):
     assert seen_cwd and os.path.isdir(seen_cwd[0])
     shutil.rmtree(cli.workdir, ignore_errors=True)
 
+
+def test_checkin_cycle_gaps_uses_indexed_equity_history():
+    import importlib.util
+    from pathlib import Path
+
+    spec = importlib.util.spec_from_file_location("checkin_mod", Path(__file__).resolve().parents[1] / "scripts" / "checkin.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    ledger = Ledger(":memory:")
+    for ts in (1000, 1300, 1600, 3700):
+        ledger.insert("equity_history", {"mode": "live", "ts": ts, "cash": 70.0, "positions_value": 0.0, "equity": 70.0})
+    ledger.insert("equity_history", {"mode": "demo", "ts": 2500, "cash": 100.0, "positions_value": 0.0, "equity": 100.0})
+
+    gaps = mod.cycle_gaps(ledger, "live", since=1000, now=4000)
+    assert gaps == [300, 300, 2100, 300]
+    plan = " ".join(str(r[-1]) for r in ledger.query(
+        "EXPLAIN QUERY PLAN SELECT ts FROM equity_history WHERE mode=? AND ts>? ORDER BY ts", ["live", 1000]))
+    assert "SEARCH equity_history USING PRIMARY KEY" in plan
+
+
