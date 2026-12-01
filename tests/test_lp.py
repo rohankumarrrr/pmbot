@@ -673,3 +673,31 @@ def test_one_tick_move_dropping_share_to_zero_requotes_immediately():
     # Requotes immediately in the same step at 0.07 without waiting enter_after_cycles=4 again.
     assert provider.place({"T-1": prog}, {"T-1": q1}, {"T-1": (yes1, no)}, 0.0) >= 1
     assert ("yes", 0.07) in [(o["side"], o["price"]) for o in provider.my_orders()]
+
+
+def test_skip_held_markets_blocks_reentry_while_allowing_closing_offers():
+    """With skip_held_markets on, holding inventory blocks opening bids and pulls any leftover opening quote,
+    while still allowing a closing offer on the opposite side."""
+    provider, ledger = sticky_provider(fill_prob_day=0.0, offer_out_positions=True, skip_held_markets=True)
+    programs, quotes, books = {"T-1": program(reward_day=400.0)}, {"T-1": quote()}, {"T-1": (YES, NO)}
+    assert provider.place(programs, quotes, books, 0.0) == 2
+
+    # Simulate a partial/prior fill leaving 20 YES held on T-1.
+    ledger.insert("decisions", {"id": "d-fill", "kind": "lp_quote", "ticker": "T-1", "event_ticker": "E-1",
+                                "cluster": "E-1", "created_ts": 1, "mode": "shadow", "strategy": "lp",
+                                "side": "yes", "limit_price": 0.39, "contracts": 20, "action": "order"})
+    ledger.insert("orders", {"client_order_id": "o-fill", "decision_id": "d-fill", "ticker": "T-1", "side": "yes",
+                             "price": 0.39, "contracts": 20, "mode": "shadow", "status": "filled", "created_ts": 1})
+    ledger.insert("fills", {"client_order_id": "o-fill", "ticker": "T-1", "side": "yes",
+                            "price": 0.39, "contracts": 20, "fee": 0.0, "ts": 1})
+
+    # Prune pulls both existing opening lp_quote orders with reason `position_held`.
+    assert provider.prune(provider.my_orders(), programs, quotes, books, 0.0) == 2
+    assert provider.cancel_reasons["position_held"] == 2
+
+    # Place emits ONLY the closing NO offer for 20 contracts, and never re-enters an opening YES bid.
+    assert provider.place(programs, quotes, books, 0.0) == 1
+    assert [(o["kind"], o["side"], o["remaining"]) for o in provider.my_orders()] == [("lp_close", "no", 20)]
+
+    # Subsequent prune keeps the closing offer resting.
+    assert provider.prune(provider.my_orders(), programs, quotes, books, 0.0) == 0

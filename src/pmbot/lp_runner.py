@@ -175,6 +175,9 @@ class LiquidityProvider:
                 why = {"ref": side.ref, "best": levels[0][0] if levels else None}
                 if o["price"] < self.c.get("min_bid_price", 0) - 1e-9 and not closing:
                     reason = "bid_too_cheap"
+                elif not closing and self.c.get("skip_held_markets") and (
+                        held.get((o["ticker"], "yes"), 0) > 0 or held.get((o["ticker"], "no"), 0) > 0):
+                    reason = "position_held"
                 elif not side.qualifies:
                     reason = "side_below_target"
                 elif other and o["price"] + other[0][0] >= 1.0 - 1e-9:

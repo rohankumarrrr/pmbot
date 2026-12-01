@@ -340,6 +340,8 @@ def rank(programs: dict[str, Program], quotes: dict[str, Quote], books: dict[str
             if have >= 1:
                 out.append(closing_quote(sq, have, prog, q, book))
                 continue
+            if lp.get("skip_held_markets") and (held.get((ticker, "yes"), 0) > 0 or held.get((ticker, "no"), 0) > 0):
+                continue        # already hold a position here: do not average down into adverse selection
             if sq.price < lp.get("min_bid_price", 0) - 1e-9:
                 continue        # a bid this cheap is only ever filled by someone unloading a nearly worthless contract
             # Size down expensive sides so no single quote risks more than the per-quote cap.
