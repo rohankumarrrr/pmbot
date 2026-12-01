@@ -313,17 +313,17 @@ def test_estimated_rewards_are_split_by_whether_the_program_would_pay():
 def test_live_quotes_use_the_whole_per_quote_cap_on_cheap_contracts():
     """A program pays nothing under $1, so at live size a quote should put its full cap ($10) to work."""
     now = 1_000_000
-    too_cheap = quote(yes_bid=0.02, yes_ask=0.05, last_price=0.03, previous_price=0.03)
-    books_2c = {"T-1": ([(0.02, 600), (0.01, 900)], [(0.95, 400), (0.94, 900)])}
+    too_cheap = quote(yes_bid=0.14, yes_ask=0.17, last_price=0.15, previous_price=0.15)
+    books_14c = {"T-1": ([(0.14, 600), (0.13, 900)], [(0.83, 400), (0.82, 900)])}
     live, paper = config.load("config/live.yaml").lp, config.load("config/settings.yaml").lp
-    assert not [s for s in lp.rank({"T-1": program()}, {"T-1": too_cheap}, books_2c, live, 100.0, now) if s.side == "yes"]
+    assert not [s for s in lp.rank({"T-1": program()}, {"T-1": too_cheap}, books_14c, live, 100.0, now) if s.side == "yes"]
 
-    cheap = quote(yes_bid=0.04, yes_ask=0.06, last_price=0.05, previous_price=0.05)
-    books = {"T-1": ([(0.04, 600), (0.03, 900)], [(0.94, 400), (0.93, 900)])}
+    cheap = quote(yes_bid=0.16, yes_ask=0.19, last_price=0.17, previous_price=0.17)
+    books = {"T-1": ([(0.16, 600), (0.15, 900)], [(0.81, 400), (0.80, 900)])}
     [yes] = [s for s in lp.rank({"T-1": program()}, {"T-1": cheap}, books, live, 100.0, now) if s.side == "yes"]
-    assert (yes.contracts, yes.at_risk) == (250, pytest.approx(10.0))         # full $10 cap on 4c
+    assert (yes.contracts, yes.at_risk) == (62, pytest.approx(9.92))          # full $10 cap on 16c
     [small] = [s for s in lp.rank({"T-1": program()}, {"T-1": cheap}, books, paper, 100.0, now) if s.side == "yes"]
-    assert small.contracts == 50 and yes.reward_day > 3 * small.reward_day    # the larger quote earns its program's dollar sooner
+    assert small.contracts == 50 and yes.reward_day > small.reward_day        # the larger quote earns its program's dollar sooner
 
     dearer = quote(yes_bid=0.18, yes_ask=0.22, last_price=0.20, previous_price=0.20)
     books = {"T-1": ([(0.18, 600), (0.17, 900)], [(0.78, 400), (0.77, 900)])}

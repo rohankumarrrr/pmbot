@@ -21,7 +21,7 @@ lp:
   max_quotes: 30
   offer_out_positions: false      # kept off on live until demo verifies closing-offer margin > cash balance
   enter_after_cycles: 4           # promoted from twin (Exp 4): avoid one-cycle book spikes
-  min_bid_price: 0.03             # promoted from twin (Exp 3): skip 1c-2c toxic longshots
+  min_bid_price: 0.15             # promoted from twin (Exp 10): skip <15c longshots (-74% to -91% return on live/twin)
   keep_committed_while_accrued: true  # promoted from twin (Exp 7): avoid forfeiting <$1 accrued rewards
   fill_prob_day: 0.18             # promoted from twin (Exp 6): calibrated daily fill rate
   fill_return:                    # <15c kept at -0.45 (live's stricter bar / twin Exp 9); 15-85c calibrated from Exp 6
