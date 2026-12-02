@@ -243,7 +243,15 @@ def market_reasons(prog: Program, q: Quote, lp, now: float, committed: bool = Fa
 MIN_PAYOUT = 1.0     # Kalshi issues no payout under $1 for a program's period
 
 
-def worth_staying(accrued: float, net_yield_day: float, at_risk: float, days_left: float, lp) -> bool:
+def days_to_payout(program_accrued: float, program_rate_day: float) -> float | None:
+    """Days until a program earning `program_rate_day` reaches $1, or None if it is earning nothing."""
+    if program_rate_day <= 0:
+        return None
+    return max(MIN_PAYOUT - program_accrued, 0.0) / program_rate_day
+
+
+def worth_staying(accrued: float, net_yield_day: float, at_risk: float, days_left: float, lp,
+                  to_payout: float | None = None) -> bool:
     """Whether to keep quoting a program where the reward no longer covers the expected fill cost.
 
     What is already earned there is lost if the bot leaves before the program reaches $1. So with
@@ -251,9 +259,14 @@ def worth_staying(accrued: float, net_yield_day: float, at_risk: float, days_lef
     of the period (a negative net yield, on the dollars at risk, for the days left) is smaller than what
     leaving would forfeit. Once the program is past $1 nothing is forfeited, and the plain rule applies.
     The caller checks separately that the program can still reach $1.
+
+    With `lp.stay_until_payout` on, the loss is counted only for the days the program needs to reach $1,
+    since the quote is free to leave from then on.
     """
     if not lp.get("keep_committed_while_accrued") or not 0 < accrued < MIN_PAYOUT:
         return False
+    if lp.get("stay_until_payout") and to_payout is not None:
+        days_left = min(days_left, to_payout)
     return net_yield_day * at_risk * days_left + accrued >= 0
 
 
@@ -306,7 +319,8 @@ def worth_quoting(sq: SideQuote, prog: Program, lp, now: float, accrued: float, 
     if accrued + sq.reward_day * days_left < floor:
         return False
     net = sq.net_yield_day(lp)
-    return net >= lp.min_yield_day or (committed and worth_staying(accrued, net, sq.at_risk, days_left, lp))
+    return net >= lp.min_yield_day or (committed and worth_staying(
+        accrued, net, sq.at_risk, days_left, lp, days_to_payout(accrued, sq.reward_day)))
 
 
 def family(ticker: str, lp) -> str:

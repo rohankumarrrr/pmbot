@@ -70,6 +70,7 @@ lp:   # liquidity provision in markets that pay Kalshi liquidity rewards
   offer_out_positions: false   # true: rest an offer on each filled position (a bid on the other side for the contracts held). Not for live until the exchange's handling of an offsetting order is checked on demo.
   skip_held_markets: false     # true: do not place or keep opening bids on markets where a position is already held (closing offers still rest)
   keep_committed_while_accrued: false   # true: do not leave a program on yield while that would forfeit more than staying is expected to cost
+  stay_until_payout: false     # true: with the line above, count the cost of staying only until the program reaches $1, not to the end of its period
   exclude_categories: [Sports, Crypto, Mentions]
   exclude_families: []          # ticker prefixes switched off by hand, e.g. [KXAAAGAS]; `pmbot pause KXAAAGAS` adds one while the bot runs
   min_bid_price: 0.0            # dollars; bids below this are not placed and are pulled. Paper, 5 days: 12 fills at 1c-2c cost $8.50, worth $2.00, against $3.84 of estimated rewards

@@ -200,7 +200,8 @@ class LiquidityProvider:
                         why.update(share=round(share, 4), gross_yield_day=round(gross, 4), net_yield_day=round(net, 4),
                                    banked=round(self.earned.get(o["ticker"], 0.0), 4), days_left=round(days_left, 2),
                                    program_rate_day=round(rate.get(o["ticker"], 0.0), 4))
-                        if net < 0 and not lp.worth_staying(banked, net, o["price"] * o["remaining"], days_left, self.c):
+                        to_payout = lp.days_to_payout(self.earned.get(o["ticker"], 0.0), rate.get(o["ticker"], 0.0))
+                        if net < 0 and not lp.worth_staying(banked, net, o["price"] * o["remaining"], days_left, self.c, to_payout):
                             reason = "yield_below_fill_cost"     # the pool got crowded, or the ranking rules changed
                         elif self.earned.get(o["ticker"], 0.0) + rate.get(o["ticker"], 0.0) * days_left < lp.MIN_PAYOUT:
                             reason = "cannot_reach_payout"       # resting here takes fill risk for a reward that will not be paid

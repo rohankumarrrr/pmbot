@@ -446,6 +446,31 @@ def test_a_program_with_rewards_banked_is_not_left_just_because_yield_dipped():
     assert off.cancel_reasons["yield_below_fill_cost"] >= 1
 
 
+def test_a_quote_stays_only_as_long_as_the_program_needs_to_reach_its_payout():
+    """The twin left $0.88 in a program earning 20c a day: six tenths of a day short of $1, with three days left."""
+    quotes, books = {"T-1": quote()}, {"T-1": (YES, NO)}
+    long = {"T-1": program(reward_day=15.0, end_ts=6 * 86400)}
+
+    def pulled_on_yield(**settings):
+        provider, _ = sticky_provider(keep_committed_while_accrued=True, **settings)
+        assert provider.place({"T-1": program()}, quotes, books, 0.0) == 2
+        provider.earned = {"T-1": 0.90}
+        provider.prune(provider.my_orders(), long, quotes, books, 0.0)
+        return provider.cancel_reasons["yield_below_fill_cost"]
+
+    assert pulled_on_yield() == 1                            # six days of fill risk cost more than the 45c a side at stake
+    assert pulled_on_yield(stay_until_payout=True) == 0      # but the program is at $1 within hours
+
+    until_payout = sticky_provider(keep_committed_while_accrued=True, stay_until_payout=True)[0].c
+    to_the_end = sticky_provider(keep_committed_while_accrued=True)[0].c
+    net, at_risk, days_left, banked, rate_day = -0.06, 9.0, 3.0, 0.88, 0.20
+    days = lp.days_to_payout(banked, rate_day)
+    assert round(days, 2) == 0.60
+    assert lp.worth_staying(banked, net, at_risk, days_left, until_payout, days) is True
+    assert lp.worth_staying(banked, net, at_risk, days_left, to_the_end, days) is False
+    assert lp.days_to_payout(banked, 0.0) is None                                       # earning nothing, it never gets there
+
+
 def test_a_quote_the_risk_limits_cut_down_is_placed_only_if_the_part_still_earns_its_payout():
     """The twin placed 1-contract orders beside a full position, pulled them minutes later and placed them again."""
     quotes, books, now = {"T-1": quote()}, {"T-1": (YES, NO)}, 1_000_000.0
