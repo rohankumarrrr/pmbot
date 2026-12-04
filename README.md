@@ -2,16 +2,17 @@
 
 An experiment: can an automated agent make money on [Kalshi](https://kalshi.com) prediction markets after fees? This is the harness that tests it, with go/no-go thresholds fixed before any result came in.
 
-**Status (2026-11-17):** paper trading and Kalshi's demo exchange only. No real money has been traded and nothing here has been shown to be profitable. This is not financial advice.
+**Status (2026-12-04):** Two 7-day small real-money tests (`$100` subaccount) verified Kalshi Liquidity Incentive Program payouts (100% match to order-book estimates within 1¢, paid as withdrawable USD cash) while exposing that 5-minute REST polling and `<15¢` quotes bleed to adverse selection. Live is halted while the real-time Binary SBE WebSocket stack (`kalshi.predictions.sbe.v1`) and four quantitative engines run in shadow mode. Nothing here is financial advice.
 
 ## What it does
 
-Two strategies share one risk manager and one ledger:
+Five strategy modules share one risk discipline and Kalshi client layer:
 
-1. **Liquidity rewards (`lp`).** Kalshi pays a daily reward pool to orders resting near the top of the book in several thousand markets. The bot scores live books by the program's rules and rests the quotes with the most reward per dollar at risk, net of what filled orders at that price have historically lost.
-2. **Forecast blend (`llm_blend`).** Claude researches an event, a five-model ensemble gives a probability without seeing the price, and the result is blended with a bias-corrected market price. The bot posts a maker order only when the blended edge clears fees and the ensemble's own disagreement.
-
-A price-only baseline is logged for every eligible market, so the forecaster has a free benchmark to beat.
+1. **Liquidity rewards (`lp` + `sbe_shield`).** Kalshi pays a daily reward pool (`~$158,000/day` across `~8,500` markets as of Dec 2026) to orders resting near the top of the book. `lp` scores live books by the program's rules; `sbe_shield` upgrades quoting from 5-minute REST polling to sub-second Binary SBE WebSocket protection (queue-drain cancel, sweep-print pull, cross-family contagion pull, instant `share == 0` re-anchoring, and zero-margin closing offers on fills).
+2. **Cross-category Combo / Parlay RFQ Maker (`engines/rfq_pricer.py`).** Decodes Kalshi's SBE `communications` RFQ stream (`RfqCreated`/`RfqDeleted`), filters strictly for independent distinct-event/distinct-game combos, prices exact Poisson-binomial probabilities (`allowed_leg_misses >= 0`), and generates maker-fee-adjusted two-sided RFQ quotes.
+3. **CF Benchmarks 5 Hz Crypto VRP & 60s TWAP Pricer (`engines/crypto_pricer.py`).** Consumes Kalshi's free 5 Hz `cfbenchmarks_value_5hz` settlement oracle (`BRTI`, `ETHUSD_RTI`, `SOLUSD_RTI`), models Student-t binary fair value and final-60s Brownian-bridge TWAP variance collapse, and delta-cancels 0-fee passive quotes when spot moves.
+4. **NOAA / ASOS Weather Ground-Truth Anchor (`engines/weather_anchor.py`).** Maps Kalshi `KXHIGH*` / `KXLOW*` markets to official NWS/ASOS stations (parsing METAR `RMK` remarks in Local Standard Time) to detect hard-bound `dead`/`locked` brackets and stale books.
+5. **Forecast blend (`llm_blend`, paused).** Claude researches an event and blends a 5-model ensemble with a bias-corrected market price; paused after trailing market Brier in early forward scoring.
 
 ## Modes
 
@@ -30,7 +31,7 @@ Needs Python 3.12+ and, for forecasts, the [`claude` CLI](https://claude.com/cla
 ```sh
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-python -m pytest            # 114 tests, no network
+python -m pytest            # 183 tests, no network
 ```
 
 ## Running it
@@ -39,6 +40,8 @@ python -m pytest            # 114 tests, no network
 pmbot cycle                 # one cycle
 pmbot cycle --every 600     # loop, one cycle every 10 minutes
 pmbot cycle --no-forecast   # reward quotes only; no model calls
+pmbot sbe-shadow            # 24/7 Binary SBE multi-engine shadow lab & tape recorder
+pmbot sbe-status            # summary of SBE shadow engines, shield saves, and latency
 pmbot status                # cash, positions, resting orders, halts
 pmbot score                 # forecasts vs the market, and the gate 0 verdict
 pmbot lp                    # reward-strategy report
@@ -85,7 +88,10 @@ Create demo keys at <https://demo.kalshi.co> (Account → API Keys). For live tr
 
 | Path | What it holds |
 |---|---|
-| `src/pmbot/kalshi/` | REST client (signing, throttling, retries) and the fee model |
+| `src/pmbot/kalshi/` | REST client, async V2 executor (`async_exec.py`), Binary SBE v1 codec (`sbe.py`), async WS stream (`ws.py`), and fee model |
+| `src/pmbot/orderbook.py`, `recorder.py` | Integer-scaled L2 orderbook manager with sequence-gap detection and rotating compressed SBE tape recorder |
+| `src/pmbot/sbe_shield.py`, `sbe_shadow.py` | 5-layer real-time toxic-flow shield, exact-second LIP accrual tracker, and 4-engine SBE shadow harness |
+| `src/pmbot/engines/` | Quantitative pricing engines: `rfq_pricer.py`, `crypto_pricer.py`, `weather_anchor.py` |
 | `src/pmbot/catalog.py`, `universe.py` | Market ingestion and the forecast universe filter |
 | `src/pmbot/llm/` | Claude CLI backend and the screen → research → ensemble pipeline |
 | `src/pmbot/blend.py` | Calibration, market blend, edge and Kelly sizing |

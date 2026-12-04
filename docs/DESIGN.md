@@ -63,7 +63,20 @@ A filled quote leaves a position that ties up budget until its market settles, w
 
 Such an order (decision kind `lp_close`) puts nothing new at risk, so the per-quote cap, the budget, the payout floor and the yield rule do not apply to it, and it does not count as dollars at risk. It is cancelled the moment it is larger than the position it closes (`position_gone`), so it can never open a position on the other side.
 
-The setting is off by default and is not for the live bot yet. On paper the pairing is the ledger's own arithmetic. On the exchange an offsetting order has to be sent so that it can only reduce a position, and how Kalshi margins it must be checked on the demo exchange first.
+The setting is off by default on legacy live configs and verified on Kalshi's demo exchange as of 2026-12-04: 820 `lp_close` orders accepted with zero `insufficient_balance` rejections even when combined resting buy notional exceeded total cash balance, confirming Kalshi nets closing offers against held opposing positions at zero incremental cash margin.
+
+## Binary SBE Event Engine & Multi-Engine Shadow Lab
+
+Kalshi's `kalshi.predictions.sbe.v1` WebSocket protocol replaces 300-second REST polling with sub-second binary market data across `external-api-ws`, `user-ws`, and `external-feeds`:
+
+- **Codec & Book (`kalshi/sbe.py`, `orderbook.py`, `kalshi/ws.py`):** Decodes all 24 SBE v1 templates (`1–9`, `16–27`, `32–34`), maintains integer-scaled (centicent / centicontract) L2 books with zero float drift and exchange-clock / `sid`-sequence gap resync via `get_snapshot`.
+- **5-Layer Toxic-Flow Shield (`sbe_shield.py`):** Sub-second protection for LIP quoting — (1) queue-drain cancel when depth ahead drops >60%, (2) sweep-print cancel on aggressive trades hitting within 1 tick, (3) cross-family contagion pull across sibling series tickers with a 60s cooldown, (4) immediate LIP `ref`/zero-share re-anchoring and exact-second `RealtimeAccrualTracker` integration, and (5) instant fill-to-closing-offer triggers.
+- **Async V2 Executor (`kalshi/async_exec.py`):** Persistent `httpx.AsyncClient` supporting single/batch creates, V2 batch cancels, price-omitted lease amends (preserving queue priority), Advanced-tier write token bucket, and hourly order guardrails (which never block cancels or lease amends).
+- **Three Quantitative Pricing Engines (`engines/`):**
+  - `rfq_pricer.py`: Cross-category Combo / Parlay RFQ maker with strict distinct-event and distinct-game correlation filtering, exact Poisson-binomial `allowed_leg_misses` DP, `$0.75` dual-bid validation, and maker-fee-adjusted bid bounds.
+  - `crypto_pricer.py`: Student-t digital option pricer and exact discrete Brownian-bridge final-60s TWAP variance-collapse model driven by `cfbenchmarks_value_5hz`, with analytical delta-cancel thresholds.
+  - `weather_anchor.py`: 24-station NWS/ASOS METAR `RMK` (Local Standard Time) ground-truth engine flagging mathematically `dead`/`locked` `KXHIGH*` brackets and stale quotes.
+- **Shadow Harness & Tape Recorder (`sbe_shadow.py`, `recorder.py`):** Runs all four engines concurrently in read-only shadow mode (`pmbot sbe-shadow`) against live production SBE streams, logging every shield cancel alongside a 300-second unshielded counterfactual ghost order to directly measure avoided adverse selection, while rotating gzipped tape under a strict disk quota.
 
 ## Strategy 2: forecast blend
 

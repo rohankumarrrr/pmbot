@@ -1,0 +1,870 @@
+from __future__ import annotations
+
+import datetime as dt
+import math
+import re
+from dataclasses import dataclass
+from typing import Literal, Sequence
+
+import httpx
+
+from ..kalshi.client import KalshiClient, dollars
+from ..kalshi.fees import fee_per_contract
+from ..lp import Program, load_programs
+from .crypto_pricer import norm_cdf
+
+WeatherMetric = Literal["high", "low", "rain"]
+
+_CLI_CODE_RE = re.compile(r"\(CLI([A-Z]{3})\)")
+_EVENT_DATE_RE = re.compile(r"-(\d{2})([A-Z]{3})(\d{2})(?:-|$)")
+_TEMP_RMK_RE = re.compile(r"\bT([01])(\d{3})(?:[01]\d{3})?\b")
+_SIX_HR_MAX_RE = re.compile(r"\b1([01])(\d{3})\b")
+_SIX_HR_MIN_RE = re.compile(r"\b2([01])(\d{3})\b")
+_TWENTY_FOUR_HR_RE = re.compile(r"\b4([01])(\d{3})([01])(\d{3})\b")
+_PRECIP_HR_RE = re.compile(r"\bP(\d{4})\b")
+
+_MONTHS = {
+    "JAN": 1,
+    "FEB": 2,
+    "MAR": 3,
+    "APR": 4,
+    "MAY": 5,
+    "JUN": 6,
+    "JUL": 7,
+    "AUG": 8,
+    "SEP": 9,
+    "OCT": 10,
+    "NOV": 11,
+    "DEC": 12,
+}
+
+NWS_HEADERS = {
+    "User-Agent": "pmbot/0.1 (public-weather-research)",
+    "Accept": "application/geo+json",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class StationSpec:
+    icao: str
+    cli_id: str
+    city: str
+    lst_utc_offset_hours: int
+    lat: float
+    lon: float
+
+
+STATIONS_BY_ICAO: dict[str, StationSpec] = {
+    "KNYC": StationSpec("KNYC", "NYC", "New York City", -5, 40.7790, -73.9692),
+    "KMDW": StationSpec("KMDW", "MDW", "Chicago Midway", -6, 41.7841, -87.7552),
+    "KMIA": StationSpec("KMIA", "MIA", "Miami", -5, 25.7881, -80.3169),
+    "KAUS": StationSpec("KAUS", "AUS", "Austin", -6, 30.1831, -97.6806),
+    "KLAX": StationSpec("KLAX", "LAX", "Los Angeles", -8, 33.9382, -118.3866),
+    "KDEN": StationSpec("KDEN", "DEN", "Denver", -7, 39.8466, -104.6562),
+    "KPHL": StationSpec("KPHL", "PHL", "Philadelphia", -5, 39.8733, -75.2268),
+    "KATL": StationSpec("KATL", "ATL", "Atlanta", -5, 33.6297, -84.4422),
+    "KBOS": StationSpec("KBOS", "BOS", "Boston", -5, 42.3606, -71.0097),
+    "KDFW": StationSpec("KDFW", "DFW", "Dallas-Fort Worth", -6, 32.8974, -97.0220),
+    "KDCA": StationSpec("KDCA", "DCA", "Washington DC", -5, 38.8472, -77.0345),
+    "KEWR": StationSpec("KEWR", "EWR", "Newark", -5, 40.6828, -74.1692),
+    "KHOU": StationSpec("KHOU", "HOU", "Houston Hobby", -6, 29.6458, -95.2821),
+    "KLAS": StationSpec("KLAS", "LAS", "Las Vegas", -8, 36.0719, -115.1634),
+    "KMSP": StationSpec("KMSP", "MSP", "Minneapolis", -6, 44.8852, -93.2313),
+    "KMSY": StationSpec("KMSY", "MSY", "New Orleans", -6, 29.9974, -90.2777),
+    "KOKC": StationSpec("KOKC", "OKC", "Oklahoma City", -6, 35.3843, -97.6003),
+    "KPHX": StationSpec("KPHX", "PHX", "Phoenix", -7, 33.4278, -112.0037),
+    "KSAN": StationSpec("KSAN", "SAN", "San Diego", -8, 32.7364, -117.1973),
+    "KSAT": StationSpec("KSAT", "SAT", "San Antonio", -6, 29.5443, -98.4839),
+    "KSDF": StationSpec("KSDF", "SDF", "Louisville", -5, 38.1774, -85.7308),
+    "KSEA": StationSpec("KSEA", "SEA", "Seattle", -8, 47.4447, -122.3144),
+    "KSFO": StationSpec("KSFO", "SFO", "San Francisco", -8, 37.6196, -122.3656),
+    "KTTN": StationSpec("KTTN", "TTN", "Trenton", -5, 40.2768, -74.8159),
+}
+
+SERIES_TO_ICAO: dict[str, str] = {
+    "KXHIGHNY": "KNYC",
+    "KXHIGHCHI": "KMDW",
+    "KXHIGHMIA": "KMIA",
+    "KXHIGHAUS": "KAUS",
+    "KXHIGHLAX": "KLAX",
+    "KXHIGHDEN": "KDEN",
+    "KXHIGHPHIL": "KPHL",
+    "KXHIGHPHI": "KPHL",
+    "KXHIGHTATL": "KATL",
+    "KXHIGHTBOS": "KBOS",
+    "KXHIGHTDAL": "KDFW",
+    "KXHIGHTDC": "KDCA",
+    "KXHIGHTEWR": "KEWR",
+    "KXHIGHTHOU": "KHOU",
+    "KXHIGHHOU": "KHOU",
+    "KXHIGHOU": "KHOU",
+    "KXHIGHTLV": "KLAS",
+    "KXHIGHTMIN": "KMSP",
+    "KXHIGHTNOLA": "KMSY",
+    "KXHIGHTOKC": "KOKC",
+    "KXHIGHTPHX": "KPHX",
+    "KXHIGHTSAN": "KSAN",
+    "KXHIGHTSATX": "KSAT",
+    "KXHIGHTSDF": "KSDF",
+    "KXHIGHTSEA": "KSEA",
+    "KXHIGHTSFO": "KSFO",
+    "KXHIGHTTTN": "KTTN",
+    "KXLOWTNYC": "KNYC",
+    "KXLOWTCHI": "KMDW",
+    "KXLOWTMIA": "KMIA",
+    "KXLOWTAUS": "KAUS",
+    "KXLOWTLAX": "KLAX",
+    "KXLOWTDEN": "KDEN",
+    "KXLOWTPHIL": "KPHL",
+    "KXLOWTATL": "KATL",
+    "KXLOWTBOS": "KBOS",
+    "KXLOWTDAL": "KDFW",
+    "KXLOWTDC": "KDCA",
+    "KXLOWTEWR": "KEWR",
+    "KXLOWTHOU": "KHOU",
+    "KXLOWTLV": "KLAS",
+    "KXLOWTMIN": "KMSP",
+    "KXLOWTNOLA": "KMSY",
+    "KXLOWTOKC": "KOKC",
+    "KXLOWTPHX": "KPHX",
+    "KXLOWTSAN": "KSAN",
+    "KXLOWTSATX": "KSAT",
+    "KXLOWTSDF": "KSDF",
+    "KXLOWTSEA": "KSEA",
+    "KXLOWTSFO": "KSFO",
+    "KXLOWTTTN": "KTTN",
+    "KXRAINNYCM": "KNYC",
+    "KXRAINCHIM": "KMDW",
+    "KXRAINMIAM": "KMIA",
+    "KXRAINAUSM": "KAUS",
+    "KXRAINLAXM": "KLAX",
+    "KXRAINDENM": "KDEN",
+    "KXRAINPHLM": "KPHL",
+    "KXRAINSEAM": "KSEA",
+    "KXRAINSFOM": "KSFO",
+    "KXRAINHOUM": "KHOU",
+    "KXRAINDALM": "KDFW",
+}
+
+DEFAULT_LIVE_HIGH_SERIES: tuple[str, ...] = (
+    "KXHIGHNY",
+    "KXHIGHCHI",
+    "KXHIGHMIA",
+    "KXHIGHAUS",
+    "KXHIGHLAX",
+    "KXHIGHDEN",
+    "KXHIGHPHIL",
+    "KXHIGHTATL",
+    "KXHIGHTBOS",
+    "KXHIGHTDAL",
+    "KXHIGHTDC",
+    "KXHIGHTHOU",
+    "KXHIGHTLV",
+    "KXHIGHTPHX",
+    "KXHIGHTSAN",
+    "KXHIGHTSEA",
+    "KXHIGHTSFO",
+)
+
+
+def celsius_to_fahrenheit(temp_c: float) -> float:
+    return temp_c * 9.0 / 5.0 + 32.0
+
+
+def infer_weather_metric(series_ticker: str) -> WeatherMetric:
+    upper = series_ticker.upper()
+    if upper.startswith("KXLOW"):
+        return "low"
+    if upper.startswith("KXRAIN"):
+        return "rain"
+    return "high"
+
+
+def resolve_station(series_ticker: str, rules_primary: str = "") -> StationSpec | None:
+    upper = series_ticker.upper()
+    icao = SERIES_TO_ICAO.get(upper)
+    if icao and icao in STATIONS_BY_ICAO:
+        return STATIONS_BY_ICAO[icao]
+    match = _CLI_CODE_RE.search(rules_primary or "")
+    if match:
+        candidate = f"K{match.group(1)}"
+        if candidate in STATIONS_BY_ICAO:
+            return STATIONS_BY_ICAO[candidate]
+    return None
+
+
+def parse_event_date(event_ticker: str) -> dt.date | None:
+    match = _EVENT_DATE_RE.search(event_ticker.upper())
+    if not match:
+        return None
+    year = 2000 + int(match.group(1))
+    month = _MONTHS.get(match.group(2))
+    day = int(match.group(3))
+    if month is None:
+        return None
+    return dt.date(year, month, day)
+
+
+def climate_day_window_utc(target_date: dt.date, lst_utc_offset_hours: int) -> tuple[float, float]:
+    lst = dt.timezone(dt.timedelta(hours=lst_utc_offset_hours))
+    start_dt = dt.datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=lst)
+    end_dt = start_dt + dt.timedelta(days=1)
+    return start_dt.timestamp(), end_dt.timestamp()
+
+
+def _signed_tenths_c(sign_digit: str, digits: str) -> float:
+    val = int(digits) / 10.0
+    return -val if sign_digit == "1" else val
+
+
+@dataclass(frozen=True, slots=True)
+class MetarRemarks:
+    precise_temp_f: float | None
+    six_hour_max_f: float | None
+    six_hour_min_f: float | None
+    twenty_four_hour_max_f: float | None
+    twenty_four_hour_min_f: float | None
+    hourly_precip_in: float | None
+
+
+def parse_metar_remarks(raw_ob: str) -> MetarRemarks:
+    if "RMK" not in raw_ob:
+        return MetarRemarks(None, None, None, None, None, None)
+    rmk = raw_ob.split("RMK", 1)[1]
+
+    precise_f: float | None = None
+    m_t = _TEMP_RMK_RE.search(rmk)
+    if m_t:
+        precise_f = celsius_to_fahrenheit(_signed_tenths_c(m_t.group(1), m_t.group(2)))
+
+    six_max_f: float | None = None
+    m_1 = _SIX_HR_MAX_RE.search(rmk)
+    if m_1:
+        six_max_f = celsius_to_fahrenheit(_signed_tenths_c(m_1.group(1), m_1.group(2)))
+
+    six_min_f: float | None = None
+    m_2 = _SIX_HR_MIN_RE.search(rmk)
+    if m_2:
+        six_min_f = celsius_to_fahrenheit(_signed_tenths_c(m_2.group(1), m_2.group(2)))
+
+    max_24_f: float | None = None
+    min_24_f: float | None = None
+    m_4 = _TWENTY_FOUR_HR_RE.search(rmk)
+    if m_4:
+        max_24_f = celsius_to_fahrenheit(_signed_tenths_c(m_4.group(1), m_4.group(2)))
+        min_24_f = celsius_to_fahrenheit(_signed_tenths_c(m_4.group(3), m_4.group(4)))
+
+    precip_in: float | None = None
+    m_p = _PRECIP_HR_RE.search(rmk)
+    if m_p:
+        precip_in = int(m_p.group(1)) / 100.0
+
+    return MetarRemarks(
+        precise_temp_f=precise_f,
+        six_hour_max_f=six_max_f,
+        six_hour_min_f=six_min_f,
+        twenty_four_hour_max_f=max_24_f,
+        twenty_four_hour_min_f=min_24_f,
+        hourly_precip_in=precip_in,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class MetarObservation:
+    icao: str
+    obs_ts: float
+    temp_f: float
+    six_hour_max_f: float | None = None
+    six_hour_min_f: float | None = None
+    twenty_four_hour_max_f: float | None = None
+    twenty_four_hour_min_f: float | None = None
+    hourly_precip_in: float | None = None
+    raw_ob: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class DailyObservationSummary:
+    icao: str
+    target_date: dt.date
+    observed_max_f: float | None
+    observed_min_f: float | None
+    latest_temp_f: float | None
+    latest_obs_ts: float | None
+    obs_count: int
+    has_24h_summary: bool
+    total_precip_in: float
+
+
+def summarize_climate_day(
+    observations: Sequence[MetarObservation],
+    target_date: dt.date,
+    lst_utc_offset_hours: int,
+) -> DailyObservationSummary:
+    start_ts, end_ts = climate_day_window_utc(target_date, lst_utc_offset_hours)
+    in_day = sorted(
+        (o for o in observations if start_ts <= o.obs_ts < end_ts),
+        key=lambda o: o.obs_ts,
+    )
+
+    max_candidates: list[float] = []
+    min_candidates: list[float] = []
+    total_precip = 0.0
+    has_24h = False
+
+    for obs in in_day:
+        max_candidates.append(obs.temp_f)
+        min_candidates.append(obs.temp_f)
+        if obs.hourly_precip_in is not None:
+            total_precip += obs.hourly_precip_in
+        if obs.obs_ts >= start_ts + 6 * 3600 - 900:
+            if obs.six_hour_max_f is not None:
+                max_candidates.append(obs.six_hour_max_f)
+            if obs.six_hour_min_f is not None:
+                min_candidates.append(obs.six_hour_min_f)
+
+    for obs in observations:
+        if end_ts - 1800 <= obs.obs_ts <= end_ts + 1800:
+            if obs.twenty_four_hour_max_f is not None:
+                max_candidates.append(obs.twenty_four_hour_max_f)
+                has_24h = True
+            if obs.twenty_four_hour_min_f is not None:
+                min_candidates.append(obs.twenty_four_hour_min_f)
+                has_24h = True
+
+    icao = observations[0].icao if observations else ""
+    latest = in_day[-1] if in_day else None
+    return DailyObservationSummary(
+        icao=icao,
+        target_date=target_date,
+        observed_max_f=max(max_candidates) if max_candidates else None,
+        observed_min_f=min(min_candidates) if min_candidates else None,
+        latest_temp_f=latest.temp_f if latest else None,
+        latest_obs_ts=latest.obs_ts if latest else None,
+        obs_count=len(in_day),
+        has_24h_summary=has_24h,
+        total_precip_in=total_precip,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class WeatherBracket:
+    ticker: str
+    event_ticker: str
+    series_ticker: str
+    metric: WeatherMetric
+    strike_type: str
+    floor_strike: float | None
+    cap_strike: float | None
+    yes_bid: float
+    yes_ask: float
+    close_ts: float = 0.0
+    fee_type: str = "quadratic"
+    fee_multiplier: float = 1.0
+    lip_reward_day: float = 0.0
+
+    @property
+    def mid(self) -> float:
+        return 0.5 * (self.yes_bid + self.yes_ask)
+
+    @property
+    def spread(self) -> float:
+        return self.yes_ask - self.yes_bid
+
+    @property
+    def is_two_sided(self) -> bool:
+        return 0.0 < self.yes_bid < self.yes_ask < 1.0
+
+
+@dataclass(frozen=True, slots=True)
+class HardBoundStatus:
+    state: Literal["dead", "locked", "open"]
+    guaranteed_prob: float | None
+    confirmed_extreme: float | None
+
+
+def evaluate_hard_bound(
+    bracket: WeatherBracket,
+    *,
+    observed_max_f: float | None = None,
+    observed_min_f: float | None = None,
+    observed_precip_in: float | None = None,
+    cli_rounding_buffer_f: float = 0.5,
+) -> HardBoundStatus:
+    if bracket.metric == "high" and observed_max_f is not None:
+        confirmed = float(math.floor(observed_max_f - cli_rounding_buffer_f + 0.5 + 1e-9))
+        st = bracket.strike_type
+        if st == "less" and bracket.cap_strike is not None and confirmed >= bracket.cap_strike:
+            return HardBoundStatus("dead", 0.0, confirmed)
+        if st == "less_or_equal" and bracket.cap_strike is not None and confirmed > bracket.cap_strike:
+            return HardBoundStatus("dead", 0.0, confirmed)
+        if st == "between" and bracket.cap_strike is not None and confirmed > bracket.cap_strike:
+            return HardBoundStatus("dead", 0.0, confirmed)
+        if st == "greater" and bracket.floor_strike is not None and confirmed > bracket.floor_strike:
+            return HardBoundStatus("locked", 1.0, confirmed)
+        if st == "greater_or_equal" and bracket.floor_strike is not None and confirmed >= bracket.floor_strike:
+            return HardBoundStatus("locked", 1.0, confirmed)
+        return HardBoundStatus("open", None, confirmed)
+
+    if bracket.metric == "low" and observed_min_f is not None:
+        confirmed = float(math.ceil(observed_min_f + cli_rounding_buffer_f - 0.5 - 1e-9))
+        st = bracket.strike_type
+        if st == "greater" and bracket.floor_strike is not None and confirmed <= bracket.floor_strike:
+            return HardBoundStatus("dead", 0.0, confirmed)
+        if st == "greater_or_equal" and bracket.floor_strike is not None and confirmed < bracket.floor_strike:
+            return HardBoundStatus("dead", 0.0, confirmed)
+        if st == "between" and bracket.floor_strike is not None and confirmed < bracket.floor_strike:
+            return HardBoundStatus("dead", 0.0, confirmed)
+        if st == "less" and bracket.cap_strike is not None and confirmed < bracket.cap_strike:
+            return HardBoundStatus("locked", 1.0, confirmed)
+        if st == "less_or_equal" and bracket.cap_strike is not None and confirmed <= bracket.cap_strike:
+            return HardBoundStatus("locked", 1.0, confirmed)
+        return HardBoundStatus("open", None, confirmed)
+
+    if bracket.metric == "rain" and observed_precip_in is not None:
+        st = bracket.strike_type
+        if st == "greater" and bracket.floor_strike is not None and observed_precip_in > bracket.floor_strike:
+            return HardBoundStatus("locked", 1.0, observed_precip_in)
+        if st == "greater_or_equal" and bracket.floor_strike is not None and observed_precip_in >= bracket.floor_strike:
+            return HardBoundStatus("locked", 1.0, observed_precip_in)
+        return HardBoundStatus("open", None, observed_precip_in)
+
+    return HardBoundStatus("open", None, None)
+
+
+def bracket_fair_probability(
+    bracket: WeatherBracket,
+    *,
+    observed_max_f: float | None = None,
+    observed_min_f: float | None = None,
+    observed_precip_in: float | None = None,
+    forecast_remaining_temps_f: Sequence[float] = (),
+    remaining_hours: float = 0.0,
+    base_sigma_f: float = 2.5,
+    post_day_sigma_f: float = 0.35,
+    has_24h_summary: bool = False,
+    cli_rounding_buffer_f: float = 0.5,
+) -> tuple[float, HardBoundStatus, float]:
+    bound = evaluate_hard_bound(
+        bracket,
+        observed_max_f=observed_max_f,
+        observed_min_f=observed_min_f,
+        observed_precip_in=observed_precip_in,
+        cli_rounding_buffer_f=cli_rounding_buffer_f,
+    )
+    if bound.guaranteed_prob is not None:
+        return bound.guaranteed_prob, bound, 0.0
+
+    sigma_obs = 0.15 if has_24h_summary else post_day_sigma_f
+
+    if bracket.metric == "high":
+        has_rem = remaining_hours > 0.0 and len(forecast_remaining_temps_f) > 0
+        if has_rem:
+            mu_rem = max(forecast_remaining_temps_f)
+            sigma_rem = max(0.6, min(base_sigma_f, base_sigma_f * math.sqrt(remaining_hours / 24.0)))
+        elif forecast_remaining_temps_f and observed_max_f is None:
+            has_rem = True
+            mu_rem = max(forecast_remaining_temps_f)
+            sigma_rem = base_sigma_f
+        elif observed_max_f is None:
+            return bracket.mid, bound, base_sigma_f
+        else:
+            mu_rem = observed_max_f
+            sigma_rem = sigma_obs
+
+        def cdf_high(x: float) -> float:
+            p_obs = 1.0
+            if observed_max_f is not None:
+                if x <= observed_max_f - cli_rounding_buffer_f + 1e-9:
+                    return 0.0
+                p_obs = norm_cdf((x - observed_max_f) / sigma_obs)
+            p_rem = norm_cdf((x - mu_rem) / sigma_rem) if has_rem else 1.0
+            return p_obs * p_rem
+
+        return _eval_discrete_bracket(bracket, cdf_high), bound, (sigma_rem if has_rem else sigma_obs)
+
+    if bracket.metric == "low":
+        has_rem = remaining_hours > 0.0 and len(forecast_remaining_temps_f) > 0
+        if has_rem:
+            mu_rem = min(forecast_remaining_temps_f)
+            sigma_rem = max(0.6, min(base_sigma_f, base_sigma_f * math.sqrt(remaining_hours / 24.0)))
+        elif forecast_remaining_temps_f and observed_min_f is None:
+            has_rem = True
+            mu_rem = min(forecast_remaining_temps_f)
+            sigma_rem = base_sigma_f
+        elif observed_min_f is None:
+            return bracket.mid, bound, base_sigma_f
+        else:
+            mu_rem = observed_min_f
+            sigma_rem = sigma_obs
+
+        def cdf_low(x: float) -> float:
+            surv_obs = 1.0
+            if observed_min_f is not None:
+                if x >= observed_min_f + cli_rounding_buffer_f - 1e-9:
+                    return 1.0
+                surv_obs = 1.0 - norm_cdf((x - observed_min_f) / sigma_obs)
+            surv_rem = (1.0 - norm_cdf((x - mu_rem) / sigma_rem)) if has_rem else 1.0
+            return 1.0 - surv_obs * surv_rem
+
+        return _eval_discrete_bracket(bracket, cdf_low), bound, (sigma_rem if has_rem else sigma_obs)
+
+    return bracket.mid, bound, 0.0
+
+
+def _eval_discrete_bracket(bracket: WeatherBracket, cdf) -> float:
+    st = bracket.strike_type
+    if st == "less" and bracket.cap_strike is not None:
+        return max(0.0, min(1.0, cdf(bracket.cap_strike - 0.5)))
+    if st == "less_or_equal" and bracket.cap_strike is not None:
+        return max(0.0, min(1.0, cdf(bracket.cap_strike + 0.5)))
+    if st == "greater" and bracket.floor_strike is not None:
+        return max(0.0, min(1.0, 1.0 - cdf(bracket.floor_strike + 0.5)))
+    if st == "greater_or_equal" and bracket.floor_strike is not None:
+        return max(0.0, min(1.0, 1.0 - cdf(bracket.floor_strike - 0.5)))
+    if st == "between" and bracket.floor_strike is not None and bracket.cap_strike is not None:
+        return max(0.0, min(1.0, cdf(bracket.cap_strike + 0.5) - cdf(bracket.floor_strike - 0.5)))
+    raise ValueError(f"unsupported bracket bounds: {bracket.strike_type!r} {bracket.floor_strike} {bracket.cap_strike}")
+
+
+@dataclass(frozen=True, slots=True)
+class WeatherSignal:
+    ticker: str
+    event_ticker: str
+    series_ticker: str
+    icao: str
+    strike_type: str
+    floor_strike: float | None
+    cap_strike: float | None
+    fair_prob: float
+    market_bid: float
+    market_ask: float
+    edge_vs_mid: float
+    hard_bound_state: Literal["dead", "locked", "open"]
+    is_stale_quote: bool
+    favorite_side: Literal["yes", "no"] | None
+    favorite_maker_bid: float | None
+    favorite_ev_per_contract: float
+    lip_reward_day: float
+
+
+@dataclass(frozen=True, slots=True)
+class WeatherEventReport:
+    event_ticker: str
+    series_ticker: str
+    icao: str
+    target_date: dt.date
+    observed_max_f: float | None
+    observed_min_f: float | None
+    forecast_rem_max_f: float | None
+    forecast_rem_min_f: float | None
+    remaining_hours: float
+    sigma_f: float
+    signals: list[WeatherSignal]
+
+
+def evaluate_weather_event(
+    brackets: Sequence[WeatherBracket],
+    station: StationSpec,
+    target_date: dt.date,
+    summary: DailyObservationSummary,
+    *,
+    now_ts: float,
+    forecast_hourly: Sequence[tuple[float, float]] = (),
+    min_edge: float = 0.05,
+    favorite_min_prob: float = 0.85,
+    favorite_edge_margin: float = 0.02,
+    cli_rounding_buffer_f: float = 0.5,
+) -> WeatherEventReport:
+    start_ts, end_ts = climate_day_window_utc(target_date, station.lst_utc_offset_hours)
+    remaining_hours = max(0.0, (end_ts - max(now_ts, start_ts)) / 3600.0)
+    rem_temps = [temp_f for ts, temp_f in forecast_hourly if max(now_ts, start_ts) - 1800 <= ts < end_ts]
+
+    signals: list[WeatherSignal] = []
+    used_sigma = 0.0
+
+    for b in brackets:
+        fair, bound, sigma = bracket_fair_probability(
+            b,
+            observed_max_f=summary.observed_max_f,
+            observed_min_f=summary.observed_min_f,
+            observed_precip_in=summary.total_precip_in,
+            forecast_remaining_temps_f=rem_temps,
+            remaining_hours=remaining_hours,
+            has_24h_summary=summary.has_24h_summary,
+            cli_rounding_buffer_f=cli_rounding_buffer_f,
+        )
+        if sigma > used_sigma:
+            used_sigma = sigma
+
+        edge = fair - b.mid
+        hard_violation = (
+            (bound.state == "dead" and b.yes_bid > 0.0)
+            or (bound.state == "locked" and 0.0 < b.yes_ask < 0.99)
+        )
+        is_stale = hard_violation or abs(edge) >= min_edge
+
+        fav_side: Literal["yes", "no"] | None = None
+        fav_bid: float | None = None
+        fav_ev = 0.0
+        if fair >= favorite_min_prob:
+            raw_bid = math.floor((fair - favorite_edge_margin) * 100.0 + 1e-9) / 100.0
+            cand = min(0.99, max(0.01, raw_bid))
+            ev = fair - cand - fee_per_contract(cand, True, b.fee_type, b.fee_multiplier)
+            if ev > 0.0 and cand >= 0.85:
+                fav_side, fav_bid, fav_ev = "yes", cand, ev
+        elif (1.0 - fair) >= favorite_min_prob:
+            p_no = 1.0 - fair
+            raw_bid = math.floor((p_no - favorite_edge_margin) * 100.0 + 1e-9) / 100.0
+            cand = min(0.99, max(0.01, raw_bid))
+            ev = p_no - cand - fee_per_contract(cand, True, b.fee_type, b.fee_multiplier)
+            if ev > 0.0 and cand >= 0.85:
+                fav_side, fav_bid, fav_ev = "no", cand, ev
+
+        signals.append(
+            WeatherSignal(
+                ticker=b.ticker,
+                event_ticker=b.event_ticker,
+                series_ticker=b.series_ticker,
+                icao=station.icao,
+                strike_type=b.strike_type,
+                floor_strike=b.floor_strike,
+                cap_strike=b.cap_strike,
+                fair_prob=fair,
+                market_bid=b.yes_bid,
+                market_ask=b.yes_ask,
+                edge_vs_mid=edge,
+                hard_bound_state=bound.state,
+                is_stale_quote=is_stale,
+                favorite_side=fav_side,
+                favorite_maker_bid=fav_bid,
+                favorite_ev_per_contract=fav_ev,
+                lip_reward_day=b.lip_reward_day,
+            )
+        )
+
+    return WeatherEventReport(
+        event_ticker=brackets[0].event_ticker if brackets else "",
+        series_ticker=brackets[0].series_ticker if brackets else "",
+        icao=station.icao,
+        target_date=target_date,
+        observed_max_f=summary.observed_max_f,
+        observed_min_f=summary.observed_min_f,
+        forecast_rem_max_f=max(rem_temps) if rem_temps else None,
+        forecast_rem_min_f=min(rem_temps) if rem_temps else None,
+        remaining_hours=remaining_hours,
+        sigma_f=used_sigma,
+        signals=signals,
+    )
+
+
+def fetch_metar_observations(
+    icaos: Sequence[str],
+    *,
+    hours: int = 36,
+    http: httpx.Client | None = None,
+) -> dict[str, list[MetarObservation]]:
+    unique = sorted({code.upper() for code in icaos})
+    if not unique:
+        return {}
+    owns = http is None
+    client = http or httpx.Client(timeout=15.0, headers=NWS_HEADERS)
+    out: dict[str, list[MetarObservation]] = {code: [] for code in unique}
+    try:
+        r = client.get(
+            "https://aviationweather.gov/api/data/metar",
+            params={"ids": ",".join(unique), "format": "json", "hours": hours},
+        )
+        r.raise_for_status()
+        for row in r.json() or []:
+            icao = (row.get("icaoId") or "").upper()
+            if icao not in out:
+                continue
+            raw_ob = row.get("rawOb") or ""
+            remarks = parse_metar_remarks(raw_ob)
+            temp_c = row.get("temp")
+            if remarks.precise_temp_f is not None:
+                temp_f = remarks.precise_temp_f
+            elif temp_c is not None:
+                temp_f = celsius_to_fahrenheit(float(temp_c))
+            else:
+                continue
+            obs_ts = float(row.get("obsTime") or 0.0)
+            if obs_ts <= 0.0 and row.get("reportTime"):
+                obs_ts = dt.datetime.fromisoformat(row["reportTime"].replace("Z", "+00:00")).timestamp()
+            out[icao].append(
+                MetarObservation(
+                    icao=icao,
+                    obs_ts=obs_ts,
+                    temp_f=temp_f,
+                    six_hour_max_f=remarks.six_hour_max_f,
+                    six_hour_min_f=remarks.six_hour_min_f,
+                    twenty_four_hour_max_f=remarks.twenty_four_hour_max_f,
+                    twenty_four_hour_min_f=remarks.twenty_four_hour_min_f,
+                    hourly_precip_in=remarks.hourly_precip_in,
+                    raw_ob=raw_ob,
+                )
+            )
+    finally:
+        if owns:
+            client.close()
+    return out
+
+
+def fetch_nws_observations(
+    icao: str,
+    *,
+    limit: int = 48,
+    http: httpx.Client | None = None,
+) -> list[MetarObservation]:
+    owns = http is None
+    client = http or httpx.Client(timeout=15.0, headers=NWS_HEADERS)
+    out: list[MetarObservation] = []
+    try:
+        r = client.get(f"https://api.weather.gov/stations/{icao.upper()}/observations", params={"limit": limit})
+        r.raise_for_status()
+        for feat in r.json().get("features") or []:
+            props = feat.get("properties") or {}
+            ts_str = props.get("timestamp")
+            raw_ob = props.get("rawMessage") or ""
+            remarks = parse_metar_remarks(raw_ob)
+            temp_val = (props.get("temperature") or {}).get("value")
+            if remarks.precise_temp_f is not None:
+                temp_f = remarks.precise_temp_f
+            elif temp_val is not None:
+                temp_f = celsius_to_fahrenheit(float(temp_val))
+            else:
+                continue
+            obs_ts = dt.datetime.fromisoformat(ts_str.replace("Z", "+00:00")).timestamp() if ts_str else 0.0
+            out.append(
+                MetarObservation(
+                    icao=icao.upper(),
+                    obs_ts=obs_ts,
+                    temp_f=temp_f,
+                    six_hour_max_f=remarks.six_hour_max_f,
+                    six_hour_min_f=remarks.six_hour_min_f,
+                    twenty_four_hour_max_f=remarks.twenty_four_hour_max_f,
+                    twenty_four_hour_min_f=remarks.twenty_four_hour_min_f,
+                    hourly_precip_in=remarks.hourly_precip_in,
+                    raw_ob=raw_ob,
+                )
+            )
+    finally:
+        if owns:
+            client.close()
+    return out
+
+
+def fetch_nws_hourly_forecast(
+    lat: float,
+    lon: float,
+    *,
+    http: httpx.Client | None = None,
+) -> list[tuple[float, float]]:
+    owns = http is None
+    client = http or httpx.Client(timeout=15.0, headers=NWS_HEADERS)
+    try:
+        pt = client.get(f"https://api.weather.gov/points/{lat:.4f},{lon:.4f}")
+        pt.raise_for_status()
+        hourly_url = pt.json()["properties"]["forecastHourly"]
+        fc = client.get(hourly_url)
+        fc.raise_for_status()
+        out: list[tuple[float, float]] = []
+        for period in fc.json()["properties"]["periods"]:
+            ts = dt.datetime.fromisoformat(period["startTime"]).timestamp()
+            temp = float(period["temperature"])
+            if period.get("temperatureUnit") == "C":
+                temp = celsius_to_fahrenheit(temp)
+            out.append((ts, temp))
+        return out
+    finally:
+        if owns:
+            client.close()
+
+
+def scan_live_weather(
+    client: KalshiClient | None = None,
+    *,
+    series_tickers: Sequence[str] = DEFAULT_LIVE_HIGH_SERIES,
+    include_lip: bool = True,
+    fetch_forecasts: bool = True,
+    min_edge: float = 0.05,
+    favorite_min_prob: float = 0.85,
+) -> list[WeatherEventReport]:
+    owns_client = client is None
+    kalshi = client or KalshiClient()
+    now_ts = dt.datetime.now(dt.timezone.utc).timestamp()
+    reports: list[WeatherEventReport] = []
+
+    try:
+        programs: dict[str, Program] = load_programs(kalshi) if include_lip else {}
+        raw_events: list[tuple[str, StationSpec, dt.date, list[WeatherBracket]]] = []
+        icaos_needed: set[str] = set()
+
+        for series_ticker in series_tickers:
+            metric = infer_weather_metric(series_ticker)
+            for ev in kalshi.events(status="open", series_ticker=series_ticker, with_nested_markets=True):
+                mkts = [m for m in ev.get("markets") or [] if m.get("status") == "active"]
+                if not mkts:
+                    continue
+                station = resolve_station(series_ticker, mkts[0].get("rules_primary") or "")
+                target_date = parse_event_date(ev["event_ticker"])
+                if station is None or target_date is None:
+                    continue
+                icaos_needed.add(station.icao)
+                brackets: list[WeatherBracket] = []
+                for m in mkts:
+                    prog = programs.get(m["ticker"])
+                    close_raw = m.get("close_time") or ""
+                    close_ts = (
+                        dt.datetime.fromisoformat(close_raw.replace("Z", "+00:00")).timestamp()
+                        if close_raw
+                        else 0.0
+                    )
+                    brackets.append(
+                        WeatherBracket(
+                            ticker=m["ticker"],
+                            event_ticker=ev["event_ticker"],
+                            series_ticker=series_ticker,
+                            metric=metric,
+                            strike_type=m.get("strike_type") or "",
+                            floor_strike=float(m["floor_strike"]) if m.get("floor_strike") is not None else None,
+                            cap_strike=float(m["cap_strike"]) if m.get("cap_strike") is not None else None,
+                            yes_bid=dollars(m.get("yes_bid_dollars")),
+                            yes_ask=dollars(m.get("yes_ask_dollars")),
+                            close_ts=close_ts,
+                            lip_reward_day=prog.reward_day if prog else 0.0,
+                        )
+                    )
+                raw_events.append((series_ticker, station, target_date, brackets))
+
+        with httpx.Client(timeout=15.0, headers=NWS_HEADERS) as http:
+            metars = fetch_metar_observations(sorted(icaos_needed), hours=48, http=http)
+            forecast_cache: dict[str, list[tuple[float, float]]] = {}
+            if fetch_forecasts:
+                for icao in sorted(icaos_needed):
+                    st = STATIONS_BY_ICAO[icao]
+                    try:
+                        forecast_cache[icao] = fetch_nws_hourly_forecast(st.lat, st.lon, http=http)
+                    except Exception:
+                        forecast_cache[icao] = []
+
+            for _, station, target_date, brackets in raw_events:
+                obs_list = metars.get(station.icao) or []
+                summary = summarize_climate_day(obs_list, target_date, station.lst_utc_offset_hours)
+                reports.append(
+                    evaluate_weather_event(
+                        brackets,
+                        station,
+                        target_date,
+                        summary,
+                        now_ts=now_ts,
+                        forecast_hourly=forecast_cache.get(station.icao) or (),
+                        min_edge=min_edge,
+                        favorite_min_prob=favorite_min_prob,
+                    )
+                )
+    finally:
+        if owns_client:
+            kalshi.close()
+
+    return reports

@@ -146,6 +146,33 @@ def cmd_settings(args, cfg) -> None:
     _show_settings(Ledger(cfg.ledger_path), cfg)
 
 
+def cmd_sbe_shadow(args, cfg) -> None:
+    import asyncio
+    from .sbe_shadow import SBEShadowEngine, ShadowConfig, load_prod_readonly_client
+
+    scfg = ShadowConfig(
+        db_path=args.db,
+        tape_dir=args.tape_dir,
+        key_dir=args.key_dir,
+        bankroll_usd=args.bankroll,
+        max_quote_usd=args.max_quote,
+        record_tape=not args.no_tape,
+        duration_s=args.seconds if args.seconds > 0 else None,
+    )
+    client = load_prod_readonly_client(scfg.key_dir)
+    try:
+        hb = asyncio.run(SBEShadowEngine(client, scfg).run())
+        print(json.dumps(hb, indent=2))
+    finally:
+        client.close()
+
+
+def cmd_sbe_status(args, cfg) -> None:
+    from .sbe_shadow import sbe_status
+
+    print(json.dumps(sbe_status(args.db), indent=2))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="pmbot")
     ap.add_argument("--config", default=None)
@@ -183,6 +210,18 @@ def main() -> None:
         pz.add_argument("--why", default="")
         pz.set_defaults(fn=cmd_pause)
     sub.add_parser("settings", help="reward-strategy settings in force, and what was changed at run time").set_defaults(fn=cmd_settings)
+    sh = sub.add_parser("sbe-shadow", help="run the 24/7 SBE multi-engine production shadow lab & tape recorder")
+    sh.add_argument("--db", default="data/sbe_shadow.sqlite")
+    sh.add_argument("--tape-dir", default="data/tape")
+    sh.add_argument("--key-dir", default="~/.config/pmbot/prod_readonly")
+    sh.add_argument("--bankroll", type=float, default=500.0)
+    sh.add_argument("--max-quote", type=float, default=50.0)
+    sh.add_argument("--seconds", type=float, default=0.0, help="run for N seconds then exit; 0 = forever")
+    sh.add_argument("--no-tape", action="store_true")
+    sh.set_defaults(fn=cmd_sbe_shadow)
+    ss = sub.add_parser("sbe-status", help="summarize the SBE multi-engine shadow database")
+    ss.add_argument("--db", default="data/sbe_shadow.sqlite")
+    ss.set_defaults(fn=cmd_sbe_status)
     args = ap.parse_args()
     args.fn(args, config.load(args.config))
 

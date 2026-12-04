@@ -91,6 +91,19 @@ The YES overpricing faded in the second half; the slope did not. The bot uses th
 - Kalshi's order listing lags new orders by a few seconds, so a consistency check run immediately after placing can under-count.
 - Still to come: the gate asks for two weeks of the loop on demo. It started 2026-11-16 with stand-in reward programs, because demo has none. No fills yet, so fill and settlement handling on a running loop is untested.
 
+## 7. Live verification & Binary SBE shift (2026-11-20 to 2026-12-04)
+
+Two 7-day real-money tests on a `$100` subaccount (legacy 300s REST poller) answered the core empirical questions from Section 1:
+
+- **Kalshi Liquidity Incentive Program payouts are 100% real and withdrawable cash.** Three programs crossing the `$1` per-program floor paid `$4.75` against `$4.7451` estimated by `lp.py` (within 1¢ on every program). Rewards credit to the primary account as withdrawable USD cash (not locked bonus credits).
+- **The active LIP pool grew +45% to `$158,250/day` across 8,543 markets** (98.8% zero maker fees) as of 2026-12-04.
+- **Why the legacy REST poller bled:** 34 of 35 live fills were `<15¢` longshots (`−$46.24`, `−89.3%` return) before `lp.min_bid_price: 0.15` was promoted; the single `15–50¢` fill suffered a `−25.5¢` 5-minute markout while resting unguarded during a 300-second polling interval.
+- **Zero incremental cash margin on closing offers (`lp_close`):** Verified on Kalshi's demo exchange across 820 accepted `lp_close` orders (`0` `insufficient_balance` rejections; combined gross resting buy notional exceeded total cash balance without extra margin locked).
+- **Kalshi Binary SBE WebSocket (`kalshi.predictions.sbe.v1`):** Negotiates on Basic/Advanced API tiers with ~21–34ms median one-way delivery across `orderbook_delta`, `trade`, `fill`, `user_orders`, `communications` (~600–900 RFQs/sec, ~84% distinct-event combos with `allowed_leg_misses=0`), and free 5 Hz `cfbenchmarks_value_5hz` crypto reference ticks.
+- **New structural edges identified on live snapshots (2026-12-04, entering forward shadow testing):**
+  - **Crypto Volatility Risk Premium (0% maker fee):** Live `KXBTCD`/`KXETHD` markets priced ATM implied vol +50 to +85 vol points above 3-hour realized vol, overpricing OTM binary strikes and underpricing ITM favorites.
+  - **Intraday NOAA/ASOS Weather Hard Bounds:** Real-time METAR `RMK` observations in Local Standard Time matched 6/6 closing Dec 3 city outcomes and surfaced live Dec 4 brackets whose observed morning highs already ruled out lower strikes.
+
 ## What would change the plan
 
 - A live test in which credited rewards come in far below the estimate, or are not withdrawable.

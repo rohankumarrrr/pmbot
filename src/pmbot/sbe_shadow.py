@@ -1,0 +1,1329 @@
+from __future__ import annotations
+
+import asyncio
+import collections
+import contextlib
+import json
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from . import catalog, lp
+from .engines import crypto_pricer, rfq_pricer, weather_anchor
+from .kalshi import sbe
+from .kalshi.client import KalshiClient, count, dollars
+from .kalshi.ws import KalshiSBEStream
+from .orderbook import BookManager
+from .recorder import SBERecorder
+from .sbe_shield import (
+    CancelAction,
+    CloseAction,
+    RequoteAction,
+    ShieldConfig,
+    ToxicFlowShield,
+    TrackedQuote,
+)
+
+DEFAULT_SHADOW_DB = "data/sbe_shadow.sqlite"
+DEFAULT_TAPE_DIR = "data/tape"
+DEFAULT_PROD_KEY_DIR = "~/.config/pmbot/prod_readonly"
+CANCEL_LATENCY_S = 0.050
+LEGACY_REST_CYCLE_S = 300.0
+DAY_SECONDS = 86400.0
+EPS = 1e-9
+
+SCHEMA_SQL = """
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+
+CREATE TABLE IF NOT EXISTS sbe_lp_quotes (
+    client_order_id TEXT PRIMARY KEY,
+    ticker TEXT NOT NULL,
+    family TEXT NOT NULL,
+    side TEXT NOT NULL,
+    price REAL NOT NULL,
+    contracts REAL NOT NULL,
+    closing INTEGER NOT NULL,
+    initial_queue REAL NOT NULL,
+    reward_day REAL NOT NULL,
+    placed_ts REAL NOT NULL,
+    closed_ts REAL,
+    status TEXT NOT NULL,
+    cancel_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sbe_lp_fills (
+    id TEXT PRIMARY KEY,
+    client_order_id TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    side TEXT NOT NULL,
+    price REAL NOT NULL,
+    contracts REAL NOT NULL,
+    closing INTEGER NOT NULL,
+    fill_ts REAL NOT NULL,
+    mid_at_fill REAL,
+    is_counterfactual INTEGER NOT NULL DEFAULT 0,
+    shield_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sbe_lp_accruals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    ticker TEXT NOT NULL,
+    accrued_usd REAL NOT NULL,
+    delta_usd REAL NOT NULL,
+    active_quotes INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sbe_rfq_signals (
+    rfq_id TEXT PRIMARY KEY,
+    ts REAL NOT NULL,
+    market_ticker TEXT NOT NULL,
+    collection_ticker TEXT NOT NULL,
+    leg_count INTEGER NOT NULL,
+    allowed_leg_misses INTEGER NOT NULL,
+    contracts INTEGER NOT NULL,
+    target_cost REAL,
+    p_low REAL NOT NULL,
+    p_mid REAL NOT NULL,
+    p_high REAL NOT NULL,
+    yes_bid REAL NOT NULL,
+    no_bid REAL NOT NULL,
+    should_quote INTEGER NOT NULL,
+    reject_reasons TEXT NOT NULL,
+    legs_json TEXT NOT NULL,
+    deleted_ts REAL
+);
+
+CREATE TABLE IF NOT EXISTS sbe_crypto_signals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    ticker TEXT NOT NULL,
+    event_ticker TEXT NOT NULL,
+    index_id TEXT NOT NULL,
+    spot REAL NOT NULL,
+    strike REAL NOT NULL,
+    tau_sec REAL NOT NULL,
+    realized_vol REAL,
+    implied_vol REAL,
+    fair_prob REAL NOT NULL,
+    market_bid REAL NOT NULL,
+    market_ask REAL NOT NULL,
+    edge REAL NOT NULL,
+    side TEXT NOT NULL,
+    delta_cancel_usd REAL NOT NULL,
+    status TEXT NOT NULL,
+    cancel_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sbe_weather_signals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    ticker TEXT NOT NULL,
+    event_ticker TEXT NOT NULL,
+    icao TEXT NOT NULL,
+    target_date TEXT NOT NULL,
+    observed_max_f REAL,
+    forecast_rem_max_f REAL,
+    hard_state TEXT NOT NULL,
+    fair_prob REAL NOT NULL,
+    market_bid REAL NOT NULL,
+    market_ask REAL NOT NULL,
+    edge REAL NOT NULL,
+    recommended_side TEXT,
+    recommended_price REAL,
+    is_favorite_maker INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sbe_heartbeats (
+    ts REAL PRIMARY KEY,
+    events_total INTEGER NOT NULL,
+    events_per_sec REAL NOT NULL,
+    wire_p50_ms REAL,
+    wire_p95_ms REAL,
+    books_tracked INTEGER NOT NULL,
+    lp_active_quotes INTEGER NOT NULL,
+    lp_accrued_total_usd REAL NOT NULL,
+    lp_fills INTEGER NOT NULL,
+    lp_counterfactual_saves INTEGER NOT NULL,
+    lp_shield_cancels_json TEXT NOT NULL,
+    rfqs_seen INTEGER NOT NULL,
+    rfqs_independent INTEGER NOT NULL,
+    rfqs_quoted INTEGER NOT NULL,
+    cf_ticks INTEGER NOT NULL,
+    crypto_signals INTEGER NOT NULL,
+    weather_signals INTEGER NOT NULL
+);
+"""
+
+
+@dataclass(slots=True)
+class ShadowConfig:
+    db_path: str = DEFAULT_SHADOW_DB
+    tape_dir: str = DEFAULT_TAPE_DIR
+    key_dir: str = DEFAULT_PROD_KEY_DIR
+    bankroll_usd: float = 500.0
+    max_quote_usd: float = 50.0
+    capital_fraction: float = 0.65
+    max_lp_quotes: int = 36
+    min_bid_price: float = 0.15
+    min_contracts: int = 10
+    contracts_per_side: int = 100
+    max_markets_per_family: int = 3
+    lp_refresh_s: float = 900.0
+    crypto_refresh_s: float = 60.0
+    weather_refresh_s: float = 300.0
+    heartbeat_s: float = 60.0
+    max_tape_bytes: int = 2 * 1024 * 1024 * 1024
+    record_tape: bool = True
+    duration_s: float | None = None
+    shield: ShieldConfig = field(default_factory=ShieldConfig)
+    rfq: rfq_pricer.RfqPricerConfig = field(
+        default_factory=lambda: rfq_pricer.RfqPricerConfig(
+            bankroll_usd=500.0,
+            max_notional_per_rfq_usd=25.0,
+            require_distinct_series=True,
+        )
+    )
+
+
+@dataclass(slots=True)
+class _ShadowOrderState:
+    quote: TrackedQuote
+    remaining: float
+    queue_ahead: float
+    cancel_effective_ts: float | None = None
+    cancel_reason: str | None = None
+    reward_day: float = 0.0
+
+
+@dataclass(slots=True)
+class _GhostOrderState:
+    client_order_id: str
+    ticker: str
+    side: str
+    price: float
+    remaining: float
+    queue_ahead: float
+    expires_ts: float
+    shield_reason: str
+    closing: bool = False
+
+
+@dataclass(slots=True)
+class _CryptoShadowOrder:
+    row_id: int
+    ticker: str
+    event_ticker: str
+    index_id: str
+    side: str
+    price: float
+    spot_at_place: float
+    delta_cancel_usd: float
+    placed_ts: float
+
+
+class ShadowStore:
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.con = sqlite3.connect(self.path, check_same_thread=False)
+        self.con.row_factory = sqlite3.Row
+        self.con.executescript(SCHEMA_SQL)
+        self.con.commit()
+
+    def close(self) -> None:
+        self.con.commit()
+        self.con.close()
+
+    def insert_lp_quote(self, q: TrackedQuote, reward_day: float) -> None:
+        self.con.execute(
+            """INSERT OR REPLACE INTO sbe_lp_quotes
+               (client_order_id, ticker, family, side, price, contracts, closing,
+                initial_queue, reward_day, placed_ts, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'resting')""",
+            [
+                q.client_order_id,
+                q.ticker,
+                q.family,
+                q.side,
+                q.price,
+                q.contracts,
+                int(q.closing),
+                q.initial_queue_ahead,
+                reward_day,
+                q.placed_ts,
+            ],
+        )
+
+    def close_lp_quote(self, cid: str, status: str, ts: float, reason: str | None = None) -> None:
+        self.con.execute(
+            "UPDATE sbe_lp_quotes SET status=?, closed_ts=?, cancel_reason=? WHERE client_order_id=?",
+            [status, ts, reason, cid],
+        )
+
+    def insert_lp_fill(
+        self,
+        cid: str,
+        ticker: str,
+        side: str,
+        price: float,
+        contracts: float,
+        closing: bool,
+        ts: float,
+        mid: float | None,
+        *,
+        counterfactual: bool = False,
+        shield_reason: str | None = None,
+    ) -> None:
+        self.con.execute(
+            """INSERT INTO sbe_lp_fills
+               (id, client_order_id, ticker, side, price, contracts, closing, fill_ts, mid_at_fill,
+                is_counterfactual, shield_reason)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                uuid.uuid4().hex,
+                cid,
+                ticker,
+                side,
+                price,
+                contracts,
+                int(closing),
+                ts,
+                mid,
+                int(counterfactual),
+                shield_reason,
+            ],
+        )
+
+    def insert_lp_accrual(self, ts: float, ticker: str, total_usd: float, delta_usd: float, active_quotes: int) -> None:
+        self.con.execute(
+            "INSERT INTO sbe_lp_accruals (ts, ticker, accrued_usd, delta_usd, active_quotes) VALUES (?, ?, ?, ?, ?)",
+            [ts, ticker, total_usd, delta_usd, active_quotes],
+        )
+
+    def insert_rfq_signal(
+        self,
+        event: sbe.RfqCreatedEvent,
+        decision: rfq_pricer.RfqQuoteDecision,
+        ts: float,
+    ) -> None:
+        bounds = decision.bounds
+        p_low = bounds.p_low if bounds else 0.0
+        p_mid = bounds.p_mid if bounds else 0.0
+        p_high = bounds.p_high if bounds else 0.0
+        legs_data = [
+            {"side": leg.side, "event": leg.event_ticker, "market": leg.market_ticker}
+            for leg in event.legs
+        ]
+        self.con.execute(
+            """INSERT OR IGNORE INTO sbe_rfq_signals
+               (rfq_id, ts, market_ticker, collection_ticker, leg_count, allowed_leg_misses,
+                contracts, target_cost, p_low, p_mid, p_high, yes_bid, no_bid, should_quote,
+                reject_reasons, legs_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                event.rfq_id,
+                ts,
+                event.market_ticker,
+                event.mve_collection_ticker,
+                len(event.legs),
+                int(event.allowed_leg_misses or 0),
+                decision.contracts,
+                event.target_cost,
+                p_low,
+                p_mid,
+                p_high,
+                decision.yes_bid,
+                decision.no_bid,
+                int(decision.should_quote),
+                json.dumps(list(decision.rejection_reasons)),
+                json.dumps(legs_data),
+            ],
+        )
+
+    def mark_rfq_deleted(self, rfq_id: str, ts: float) -> None:
+        self.con.execute(
+            "UPDATE sbe_rfq_signals SET deleted_ts=? WHERE rfq_id=? AND deleted_ts IS NULL",
+            [ts, rfq_id],
+        )
+
+    def insert_crypto_signal(
+        self,
+        ts: float,
+        ticker: str,
+        event_ticker: str,
+        index_id: str,
+        spot: float,
+        strike: float,
+        tau_sec: float,
+        rvol: float | None,
+        iv: float | None,
+        fair_prob: float,
+        bid: float,
+        ask: float,
+        edge: float,
+        side: str,
+        delta_cancel_usd: float,
+    ) -> int:
+        cur = self.con.execute(
+            """INSERT INTO sbe_crypto_signals
+               (ts, ticker, event_ticker, index_id, spot, strike, tau_sec, realized_vol,
+                implied_vol, fair_prob, market_bid, market_ask, edge, side, delta_cancel_usd, status)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'resting')""",
+            [
+                ts,
+                ticker,
+                event_ticker,
+                index_id,
+                spot,
+                strike,
+                tau_sec,
+                rvol,
+                iv,
+                fair_prob,
+                bid,
+                ask,
+                edge,
+                side,
+                delta_cancel_usd,
+            ],
+        )
+        return int(cur.lastrowid or 0)
+
+    def update_crypto_signal(self, row_id: int, status: str, reason: str | None = None) -> None:
+        self.con.execute(
+            "UPDATE sbe_crypto_signals SET status=?, cancel_reason=? WHERE id=?",
+            [status, reason, row_id],
+        )
+
+    def insert_weather_signal(self, ts: float, sig: weather_anchor.WeatherSignal, report: weather_anchor.WeatherEventReport) -> None:
+        self.con.execute(
+            """INSERT INTO sbe_weather_signals
+               (ts, ticker, event_ticker, icao, target_date, observed_max_f, forecast_rem_max_f,
+                hard_state, fair_prob, market_bid, market_ask, edge, recommended_side,
+                recommended_price, is_favorite_maker)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                ts,
+                sig.ticker,
+                sig.event_ticker,
+                sig.icao,
+                report.target_date.isoformat(),
+                report.observed_max_f,
+                report.forecast_rem_max_f,
+                sig.hard_bound_state,
+                sig.fair_prob,
+                sig.market_bid,
+                sig.market_ask,
+                sig.edge_vs_mid,
+                sig.favorite_side,
+                sig.favorite_maker_bid,
+                int(sig.favorite_side is not None),
+            ],
+        )
+
+    def insert_heartbeat(self, row: dict[str, Any]) -> None:
+        self.con.execute(
+            """INSERT OR REPLACE INTO sbe_heartbeats
+               (ts, events_total, events_per_sec, wire_p50_ms, wire_p95_ms, books_tracked,
+                lp_active_quotes, lp_accrued_total_usd, lp_fills, lp_counterfactual_saves,
+                lp_shield_cancels_json, rfqs_seen, rfqs_independent, rfqs_quoted,
+                cf_ticks, crypto_signals, weather_signals)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                row["ts"],
+                row["events_total"],
+                row["events_per_sec"],
+                row["wire_p50_ms"],
+                row["wire_p95_ms"],
+                row["books_tracked"],
+                row["lp_active_quotes"],
+                row["lp_accrued_total_usd"],
+                row["lp_fills"],
+                row["lp_counterfactual_saves"],
+                json.dumps(row["lp_shield_cancels"]),
+                row["rfqs_seen"],
+                row["rfqs_independent"],
+                row["rfqs_quoted"],
+                row["cf_ticks"],
+                row["crypto_signals"],
+                row["weather_signals"],
+            ],
+        )
+
+    def commit(self) -> None:
+        self.con.commit()
+
+
+def load_prod_readonly_client(key_dir: str | Path = DEFAULT_PROD_KEY_DIR) -> KalshiClient:
+    d = Path(key_dir).expanduser()
+    key_id = (d / "key_id").read_text().strip()
+    key_pem = (d / "private_key.pem").read_bytes()
+    return KalshiClient("https://external-api.kalshi.com", key_id, key_pem, max_rps=15.0)
+
+
+def prune_tape_dir(tape_dir: str | Path, max_bytes: int) -> int:
+    root = Path(tape_dir)
+    if not root.exists():
+        return 0
+    files = sorted(root.glob("*.jsonl.gz"), key=lambda p: p.stat().st_mtime)
+    total = sum(p.stat().st_size for p in files)
+    removed = 0
+    while files and total > max_bytes and len(files) > 1:
+        victim = files.pop(0)
+        size = victim.stat().st_size
+        victim.unlink(missing_ok=True)
+        total -= size
+        removed += 1
+    return removed
+
+
+def build_lp_shadow_cfg(cfg: ShadowConfig) -> Any:
+    from .config import Config
+
+    return Config(
+        {
+            "enabled": True,
+            "capital_fraction": cfg.capital_fraction,
+            "contracts_per_side": cfg.contracts_per_side,
+            "min_contracts": cfg.min_contracts,
+            "max_at_risk_per_quote": cfg.max_quote_usd,
+            "max_quotes": cfg.max_lp_quotes,
+            "min_yield_day": 0.005,
+            "fill_prob_day": 0.18,
+            "fill_return": [[0.15, -0.45], [0.50, -0.25], [0.85, 0.03], [1.01, 0.02]],
+            "min_expected_payout": 1.0,
+            "enter_after_cycles": 1,
+            "offer_out_positions": True,
+            "skip_held_markets": True,
+            "keep_committed_while_accrued": True,
+            "stay_until_payout": True,
+            "exclude_categories": ["Sports"],
+            "exclude_families": [],
+            "min_bid_price": cfg.min_bid_price,
+            "max_markets_per_family": cfg.max_markets_per_family,
+            "family_prefix_len": cfg.shield.family_prefix_len,
+            "exchange_indexes": [0],
+            "min_hours_to_close": 24,
+            "min_hours_left_in_program": 6,
+            "max_day_move": 0.08,
+            "max_volume_24h": 5000,
+            "requote_ticks": 1,
+        }
+    )
+
+
+def _rfq_passes_fast_independence(event: sbe.RfqCreatedEvent) -> bool:
+    if event.allowed_leg_misses is None:
+        return False
+    if not (2 <= len(event.legs) <= 6):
+        return False
+    seen_markets: set[str] = set()
+    seen_events: set[str] = set()
+    seen_series: set[str] = set()
+    seen_games: set[str] = set()
+    for leg in event.legs:
+        if not leg.market_ticker or not leg.event_ticker:
+            return False
+        if leg.market_ticker in seen_markets or leg.event_ticker in seen_events:
+            return False
+        series = leg.event_ticker.split("-", 1)[0]
+        if series in seen_series:
+            return False
+        game = rfq_pricer.extract_game_key(leg.event_ticker)
+        if game is not None:
+            if game in seen_games:
+                return False
+            seen_games.add(game)
+        seen_markets.add(leg.market_ticker)
+        seen_events.add(leg.event_ticker)
+        seen_series.add(series)
+    return True
+
+
+def _trade_hits_order(side: str, price: float, trade: sbe.TradeEvent) -> tuple[bool, bool]:
+    if trade.is_block_trade or trade.count <= 0.0:
+        return False, False
+    hitting_taker = "no" if side == "yes" else "yes"
+    if trade.taker_side != hitting_taker:
+        return False, False
+    side_trade_price = trade.yes_price if side == "yes" else round(1.0 - trade.yes_price, 6)
+    through = side_trade_price < price - EPS
+    at = abs(side_trade_price - price) < EPS
+    return through, at
+
+
+class SBEShadowEngine:
+    def __init__(self, client: KalshiClient, cfg: ShadowConfig | None = None):
+        self.client = client
+        self.cfg = cfg or ShadowConfig()
+        self.lp_cfg = build_lp_shadow_cfg(self.cfg)
+        self.store = ShadowStore(self.cfg.db_path)
+        self.books = BookManager()
+        self.shield = ToxicFlowShield(self.cfg.shield, self.lp_cfg, in_book=False)
+        self.recorder = (
+            SBERecorder(
+                self.cfg.tape_dir,
+                prefix="prod_sbe",
+                rotate_max_bytes=16 * 1024 * 1024,
+                rotate_interval_s=1800.0,
+            )
+            if self.cfg.record_tape
+            else None
+        )
+
+        self.programs: dict[str, lp.Program] = {}
+        self.quotes_meta: dict[str, catalog.Quote] = {}
+        self.shadow_orders: dict[str, _ShadowOrderState] = {}
+        self.ghost_orders: dict[str, _GhostOrderState] = {}
+        self.held_positions: dict[tuple[str, str], float] = collections.defaultdict(float)
+        self._last_accrued_by_ticker: dict[str, float] = {}
+
+        self.leg_cache: dict[str, tuple[float, rfq_pricer.LegQuote]] = {}
+        self._leg_fetch_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=2000)
+        self._queued_leg_tickers: set[str] = set()
+        self._recorded_rfq_ids: set[str] = set()
+        self._recorded_rfq_combos: set[str] = set()
+        self._last_rfq_db_ts: float = 0.0
+
+        self.cf_buffers: dict[str, crypto_pricer.TickBuffer] = {
+            "BRTI": crypto_pricer.TickBuffer("BRTI"),
+            "ETHUSD_RTI": crypto_pricer.TickBuffer("ETHUSD_RTI"),
+            "SOLUSD_RTI": crypto_pricer.TickBuffer("SOLUSD_RTI"),
+        }
+        self.crypto_orders: dict[str, _CryptoShadowOrder] = {}
+        self._subscribed_tickers: set[str] = set()
+
+        self.started_ts = time.time()
+        self.events_total = 0
+        self.rfqs_seen = 0
+        self.rfqs_independent = 0
+        self.rfqs_quoted = 0
+        self.cf_ticks = 0
+        self.crypto_signals_count = 0
+        self.weather_signals_count = 0
+        self.lp_fills_count = 0
+        self.counterfactual_saves_count = 0
+        self.shield_cancels: collections.Counter[str] = collections.Counter()
+        self._latencies: collections.deque[float] = collections.deque(maxlen=4096)
+
+    def _select_lp_candidates(self) -> tuple[dict[str, lp.Program], dict[str, catalog.Quote], list[lp.SideQuote]]:
+        programs = lp.load_programs(self.client)
+        series = {s["ticker"]: s for s in self.client.series_list()}
+        quotes: dict[str, catalog.Quote] = {}
+        tickers_by_reward = sorted(programs.keys(), key=lambda t: -programs[t].reward_day)[:2000]
+        for i in range(0, len(tickers_by_reward), 200):
+            chunk = tickers_by_reward[i : i + 200]
+            data = self.client.get("/markets", tickers=",".join(chunk), limit=len(chunk))
+            for m in data.get("markets") or []:
+                t = m.get("ticker", "")
+                if t not in programs or m.get("status") not in ("active", "open"):
+                    continue
+                ev_t = m.get("event_ticker") or ""
+                st = programs[t].series_ticker or ev_t.split("-", 1)[0]
+                s_info = series.get(st) or {}
+                cat = s_info.get("category") or ""
+                fee_type = s_info.get("fee_type") or "quadratic"
+                fee_mult = float(s_info.get("fee_multiplier") or 1.0)
+                ranges = [
+                    (dollars(r.get("start")), dollars(r.get("end")), dollars(r.get("step")))
+                    for r in (m.get("price_ranges") or [])
+                ]
+                quotes[t] = catalog.Quote(
+                    ticker=t,
+                    event_ticker=ev_t,
+                    series_ticker=st,
+                    category=cat,
+                    fee_type=fee_type,
+                    fee_multiplier=fee_mult,
+                    title=m.get("title") or "",
+                    yes_sub_title=m.get("yes_sub_title") or "",
+                    mutually_exclusive=False,
+                    n_event_markets=1,
+                    yes_bid=dollars(m.get("yes_bid_dollars")),
+                    yes_ask=dollars(m.get("yes_ask_dollars")),
+                    yes_bid_size=count(m.get("yes_bid_size_fp")),
+                    yes_ask_size=count(m.get("yes_ask_size_fp")),
+                    last_price=dollars(m.get("last_price_dollars")),
+                    volume=count(m.get("volume_fp")),
+                    volume_24h=count(m.get("volume_24h_fp")),
+                    open_interest=count(m.get("open_interest_fp")),
+                    open_ts=catalog.ts(m.get("open_time")),
+                    close_ts=catalog.ts(m.get("close_time")),
+                    expected_expiration_ts=catalog.ts(m.get("expected_expiration_time")),
+                    can_close_early=bool(m.get("can_close_early")),
+                    rules="",
+                    price_ranges=ranges,
+                    previous_price=catalog.day_ago_price(m),
+                    exchange_index=int(m.get("exchange_index") or 0),
+                )
+        now_ts = time.time()
+        eligible = [
+            t
+            for t, p in programs.items()
+            if t in quotes and not lp.market_reasons(p, quotes[t], self.lp_cfg, now_ts)
+        ]
+        books = lp.fetch_books(self.client, sorted(eligible))
+        ranked = lp.rank(
+            programs,
+            quotes,
+            books,
+            self.lp_cfg,
+            self.cfg.bankroll_usd,
+            now_ts,
+            held=dict(self.held_positions),
+        )
+        return programs, quotes, ranked
+
+    def place_shadow_lp_quote(
+        self,
+        ticker: str,
+        side: str,
+        price: float,
+        contracts: float,
+        queue_ahead: float,
+        reward_day: float,
+        *,
+        closing: bool = False,
+        now_ts: float | None = None,
+    ) -> str | None:
+        ts = time.time() if now_ts is None else now_ts
+        if not self.shield.can_quote(ticker, price, closing=closing, now=ts):
+            return None
+        for st in self.shadow_orders.values():
+            if st.cancel_effective_ts is None and st.quote.ticker == ticker and st.quote.side == side:
+                return None
+        cid = f"sbe-{uuid.uuid4().hex[:16]}"
+        fam = self.shield.family_of(ticker)
+        tq = TrackedQuote(
+            client_order_id=cid,
+            exchange_order_id=cid,
+            ticker=ticker,
+            family=fam,
+            side=side,
+            price=round(price, 4),
+            contracts=float(contracts),
+            initial_queue_ahead=float(queue_ahead),
+            placed_ts=ts,
+            closing=closing,
+        )
+        self.shield.register_quote(tq)
+        self.shadow_orders[cid] = _ShadowOrderState(
+            quote=tq,
+            remaining=float(contracts),
+            queue_ahead=float(queue_ahead),
+            reward_day=reward_day,
+        )
+        self.store.insert_lp_quote(tq, reward_day)
+        return cid
+
+    def _apply_shield_actions(self, actions: list[Any], ts: float) -> None:
+        for act in actions:
+            if isinstance(act, CancelAction):
+                self.shield_cancels[act.reason] += 1
+                st = self.shadow_orders.get(act.client_order_id)
+                if st is None or st.cancel_effective_ts is not None:
+                    continue
+                st.cancel_effective_ts = ts + CANCEL_LATENCY_S
+                st.cancel_reason = act.reason
+                self.store.close_lp_quote(act.client_order_id, "cancelled", ts, act.reason)
+                if act.reason in ("queue_drained", "sweep_detected", "family_contagion", "would_cross"):
+                    self.ghost_orders[act.client_order_id] = _GhostOrderState(
+                        client_order_id=act.client_order_id,
+                        ticker=st.quote.ticker,
+                        side=st.quote.side,
+                        price=st.quote.price,
+                        remaining=st.remaining,
+                        queue_ahead=st.queue_ahead,
+                        expires_ts=ts + LEGACY_REST_CYCLE_S,
+                        shield_reason=act.reason,
+                        closing=st.quote.closing,
+                    )
+            elif isinstance(act, RequoteAction):
+                self.shield_cancels[f"requote:{act.reason}"] += 1
+                st = self.shadow_orders.get(act.client_order_id)
+                if st is None:
+                    continue
+                self.shield.remove_quote(act.client_order_id, now=ts)
+                self.shadow_orders.pop(act.client_order_id, None)
+                self.store.close_lp_quote(act.client_order_id, "requoted", ts, act.reason)
+                book = self.books.get(act.ticker)
+                prog = self.programs.get(act.ticker)
+                if book and prog:
+                    q_ahead = book.queue_ahead(act.side, act.new_price)
+                    self.place_shadow_lp_quote(
+                        act.ticker,
+                        act.side,
+                        act.new_price,
+                        act.contracts,
+                        q_ahead,
+                        prog.reward_day,
+                        closing=act.closing,
+                        now_ts=ts,
+                    )
+            elif isinstance(act, CloseAction):
+                book = self.books.get(act.ticker)
+                prog = self.programs.get(act.ticker)
+                if book is None or prog is None:
+                    continue
+                levels = book.yes_levels() if act.close_side == "yes" else book.no_levels()
+                side_score = lp.score_side(levels, prog.target, prog.discount, 0.01)
+                if side_score.ref is not None:
+                    q_ahead = book.queue_ahead(act.close_side, side_score.ref)
+                    self.place_shadow_lp_quote(
+                        act.ticker,
+                        act.close_side,
+                        side_score.ref,
+                        act.contracts,
+                        q_ahead,
+                        prog.reward_day,
+                        closing=True,
+                        now_ts=ts,
+                    )
+
+    def _prune_cancelled_and_ghosts(self, ts: float) -> None:
+        done_orders = [
+            cid
+            for cid, st in self.shadow_orders.items()
+            if st.cancel_effective_ts is not None and ts >= st.cancel_effective_ts
+        ]
+        for cid in done_orders:
+            self.shield.remove_quote(cid, now=ts)
+            self.shadow_orders.pop(cid, None)
+        expired_ghosts = [cid for cid, g in self.ghost_orders.items() if ts >= g.expires_ts]
+        for cid in expired_ghosts:
+            self.ghost_orders.pop(cid, None)
+
+    def _simulate_trade_on_lp(self, trade: sbe.TradeEvent, ts: float) -> list[CloseAction]:
+        self._prune_cancelled_and_ghosts(ts)
+        book = self.books.get(trade.market_ticker)
+        mid = book.mid() if book else None
+        close_actions: list[CloseAction] = []
+
+        for cid, st in list(self.shadow_orders.items()):
+            if st.quote.ticker != trade.market_ticker or st.remaining <= EPS:
+                continue
+            through, at = _trade_hits_order(st.quote.side, st.quote.price, trade)
+            if not (through or at):
+                continue
+            size = trade.count
+            if at:
+                take = min(st.queue_ahead, size)
+                st.queue_ahead -= take
+                size -= take
+            if not (through or (at and size > EPS)):
+                continue
+            qty = st.remaining if through else min(st.remaining, size)
+            st.remaining -= qty
+            self.lp_fills_count += 1
+            self.store.insert_lp_fill(
+                cid,
+                st.quote.ticker,
+                st.quote.side,
+                st.quote.price,
+                qty,
+                st.quote.closing,
+                ts,
+                mid,
+                counterfactual=False,
+            )
+            if st.quote.closing:
+                opp = "no" if st.quote.side == "yes" else "yes"
+                self.held_positions[(st.quote.ticker, opp)] = max(
+                    0.0, self.held_positions[(st.quote.ticker, opp)] - qty
+                )
+            else:
+                self.held_positions[(st.quote.ticker, st.quote.side)] += qty
+                close_actions.append(
+                    CloseAction(
+                        ticker=st.quote.ticker,
+                        close_side="no" if st.quote.side == "yes" else "yes",
+                        contracts=qty,
+                        source_client_order_id=cid,
+                        fill_price=st.quote.price,
+                    )
+                )
+            if st.remaining <= EPS:
+                self.shield.remove_quote(cid, now=ts)
+                self.shadow_orders.pop(cid, None)
+                self.store.close_lp_quote(cid, "filled", ts)
+
+        for cid, g in list(self.ghost_orders.items()):
+            if g.ticker != trade.market_ticker or g.remaining <= EPS:
+                continue
+            through, at = _trade_hits_order(g.side, g.price, trade)
+            if not (through or at):
+                continue
+            size = trade.count
+            if at:
+                take = min(g.queue_ahead, size)
+                g.queue_ahead -= take
+                size -= take
+            if not (through or (at and size > EPS)):
+                continue
+            qty = g.remaining if through else min(g.remaining, size)
+            g.remaining -= qty
+            self.counterfactual_saves_count += 1
+            self.store.insert_lp_fill(
+                cid,
+                g.ticker,
+                g.side,
+                g.price,
+                qty,
+                g.closing,
+                ts,
+                mid,
+                counterfactual=True,
+                shield_reason=g.shield_reason,
+            )
+            if g.remaining <= EPS:
+                self.ghost_orders.pop(cid, None)
+
+        return close_actions
+
+    def handle_main_event(self, item: Any, now_ts: float | None = None) -> None:
+        ts = time.time() if now_ts is None else now_ts
+        self.events_total += 1
+        send_ms = getattr(item, "sending_ts_ms", None)
+        if isinstance(send_ms, int) and send_ms > 0:
+            self._latencies.append(ts * 1000.0 - send_ms)
+
+        if isinstance(item, sbe.OrderbookSnapshot):
+            book = self.books.get(item.market_ticker)
+            if book is not None:
+                actions = self.shield.on_snapshot(item, book, now=ts)
+                self._apply_shield_actions(actions, ts)
+        elif isinstance(item, sbe.OrderbookDelta):
+            if self.recorder is not None:
+                self.recorder.record(item)
+            book = self.books.get(item.market_ticker)
+            if book is not None:
+                actions = self.shield.on_delta(item, book, now=ts)
+                self._apply_shield_actions(actions, ts)
+        elif isinstance(item, sbe.TradeEvent):
+            if self.recorder is not None:
+                self.recorder.record(item)
+            close_actions = self._simulate_trade_on_lp(item, ts)
+            if close_actions:
+                self._apply_shield_actions(close_actions, ts)
+            book = self.books.get(item.market_ticker)
+            actions = self.shield.on_trade(item, book, now=ts)
+            self._apply_shield_actions(actions, ts)
+        elif isinstance(item, sbe.RfqCreatedEvent):
+            self.rfqs_seen += 1
+            if _rfq_passes_fast_independence(item):
+                self.rfqs_independent += 1
+                if self.recorder is not None:
+                    self.recorder.record(item)
+                self._evaluate_rfq(item, ts)
+        elif isinstance(item, sbe.RfqDeletedEvent):
+            if item.rfq_id in self._recorded_rfq_ids:
+                self.store.mark_rfq_deleted(item.rfq_id, ts)
+                self._recorded_rfq_ids.discard(item.rfq_id)
+
+    def _evaluate_rfq(self, event: sbe.RfqCreatedEvent, ts: float) -> None:
+        legs: list[rfq_pricer.LegQuote] = []
+        missing: list[str] = []
+        for leg in event.legs:
+            cached = self.leg_cache.get(leg.market_ticker)
+            if cached is None or ts - cached[0] > 120.0:
+                missing.append(leg.market_ticker)
+            else:
+                base = cached[1]
+                legs.append(
+                    rfq_pricer.LegQuote(
+                        market_ticker=base.market_ticker,
+                        event_ticker=leg.event_ticker or base.event_ticker,
+                        category=base.category,
+                        side=leg.side,
+                        yes_bid=base.yes_bid,
+                        yes_ask=base.yes_ask,
+                        depth=base.depth,
+                        series_ticker=base.series_ticker,
+                    )
+                )
+        if missing:
+            for mt in missing:
+                if mt not in self._queued_leg_tickers and not self._leg_fetch_queue.full():
+                    self._queued_leg_tickers.add(mt)
+                    with contextlib.suppress(asyncio.QueueFull):
+                        self._leg_fetch_queue.put_nowait(mt)
+            return
+
+        req = rfq_pricer.RfqRequest(
+            rfq_id=event.rfq_id,
+            legs=legs,
+            allowed_leg_misses=event.allowed_leg_misses,
+            contracts=max(1, int(event.contracts or 1)),
+            target_cost_usd=event.target_cost,
+            market_ticker=event.market_ticker,
+            collection_ticker=event.mve_collection_ticker,
+            created_ts=ts,
+        )
+        decision = rfq_pricer.generate_rfq_quote(req, self.cfg.rfq)
+        if decision.should_quote:
+            self.rfqs_quoted += 1
+        should_store = (
+            event.market_ticker not in self._recorded_rfq_combos
+            and (ts - self._last_rfq_db_ts >= 2.0 or len(self._recorded_rfq_combos) < 25)
+        )
+        if should_store:
+            self.store.insert_rfq_signal(event, decision, ts)
+            self._recorded_rfq_ids.add(event.rfq_id)
+            self._recorded_rfq_combos.add(event.market_ticker)
+            if len(self._recorded_rfq_combos) > 5000:
+                self._recorded_rfq_combos.clear()
+            self._last_rfq_db_ts = ts
+
+    def handle_feed_event(self, item: Any, now_ts: float | None = None) -> None:
+        ts = time.time() if now_ts is None else now_ts
+        if not isinstance(item, sbe.CfBenchmarks5HzEvent):
+            return
+        self.cf_ticks += 1
+        if self.recorder is not None:
+            self.recorder.record(item)
+        buf = self.cf_buffers.get(item.index_id)
+        if buf is not None:
+            buf.push(item.source_ts_ms / 1000.0, item.value_usd)
+        for ticker, order in list(self.crypto_orders.items()):
+            if order.index_id != item.index_id:
+                continue
+            if abs(item.value_usd - order.spot_at_place) >= order.delta_cancel_usd:
+                self.store.update_crypto_signal(order.row_id, "delta_cancelled", f"spot_move={item.value_usd - order.spot_at_place:+.2f}")
+                self.crypto_orders.pop(ticker, None)
+
+    def flush_accruals_and_heartbeat(self, now_ts: float | None = None) -> dict[str, Any]:
+        ts = time.time() if now_ts is None else now_ts
+        for cid in list(self.shadow_orders):
+            self.shield.accrual.flush(cid, ts)
+        snaps = self.shield.accrual.snapshots_by_ticker()
+        active_cnt = len(self.shadow_orders)
+        for ticker, total_usd in snaps.items():
+            prev = self._last_accrued_by_ticker.get(ticker, 0.0)
+            delta = total_usd - prev
+            if delta > 1e-6:
+                self.store.insert_lp_accrual(ts, ticker, total_usd, delta, active_cnt)
+                self._last_accrued_by_ticker[ticker] = total_usd
+
+        lat = sorted(self._latencies)
+        p50 = lat[len(lat) // 2] if lat else None
+        p95 = lat[int(len(lat) * 0.95)] if lat else None
+        elapsed = max(ts - self.started_ts, 1.0)
+        hb = {
+            "ts": ts,
+            "events_total": self.events_total,
+            "events_per_sec": round(self.events_total / elapsed, 2),
+            "wire_p50_ms": round(p50, 1) if p50 is not None else None,
+            "wire_p95_ms": round(p95, 1) if p95 is not None else None,
+            "books_tracked": len(self.books.books),
+            "lp_active_quotes": active_cnt,
+            "lp_accrued_total_usd": round(self.shield.accrual.total_accrued(), 4),
+            "lp_fills": self.lp_fills_count,
+            "lp_counterfactual_saves": self.counterfactual_saves_count,
+            "lp_shield_cancels": dict(self.shield_cancels),
+            "rfqs_seen": self.rfqs_seen,
+            "rfqs_independent": self.rfqs_independent,
+            "rfqs_quoted": self.rfqs_quoted,
+            "cf_ticks": self.cf_ticks,
+            "crypto_signals": self.crypto_signals_count,
+            "weather_signals": self.weather_signals_count,
+        }
+        self.store.insert_heartbeat(hb)
+        self.store.commit()
+        if self.cfg.record_tape:
+            prune_tape_dir(self.cfg.tape_dir, self.cfg.max_tape_bytes)
+        return hb
+
+    async def _leg_fetcher_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            batch: list[str] = []
+            try:
+                first = await asyncio.wait_for(self._leg_fetch_queue.get(), timeout=1.0)
+                batch.append(first)
+            except asyncio.TimeoutError:
+                continue
+            while len(batch) < 50 and not self._leg_fetch_queue.empty():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    batch.append(self._leg_fetch_queue.get_nowait())
+            try:
+                rows = await asyncio.to_thread(self._fetch_leg_quotes, batch)
+                now_ts = time.time()
+                for lq in rows:
+                    self.leg_cache[lq.market_ticker] = (now_ts, lq)
+            except Exception:
+                pass
+            finally:
+                for t in batch:
+                    self._queued_leg_tickers.discard(t)
+
+    def _fetch_leg_quotes(self, tickers: list[str]) -> list[rfq_pricer.LegQuote]:
+        out: list[rfq_pricer.LegQuote] = []
+        data = self.client.get("/markets", tickers=",".join(tickers), limit=len(tickers))
+        for m in data.get("markets") or []:
+            yb = dollars(m.get("yes_bid_dollars"))
+            ya = dollars(m.get("yes_ask_dollars"))
+            if not (0.0 < yb < ya < 1.0):
+                continue
+            depth = min(count(m.get("yes_bid_size_fp") or 50), count(m.get("yes_ask_size_fp") or 50))
+            ev = m.get("event_ticker") or ""
+            st = m.get("series_ticker") or ev.split("-", 1)[0]
+            out.append(
+                rfq_pricer.LegQuote(
+                    market_ticker=m["ticker"],
+                    event_ticker=ev,
+                    category=m.get("category") or st,
+                    side="yes",
+                    yes_bid=yb,
+                    yes_ask=ya,
+                    depth=max(depth, 10.0),
+                    series_ticker=st,
+                )
+            )
+        return out
+
+    async def _lp_refresh_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                programs, quotes, ranked = await asyncio.to_thread(self._select_lp_candidates)
+                self.programs = programs
+                self.quotes_meta = quotes
+                for t, prog in programs.items():
+                    self.shield.set_program(prog)
+                picked: list[lp.SideQuote] = []
+                fam_counts: dict[str, set[str]] = collections.defaultdict(set)
+                at_risk = sum(
+                    st.quote.price * st.remaining
+                    for st in self.shadow_orders.values()
+                    if not st.quote.closing and st.cancel_effective_ts is None
+                )
+                budget = self.cfg.capital_fraction * self.cfg.bankroll_usd
+                for sq in ranked:
+                    if len(picked) + len(self.shadow_orders) >= self.cfg.max_lp_quotes:
+                        break
+                    fam = self.shield.family_of(sq.ticker)
+                    if sq.ticker not in fam_counts[fam] and len(fam_counts[fam]) >= self.cfg.max_markets_per_family:
+                        continue
+                    if not sq.closing and at_risk + sq.at_risk > budget:
+                        continue
+                    picked.append(sq)
+                    fam_counts[fam].add(sq.ticker)
+                    if not sq.closing:
+                        at_risk += sq.at_risk
+
+                new_tickers = sorted({sq.ticker for sq in picked} - self._subscribed_tickers)
+                for _ in range(20):
+                    if main_ws.connected or stop_event.is_set():
+                        break
+                    await asyncio.sleep(0.25)
+                if new_tickers and main_ws.connected:
+                    await main_ws.subscribe(["orderbook_delta", "trade"], market_tickers=new_tickers)
+                    self._subscribed_tickers.update(new_tickers)
+
+                now_ts = time.time()
+                for sq in picked:
+                    prog = programs.get(sq.ticker)
+                    if prog is None:
+                        continue
+                    self.place_shadow_lp_quote(
+                        sq.ticker,
+                        sq.side,
+                        sq.price,
+                        sq.contracts,
+                        sq.queue_ahead,
+                        prog.reward_day,
+                        closing=sq.closing,
+                        now_ts=now_ts,
+                    )
+                self.store.commit()
+            except Exception as exc:
+                print(json.dumps({"sbe_shadow_err": "lp_refresh", "detail": repr(exc)}), flush=True)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.lp_refresh_s)
+
+    async def _crypto_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                surfaces = await asyncio.to_thread(crypto_pricer.scan_live_crypto, self.client)
+                now_ts = time.time()
+                for surf in surfaces:
+                    live_tick = self.cf_buffers[surf.index_id].latest() if surf.index_id in self.cf_buffers else None
+                    spot = live_tick.price if live_tick is not None else surf.spot
+                    rvol = surf.realized_vol
+                    if rvol is None or surf.atm_implied_vol is None or (surf.atm_implied_vol - rvol) < 0.20:
+                        continue
+                    for opp in surf.opportunities:
+                        edge = opp.edge_vs_mid
+                        if abs(edge) < 0.06 or opp.ticker in self.crypto_orders:
+                            continue
+                        side = "yes" if edge > 0 else "no"
+                        price = opp.market_bid if side == "yes" else round(1.0 - opp.market_ask, 4)
+                        if price < 0.15 or price > 0.90:
+                            continue
+                        row_id = self.store.insert_crypto_signal(
+                            now_ts,
+                            opp.ticker,
+                            opp.event_ticker,
+                            surf.index_id,
+                            spot,
+                            opp.strike,
+                            surf.tau_sec,
+                            rvol,
+                            opp.implied_vol,
+                            opp.fair_prob,
+                            opp.market_bid,
+                            opp.market_ask,
+                            edge,
+                            side,
+                            opp.delta_cancel_usd,
+                        )
+                        self.crypto_orders[opp.ticker] = _CryptoShadowOrder(
+                            row_id=row_id,
+                            ticker=opp.ticker,
+                            event_ticker=opp.event_ticker,
+                            index_id=surf.index_id,
+                            side=side,
+                            price=price,
+                            spot_at_place=spot,
+                            delta_cancel_usd=opp.delta_cancel_usd,
+                            placed_ts=now_ts,
+                        )
+                        self.crypto_signals_count += 1
+                self.store.commit()
+            except Exception as exc:
+                print(json.dumps({"sbe_shadow_err": "crypto_loop", "detail": repr(exc)}), flush=True)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.crypto_refresh_s)
+
+    async def _weather_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                reports = await asyncio.to_thread(weather_anchor.scan_live_weather, self.client)
+                now_ts = time.time()
+                for rep in reports:
+                    for sig in rep.signals:
+                        if (
+                            sig.hard_bound_state in ("dead", "locked")
+                            or abs(sig.edge_vs_mid) >= 0.12
+                            or sig.favorite_side is not None
+                        ):
+                            self.store.insert_weather_signal(now_ts, sig, rep)
+                            self.weather_signals_count += 1
+                self.store.commit()
+            except Exception as exc:
+                print(json.dumps({"sbe_shadow_err": "weather_loop", "detail": repr(exc)}), flush=True)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.weather_refresh_s)
+
+    async def _heartbeat_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.heartbeat_s)
+            hb = self.flush_accruals_and_heartbeat()
+            print(json.dumps({"sbe_shadow_heartbeat": hb}), flush=True)
+
+    async def run(self) -> dict[str, Any]:
+        stop_event = asyncio.Event()
+        main_ws = KalshiSBEStream(
+            self.client,
+            env="prod",
+            endpoint="external-api-ws",
+            book_manager=self.books,
+        )
+        feeds_ws = KalshiSBEStream(
+            self.client,
+            env="prod",
+            endpoint="external-feeds",
+        )
+
+        async def _consume_main() -> None:
+            async with main_ws:
+                await main_ws.subscribe(["communications"])
+                async for item in main_ws:
+                    self.handle_main_event(item)
+                    if stop_event.is_set():
+                        break
+
+        async def _consume_feeds() -> None:
+            async with feeds_ws:
+                await feeds_ws.subscribe(
+                    ["cfbenchmarks_value_5hz"],
+                    index_ids=["BRTI", "ETHUSD_RTI", "SOLUSD_RTI"],
+                )
+                async for item in feeds_ws:
+                    self.handle_feed_event(item)
+                    if stop_event.is_set():
+                        break
+
+        async def _timer() -> None:
+            if self.cfg.duration_s is not None:
+                await asyncio.sleep(self.cfg.duration_s)
+                stop_event.set()
+                await main_ws.close()
+                await feeds_ws.close()
+
+        tasks = [
+            asyncio.create_task(_consume_main()),
+            asyncio.create_task(_consume_feeds()),
+            asyncio.create_task(self._lp_refresh_loop(main_ws, stop_event)),
+            asyncio.create_task(self._leg_fetcher_loop(stop_event)),
+            asyncio.create_task(self._crypto_loop(stop_event)),
+            asyncio.create_task(self._weather_loop(stop_event)),
+            asyncio.create_task(self._heartbeat_loop(stop_event)),
+        ]
+        if self.cfg.duration_s is not None:
+            tasks.append(asyncio.create_task(_timer()))
+
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            stop_event.set()
+            hb = self.flush_accruals_and_heartbeat()
+            if self.recorder is not None:
+                self.recorder.close()
+            self.store.close()
+        return hb
+
+
+def sbe_status(db_path: str | Path = DEFAULT_SHADOW_DB) -> dict[str, Any]:
+    path = Path(db_path)
+    if not path.exists():
+        return {"error": f"shadow database not found at {path}"}
+    con = sqlite3.connect(path)
+    con.row_factory = sqlite3.Row
+    try:
+        hb = con.execute("SELECT * FROM sbe_heartbeats ORDER BY ts DESC LIMIT 1").fetchone()
+        first_hb = con.execute("SELECT MIN(ts) AS ts FROM sbe_heartbeats").fetchone()
+        lp_quotes = con.execute("SELECT status, COUNT(*) AS c FROM sbe_lp_quotes GROUP BY status").fetchall()
+        lp_fills = con.execute(
+            "SELECT is_counterfactual, COUNT(*) AS c, COALESCE(SUM(price * contracts), 0) AS notional "
+            "FROM sbe_lp_fills GROUP BY is_counterfactual"
+        ).fetchall()
+        rfq_tot = con.execute(
+            "SELECT COUNT(*) AS evaluated, COALESCE(SUM(should_quote), 0) AS quoted FROM sbe_rfq_signals"
+        ).fetchone()
+        crypto_tot = con.execute(
+            "SELECT status, COUNT(*) AS c FROM sbe_crypto_signals GROUP BY status"
+        ).fetchall()
+        weather_tot = con.execute(
+            "SELECT hard_state, COUNT(*) AS c FROM sbe_weather_signals GROUP BY hard_state"
+        ).fetchall()
+        uptime_h = ((hb["ts"] - first_hb["ts"]) / 3600.0) if hb and first_hb and first_hb["ts"] else 0.0
+        accrued = float(hb["lp_accrued_total_usd"]) if hb else 0.0
+        pace_day = (accrued / (uptime_h / 24.0)) if uptime_h > 0.05 else 0.0
+        return {
+            "db_path": str(path),
+            "uptime_hours": round(uptime_h, 2),
+            "latest_heartbeat": dict(hb) if hb else None,
+            "lp_accrued_pace_usd_day": round(pace_day, 2),
+            "lp_quotes_by_status": {r["status"]: r["c"] for r in lp_quotes},
+            "lp_fills_vs_counterfactual_saves": [dict(r) for r in lp_fills],
+            "rfq_signals": dict(rfq_tot) if rfq_tot else {},
+            "crypto_signals_by_status": {r["status"]: r["c"] for r in crypto_tot},
+            "weather_signals_by_state": {r["hard_state"]: r["c"] for r in weather_tot},
+        }
+    finally:
+        con.close()

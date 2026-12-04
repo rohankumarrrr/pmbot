@@ -1,0 +1,742 @@
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Literal, Mapping, Sequence
+
+from ..kalshi.fees import fee_per_contract, fee_rate, order_fee
+
+Side = Literal["yes", "no"]
+
+_GAME_KEY_RE = re.compile(r"^\d{2}[A-Z]{3}\d{2}[A-Z]{3,}$")
+
+
+@dataclass(frozen=True, slots=True)
+class LegQuote:
+    market_ticker: str
+    event_ticker: str
+    category: str
+    side: Side
+    yes_bid: float
+    yes_ask: float
+    depth: float
+    series_ticker: str = ""
+
+    def __post_init__(self) -> None:
+        if self.side not in ("yes", "no"):
+            raise ValueError(f"invalid side: {self.side!r}")
+        if not (0.0 <= self.yes_bid <= self.yes_ask <= 1.0):
+            raise ValueError(f"invalid yes bid/ask bounds: {self.yes_bid}, {self.yes_ask}")
+        if self.depth < 0.0:
+            raise ValueError(f"negative depth: {self.depth}")
+
+    @property
+    def effective_series_ticker(self) -> str:
+        if self.series_ticker:
+            return self.series_ticker
+        return self.event_ticker.split("-", 1)[0]
+
+    @property
+    def leg_bid(self) -> float:
+        return self.yes_bid if self.side == "yes" else 1.0 - self.yes_ask
+
+    @property
+    def leg_ask(self) -> float:
+        return self.yes_ask if self.side == "yes" else 1.0 - self.yes_bid
+
+    @property
+    def leg_mid(self) -> float:
+        return 0.5 * (self.leg_bid + self.leg_ask)
+
+    @property
+    def leg_spread(self) -> float:
+        return self.leg_ask - self.leg_bid
+
+    @property
+    def is_two_sided(self) -> bool:
+        return 0.0 < self.yes_bid < self.yes_ask < 1.0
+
+
+@dataclass(frozen=True, slots=True)
+class RfqRequest:
+    rfq_id: str
+    legs: tuple[LegQuote, ...] | list[LegQuote]
+    allowed_leg_misses: int | None
+    contracts: int = 1
+    target_cost_usd: float | None = None
+    market_ticker: str = ""
+    collection_ticker: str = ""
+    fee_type: str = "quadratic_with_combo_maker_fees"
+    fee_multiplier: float = 1.0
+    created_ts: float = 0.0
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "legs", tuple(self.legs))
+        if self.contracts < 0:
+            raise ValueError(f"negative contracts: {self.contracts}")
+        if self.target_cost_usd is not None and self.target_cost_usd <= 0.0:
+            raise ValueError(f"non-positive target_cost_usd: {self.target_cost_usd}")
+
+
+@dataclass(frozen=True, slots=True)
+class RfqPricerConfig:
+    bankroll_usd: float = 500.0
+    kelly_fraction: float = 0.25
+    max_notional_per_rfq_usd: float = 25.0
+    max_bankroll_pct_per_rfq: float = 0.05
+    correlation_haircut: float = 0.02
+    edge_margin: float = 0.015
+    min_leg_depth: float = 10.0
+    max_leg_spread: float = 0.15
+    tick_size: float = 0.01
+    max_dual_bid_price: float = 0.75
+    require_distinct_categories: bool = False
+    require_distinct_series: bool = True
+    allow_correlated_override: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class CorrelationAssessment:
+    accepted: bool
+    correlation_risk: bool
+    reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class FairValueBounds:
+    required_wins: int
+    p_low: float
+    p_mid: float
+    p_high: float
+    effective_low: float
+    effective_high: float
+
+
+@dataclass(frozen=True, slots=True)
+class RfqQuoteDecision:
+    rfq_id: str
+    should_quote: bool
+    yes_bid: float
+    no_bid: float
+    contracts: int
+    bounds: FairValueBounds | None
+    correlation: CorrelationAssessment
+    ev_yes_conservative: float
+    ev_no_conservative: float
+    ev_yes_mid: float
+    ev_no_mid: float
+    max_contracts_yes: int
+    max_contracts_no: int
+    kelly_notional_yes: float
+    kelly_notional_no: float
+    rejection_reasons: tuple[str, ...]
+
+
+def extract_game_key(event_ticker: str) -> str | None:
+    parts = event_ticker.upper().split("-")
+    for part in parts[1:]:
+        if _GAME_KEY_RE.match(part):
+            return part
+    return None
+
+
+def check_independence(
+    legs: Sequence[LegQuote],
+    allowed_leg_misses: int | None,
+    *,
+    require_distinct_categories: bool = False,
+    require_distinct_series: bool = True,
+) -> CorrelationAssessment:
+    reasons: list[str] = []
+    correlation_risk = False
+
+    if len(legs) < 2:
+        reasons.append("too_few_legs")
+
+    if allowed_leg_misses is None:
+        reasons.append("missing_allowed_leg_misses")
+    elif allowed_leg_misses < 0 or allowed_leg_misses >= len(legs):
+        reasons.append("invalid_allowed_leg_misses")
+
+    seen_markets: set[str] = set()
+    seen_events: set[str] = set()
+    seen_games: set[str] = set()
+    seen_series: set[str] = set()
+    seen_categories: set[str] = set()
+
+    for leg in legs:
+        if leg.market_ticker in seen_markets:
+            correlation_risk = True
+            if "duplicate_market_ticker" not in reasons:
+                reasons.append("duplicate_market_ticker")
+        seen_markets.add(leg.market_ticker)
+
+        if leg.event_ticker in seen_events:
+            correlation_risk = True
+            if "duplicate_event_ticker" not in reasons:
+                reasons.append("duplicate_event_ticker")
+        seen_events.add(leg.event_ticker)
+
+        game_key = extract_game_key(leg.event_ticker)
+        if game_key is not None:
+            if game_key in seen_games:
+                correlation_risk = True
+                if "same_game_correlation" not in reasons:
+                    reasons.append("same_game_correlation")
+            seen_games.add(game_key)
+
+        series = leg.effective_series_ticker
+        if require_distinct_series and series:
+            if series in seen_series:
+                correlation_risk = True
+                if "duplicate_series_ticker" not in reasons:
+                    reasons.append("duplicate_series_ticker")
+            seen_series.add(series)
+
+        category = leg.category.strip().lower()
+        if require_distinct_categories and category:
+            if category in seen_categories:
+                correlation_risk = True
+                if "duplicate_category" not in reasons:
+                    reasons.append("duplicate_category")
+            seen_categories.add(category)
+
+    return CorrelationAssessment(
+        accepted=len(reasons) == 0,
+        correlation_risk=correlation_risk,
+        reasons=tuple(reasons),
+    )
+
+
+def poisson_binomial_pmf(probabilities: Sequence[float]) -> tuple[float, ...]:
+    dp = [1.0]
+    for raw_p in probabilities:
+        p = min(max(float(raw_p), 0.0), 1.0)
+        q = 1.0 - p
+        next_dp = [0.0] * (len(dp) + 1)
+        for wins, prob in enumerate(dp):
+            next_dp[wins] += prob * q
+            next_dp[wins + 1] += prob * p
+        dp = next_dp
+    return tuple(dp)
+
+
+def poisson_binomial_at_least(probabilities: Sequence[float], min_wins: int) -> float:
+    n = len(probabilities)
+    if min_wins <= 0:
+        return 1.0
+    if min_wins > n:
+        return 0.0
+    if min_wins == n:
+        return math.prod(min(max(float(p), 0.0), 1.0) for p in probabilities)
+    pmf = poisson_binomial_pmf(probabilities)
+    return min(1.0, max(0.0, sum(pmf[min_wins:])))
+
+
+def combo_win_probability(probabilities: Sequence[float], allowed_leg_misses: int) -> float:
+    n = len(probabilities)
+    if allowed_leg_misses < 0 or allowed_leg_misses >= n:
+        raise ValueError(f"allowed_leg_misses={allowed_leg_misses} invalid for n={n}")
+    return poisson_binomial_at_least(probabilities, n - allowed_leg_misses)
+
+
+def compute_fair_value_bounds(
+    legs: Sequence[LegQuote],
+    allowed_leg_misses: int,
+    correlation_haircut: float = 0.02,
+) -> FairValueBounds:
+    if correlation_haircut < 0.0:
+        raise ValueError(f"negative correlation_haircut: {correlation_haircut}")
+    required_wins = len(legs) - allowed_leg_misses
+    p_low = poisson_binomial_at_least([leg.leg_bid for leg in legs], required_wins)
+    p_mid = poisson_binomial_at_least([leg.leg_mid for leg in legs], required_wins)
+    p_high = poisson_binomial_at_least([leg.leg_ask for leg in legs], required_wins)
+    effective_low = max(0.0, p_low - correlation_haircut)
+    effective_high = min(1.0, p_high + correlation_haircut)
+    return FairValueBounds(
+        required_wins=required_wins,
+        p_low=p_low,
+        p_mid=p_mid,
+        p_high=p_high,
+        effective_low=effective_low,
+        effective_high=effective_high,
+    )
+
+
+def _floor_tick(price: float, tick_size: float) -> float:
+    if price < tick_size - 1e-12:
+        return 0.0
+    ticks = math.floor(price / tick_size + 1e-9)
+    floored = round(ticks * tick_size, 6)
+    max_price = round(1.0 - tick_size, 6)
+    return min(max(floored, 0.0), max_price)
+
+
+def _is_valid_tick(price: float, tick_size: float) -> bool:
+    if price == 0.0:
+        return True
+    scaled = price / tick_size
+    return abs(scaled - round(scaled)) < 1e-7
+
+
+def validate_rfq_quote(
+    yes_bid: float,
+    no_bid: float,
+    tick_size: float = 0.01,
+    max_dual_bid_price: float = 0.75,
+) -> tuple[bool, tuple[str, ...]]:
+    reasons: list[str] = []
+    if yes_bid < 0.0 or no_bid < 0.0:
+        reasons.append("negative_bid")
+    if yes_bid >= 1.0 or no_bid >= 1.0:
+        reasons.append("bid_at_or_above_one")
+    if yes_bid == 0.0 and no_bid == 0.0:
+        reasons.append("both_bids_zero")
+    if not _is_valid_tick(yes_bid, tick_size) or not _is_valid_tick(no_bid, tick_size):
+        reasons.append("invalid_tick_increment")
+    if yes_bid + no_bid >= 1.0 - 1e-9:
+        reasons.append("sum_ge_one")
+    if yes_bid > max_dual_bid_price + 1e-9 and no_bid > max_dual_bid_price + 1e-9:
+        reasons.append("dual_bid_exceeds_cap")
+    return (len(reasons) == 0, tuple(reasons))
+
+
+def max_profitable_bid(
+    conservative_prob: float,
+    edge_margin: float,
+    maker_fee_rate: float,
+    tick_size: float = 0.01,
+) -> float:
+    target = conservative_prob - edge_margin
+    if target < tick_size:
+        return 0.0
+    if maker_fee_rate <= 0.0:
+        raw = target
+    else:
+        b_linear = 1.0 + maker_fee_rate
+        discriminant = b_linear * b_linear - 4.0 * maker_fee_rate * target
+        if discriminant < 0.0:
+            return 0.0
+        raw = (b_linear - math.sqrt(discriminant)) / (2.0 * maker_fee_rate)
+    bid = _floor_tick(raw, tick_size)
+    while bid >= tick_size - 1e-12:
+        fee = maker_fee_rate * bid * (1.0 - bid)
+        if conservative_prob - bid - fee >= edge_margin - 1e-12:
+            return bid
+        bid = _floor_tick(bid - tick_size, tick_size)
+    return 0.0
+
+
+def binary_kelly_fraction(win_prob: float, effective_cost: float) -> float:
+    if not (0.0 < effective_cost < 1.0):
+        return 0.0
+    if win_prob <= effective_cost:
+        return 0.0
+    return min(1.0, (win_prob - effective_cost) / (1.0 - effective_cost))
+
+
+def _resolve_requested_contracts(request: RfqRequest, bid_price: float) -> int:
+    if request.contracts > 0:
+        return request.contracts
+    if request.target_cost_usd is not None and bid_price > 0.0:
+        return max(1, math.floor(request.target_cost_usd / bid_price))
+    return 1
+
+
+def generate_rfq_quote(
+    request: RfqRequest,
+    config: RfqPricerConfig | None = None,
+) -> RfqQuoteDecision:
+    cfg = config or RfqPricerConfig()
+    correlation = check_independence(
+        request.legs,
+        request.allowed_leg_misses,
+        require_distinct_categories=cfg.require_distinct_categories,
+        require_distinct_series=cfg.require_distinct_series,
+    )
+
+    structural_blocks = tuple(
+        r for r in correlation.reasons
+        if r in ("too_few_legs", "missing_allowed_leg_misses", "invalid_allowed_leg_misses")
+    )
+    if structural_blocks or (correlation.correlation_risk and not cfg.allow_correlated_override):
+        return RfqQuoteDecision(
+            rfq_id=request.rfq_id,
+            should_quote=False,
+            yes_bid=0.0,
+            no_bid=0.0,
+            contracts=request.contracts,
+            bounds=None,
+            correlation=correlation,
+            ev_yes_conservative=0.0,
+            ev_no_conservative=0.0,
+            ev_yes_mid=0.0,
+            ev_no_mid=0.0,
+            max_contracts_yes=0,
+            max_contracts_no=0,
+            kelly_notional_yes=0.0,
+            kelly_notional_no=0.0,
+            rejection_reasons=correlation.reasons,
+        )
+
+    assert request.allowed_leg_misses is not None
+    quality_reasons: list[str] = []
+    min_depth = min(leg.depth for leg in request.legs)
+    if min_depth < cfg.min_leg_depth:
+        quality_reasons.append("insufficient_leg_depth")
+    if any(leg.leg_spread > cfg.max_leg_spread + 1e-12 for leg in request.legs):
+        quality_reasons.append("wide_leg_spread")
+
+    bounds = compute_fair_value_bounds(
+        request.legs,
+        request.allowed_leg_misses,
+        correlation_haircut=cfg.correlation_haircut,
+    )
+
+    if quality_reasons:
+        return RfqQuoteDecision(
+            rfq_id=request.rfq_id,
+            should_quote=False,
+            yes_bid=0.0,
+            no_bid=0.0,
+            contracts=request.contracts,
+            bounds=bounds,
+            correlation=correlation,
+            ev_yes_conservative=0.0,
+            ev_no_conservative=0.0,
+            ev_yes_mid=0.0,
+            ev_no_mid=0.0,
+            max_contracts_yes=0,
+            max_contracts_no=0,
+            kelly_notional_yes=0.0,
+            kelly_notional_no=0.0,
+            rejection_reasons=tuple(quality_reasons),
+        )
+
+    maker_rate = fee_rate(True, request.fee_type, request.fee_multiplier)
+    yes_bid = max_profitable_bid(bounds.effective_low, cfg.edge_margin, maker_rate, cfg.tick_size)
+    no_bid = max_profitable_bid(1.0 - bounds.effective_high, cfg.edge_margin, maker_rate, cfg.tick_size)
+
+    while yes_bid > 0.0 and no_bid > 0.0 and (
+        yes_bid + no_bid >= 1.0 - 1e-9
+        or (yes_bid > cfg.max_dual_bid_price + 1e-9 and no_bid > cfg.max_dual_bid_price + 1e-9)
+    ):
+        if yes_bid >= no_bid:
+            yes_bid = _floor_tick(yes_bid - cfg.tick_size, cfg.tick_size)
+        else:
+            no_bid = _floor_tick(no_bid - cfg.tick_size, cfg.tick_size)
+
+    notional_cap = min(cfg.max_notional_per_rfq_usd, cfg.bankroll_usd * cfg.max_bankroll_pct_per_rfq)
+
+    def side_metrics(bid: float, p_cons: float, p_mid_side: float) -> tuple[float, float, float, int]:
+        if bid <= 0.0:
+            return 0.0, 0.0, 0.0, 0
+        unit_fee = fee_per_contract(bid, True, request.fee_type, request.fee_multiplier)
+        eff_cost = bid + unit_fee
+        ev_cons = p_cons - eff_cost
+        ev_mid_val = p_mid_side - eff_cost
+        if ev_cons <= 0.0 or ev_mid_val <= 0.0:
+            return ev_cons, ev_mid_val, 0.0, 0
+        k_full = binary_kelly_fraction(p_cons, eff_cost)
+        kelly_usd = min(cfg.kelly_fraction * k_full * cfg.bankroll_usd, notional_cap)
+        max_qty = min(math.floor(kelly_usd / eff_cost), math.floor(min_depth)) if eff_cost > 0.0 else 0
+        return ev_cons, ev_mid_val, kelly_usd, max(0, max_qty)
+
+    ev_yes_cons, ev_yes_mid, kelly_yes_usd, max_qty_yes = side_metrics(
+        yes_bid, bounds.effective_low, bounds.p_mid
+    )
+    ev_no_cons, ev_no_mid, kelly_no_usd, max_qty_no = side_metrics(
+        no_bid, 1.0 - bounds.effective_high, 1.0 - bounds.p_mid
+    )
+
+    req_qty_yes = _resolve_requested_contracts(request, yes_bid) if yes_bid > 0.0 else 0
+    req_qty_no = _resolve_requested_contracts(request, no_bid) if no_bid > 0.0 else 0
+
+    final_yes_bid = yes_bid if (yes_bid > 0.0 and req_qty_yes <= max_qty_yes and ev_yes_cons > 0.0) else 0.0
+    final_no_bid = no_bid if (no_bid > 0.0 and req_qty_no <= max_qty_no and ev_no_cons > 0.0) else 0.0
+
+    valid, val_reasons = validate_rfq_quote(
+        final_yes_bid, final_no_bid, tick_size=cfg.tick_size, max_dual_bid_price=cfg.max_dual_bid_price
+    )
+    rejection_reasons: list[str] = []
+    if not valid:
+        if yes_bid == 0.0 and no_bid == 0.0:
+            rejection_reasons.append("no_positive_ev_bid")
+        elif (yes_bid > 0.0 and final_yes_bid == 0.0) or (no_bid > 0.0 and final_no_bid == 0.0):
+            rejection_reasons.append("exceeds_risk_or_kelly_cap")
+        else:
+            rejection_reasons.extend(val_reasons)
+
+    quoted_contracts = max(
+        req_qty_yes if final_yes_bid > 0.0 else 0,
+        req_qty_no if final_no_bid > 0.0 else 0,
+    )
+
+    return RfqQuoteDecision(
+        rfq_id=request.rfq_id,
+        should_quote=valid,
+        yes_bid=final_yes_bid,
+        no_bid=final_no_bid,
+        contracts=quoted_contracts if valid else request.contracts,
+        bounds=bounds,
+        correlation=correlation,
+        ev_yes_conservative=ev_yes_cons if final_yes_bid > 0.0 else 0.0,
+        ev_no_conservative=ev_no_cons if final_no_bid > 0.0 else 0.0,
+        ev_yes_mid=ev_yes_mid if final_yes_bid > 0.0 else 0.0,
+        ev_no_mid=ev_no_mid if final_no_bid > 0.0 else 0.0,
+        max_contracts_yes=max_qty_yes,
+        max_contracts_no=max_qty_no,
+        kelly_notional_yes=kelly_yes_usd,
+        kelly_notional_no=kelly_no_usd,
+        rejection_reasons=tuple(rejection_reasons),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class RfqCreatedEvent:
+    rfq_id: str
+    leg_tickers: tuple[tuple[str, Side], ...]
+    allowed_leg_misses: int | None
+    contracts: int = 1
+    target_cost_usd: float | None = None
+    market_ticker: str = ""
+    collection_ticker: str = ""
+    fee_type: str = "quadratic_with_combo_maker_fees"
+    fee_multiplier: float = 1.0
+    ts: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class RfqDeletedEvent:
+    rfq_id: str
+    reason: str = "deleted"
+    ts: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class RfqAcceptedEvent:
+    rfq_id: str
+    maker_side: Side
+    fill_price: float
+    contracts: int
+    ts: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class RfqSettlementEvent:
+    rfq_id: str
+    combo_won: bool
+    ts: float = 0.0
+
+
+@dataclass(slots=True)
+class ShadowRfqRecord:
+    rfq_id: str
+    created_ts: float
+    decision: RfqQuoteDecision
+    fee_type: str
+    fee_multiplier: float
+    status: str = "open"
+    deleted_ts: float | None = None
+    delete_reason: str | None = None
+    filled_side: Side | None = None
+    fill_price: float | None = None
+    filled_contracts: int = 0
+    expected_ev_usd: float = 0.0
+    realized_pnl_usd: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowReplaySummary:
+    rfqs_seen: int
+    rfqs_quoted: int
+    rfqs_rejected: int
+    rfqs_deleted: int
+    fills_simulated: int
+    settled_fills: int
+    expected_ev_usd: float
+    realized_pnl_usd: float
+    max_drawdown_usd: float
+    rejection_counts: dict[str, int]
+
+
+@dataclass
+class RfqShadowTracker:
+    config: RfqPricerConfig = field(default_factory=RfqPricerConfig)
+    records: dict[str, ShadowRfqRecord] = field(default_factory=dict)
+    _equity_curve: list[float] = field(default_factory=lambda: [0.0])
+
+    def on_rfq_created(
+        self,
+        event: RfqCreatedEvent,
+        leg_books: Mapping[str, LegQuote],
+    ) -> RfqQuoteDecision:
+        legs: list[LegQuote] = []
+        missing: list[str] = []
+        for market_ticker, side in event.leg_tickers:
+            book = leg_books.get(market_ticker)
+            if book is None:
+                missing.append(market_ticker)
+                continue
+            legs.append(
+                LegQuote(
+                    market_ticker=book.market_ticker,
+                    event_ticker=book.event_ticker,
+                    category=book.category,
+                    side=side,
+                    yes_bid=book.yes_bid,
+                    yes_ask=book.yes_ask,
+                    depth=book.depth,
+                    series_ticker=book.series_ticker,
+                )
+            )
+
+        if missing:
+            corr = CorrelationAssessment(False, False, ("missing_leg_orderbook",))
+            decision = RfqQuoteDecision(
+                rfq_id=event.rfq_id,
+                should_quote=False,
+                yes_bid=0.0,
+                no_bid=0.0,
+                contracts=event.contracts,
+                bounds=None,
+                correlation=corr,
+                ev_yes_conservative=0.0,
+                ev_no_conservative=0.0,
+                ev_yes_mid=0.0,
+                ev_no_mid=0.0,
+                max_contracts_yes=0,
+                max_contracts_no=0,
+                kelly_notional_yes=0.0,
+                kelly_notional_no=0.0,
+                rejection_reasons=("missing_leg_orderbook",),
+            )
+        else:
+            req = RfqRequest(
+                rfq_id=event.rfq_id,
+                legs=legs,
+                allowed_leg_misses=event.allowed_leg_misses,
+                contracts=event.contracts,
+                target_cost_usd=event.target_cost_usd,
+                market_ticker=event.market_ticker,
+                collection_ticker=event.collection_ticker,
+                fee_type=event.fee_type,
+                fee_multiplier=event.fee_multiplier,
+                created_ts=event.ts,
+            )
+            decision = generate_rfq_quote(req, self.config)
+
+        self.records[event.rfq_id] = ShadowRfqRecord(
+            rfq_id=event.rfq_id,
+            created_ts=event.ts,
+            decision=decision,
+            fee_type=event.fee_type,
+            fee_multiplier=event.fee_multiplier,
+            status="quoted" if decision.should_quote else "rejected",
+        )
+        return decision
+
+    def on_rfq_deleted(self, event: RfqDeletedEvent) -> None:
+        rec = self.records.get(event.rfq_id)
+        if rec is None:
+            return
+        rec.deleted_ts = event.ts
+        rec.delete_reason = event.reason
+        if rec.status == "quoted":
+            rec.status = "deleted"
+
+    def on_rfq_accepted(self, event: RfqAcceptedEvent) -> bool:
+        rec = self.records.get(event.rfq_id)
+        if rec is None or not rec.decision.should_quote or rec.status != "quoted":
+            return False
+        our_bid = rec.decision.yes_bid if event.maker_side == "yes" else rec.decision.no_bid
+        if our_bid <= 0.0 or event.fill_price > our_bid + 1e-9:
+            return False
+        max_qty = (
+            rec.decision.max_contracts_yes
+            if event.maker_side == "yes"
+            else rec.decision.max_contracts_no
+        )
+        if event.contracts <= 0 or event.contracts > max_qty:
+            return False
+
+        ev_unit = (
+            rec.decision.ev_yes_mid
+            if event.maker_side == "yes"
+            else rec.decision.ev_no_mid
+        )
+        rec.status = "filled"
+        rec.filled_side = event.maker_side
+        rec.fill_price = our_bid
+        rec.filled_contracts = event.contracts
+        rec.expected_ev_usd = ev_unit * event.contracts
+        return True
+
+    def on_settlement(self, event: RfqSettlementEvent) -> float:
+        rec = self.records.get(event.rfq_id)
+        if rec is None or rec.status != "filled" or rec.filled_side is None or rec.fill_price is None:
+            return 0.0
+        won = event.combo_won if rec.filled_side == "yes" else (not event.combo_won)
+        payout = float(rec.filled_contracts) if won else 0.0
+        cost = rec.fill_price * rec.filled_contracts
+        fee = order_fee(
+            rec.fill_price,
+            rec.filled_contracts,
+            True,
+            rec.fee_type,
+            rec.fee_multiplier,
+        )
+        pnl = payout - cost - fee
+        rec.realized_pnl_usd = pnl
+        rec.status = "settled"
+        self._equity_curve.append(self._equity_curve[-1] + pnl)
+        return pnl
+
+    def summary(self) -> ShadowReplaySummary:
+        rejection_counts: dict[str, int] = {}
+        quoted = 0
+        rejected = 0
+        deleted = 0
+        fills = 0
+        settled = 0
+        expected_ev = 0.0
+        realized = 0.0
+
+        for rec in self.records.values():
+            if rec.decision.should_quote:
+                quoted += 1
+            else:
+                rejected += 1
+                for reason in rec.decision.rejection_reasons:
+                    rejection_counts[reason] = rejection_counts.get(reason, 0) + 1
+            if rec.status == "deleted":
+                deleted += 1
+            if rec.filled_side is not None:
+                fills += 1
+                expected_ev += rec.expected_ev_usd
+            if rec.realized_pnl_usd is not None:
+                settled += 1
+                realized += rec.realized_pnl_usd
+
+        peak = self._equity_curve[0]
+        max_dd = 0.0
+        for equity in self._equity_curve:
+            if equity > peak:
+                peak = equity
+            dd = peak - equity
+            if dd > max_dd:
+                max_dd = dd
+
+        return ShadowReplaySummary(
+            rfqs_seen=len(self.records),
+            rfqs_quoted=quoted,
+            rfqs_rejected=rejected,
+            rfqs_deleted=deleted,
+            fills_simulated=fills,
+            settled_fills=settled,
+            expected_ev_usd=expected_ev,
+            realized_pnl_usd=realized,
+            max_drawdown_usd=max_dd,
+            rejection_counts=rejection_counts,
+        )
