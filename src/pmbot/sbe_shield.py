@@ -324,6 +324,9 @@ class ToxicFlowShield:
         self._recent_pre_delta_depth: dict[tuple[str, str, float], tuple[float, float]] = {}
 
     def family_of(self, ticker: str) -> str:
+        parts = ticker.split("-")
+        if len(parts) >= 2 and parts[0] == "KXRT":
+            return f"{parts[0]}-{parts[1]}"
         return lp.family(ticker, self._lp_cfg)
 
     def set_program(self, program: lp.Program) -> None:

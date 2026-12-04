@@ -188,7 +188,7 @@ class ShadowConfig:
     min_contracts: int = 10
     contracts_per_side: int = 100
     max_markets_per_family: int = 3
-    lp_refresh_s: float = 900.0
+    lp_refresh_s: float = 300.0
     crypto_refresh_s: float = 60.0
     weather_refresh_s: float = 300.0
     heartbeat_s: float = 60.0
@@ -212,6 +212,7 @@ class _ShadowOrderState:
     queue_ahead: float
     cancel_effective_ts: float | None = None
     cancel_reason: str | None = None
+    ghost_eligible: bool = False
     reward_day: float = 0.0
 
 
@@ -239,10 +240,12 @@ class _CryptoShadowOrder:
     spot_at_place: float
     delta_cancel_usd: float
     placed_ts: float
+    adverse_sign: int = 1
     contracts: float = 10.0
     remaining: float = 10.0
     cancel_effective_ts: float | None = None
     cancel_reason: str | None = None
+    ghost_eligible: bool = False
 
 
 @dataclass(slots=True)
@@ -800,19 +803,13 @@ class SBEShadowEngine:
                     continue
                 st.cancel_effective_ts = ts + CANCEL_LATENCY_S
                 st.cancel_reason = act.reason
+                st.ghost_eligible = act.reason in (
+                    "queue_drained",
+                    "sweep_detected",
+                    "family_contagion",
+                    "would_cross",
+                )
                 self.store.close_lp_quote(act.client_order_id, "cancelled", ts, act.reason)
-                if act.reason in ("queue_drained", "sweep_detected", "family_contagion", "would_cross"):
-                    self.ghost_orders[act.client_order_id] = _GhostOrderState(
-                        client_order_id=act.client_order_id,
-                        ticker=st.quote.ticker,
-                        side=st.quote.side,
-                        price=st.quote.price,
-                        remaining=st.remaining,
-                        queue_ahead=st.queue_ahead,
-                        expires_ts=ts + LEGACY_REST_CYCLE_S,
-                        shield_reason=act.reason,
-                        closing=st.quote.closing,
-                    )
             elif isinstance(act, RequoteAction):
                 self.shield_cancels[f"requote:{act.reason}"] += 1
                 st = self.shadow_orders.get(act.client_order_id)
@@ -862,8 +859,21 @@ class SBEShadowEngine:
             if st.cancel_effective_ts is not None and ts >= st.cancel_effective_ts
         ]
         for cid in done_orders:
+            st = self.shadow_orders.pop(cid, None)
             self.shield.remove_quote(cid, now=ts)
-            self.shadow_orders.pop(cid, None)
+            if st is not None and st.ghost_eligible and st.remaining > EPS and st.cancel_reason is not None:
+                eff_ts = st.cancel_effective_ts if st.cancel_effective_ts is not None else ts
+                self.ghost_orders[cid] = _GhostOrderState(
+                    client_order_id=cid,
+                    ticker=st.quote.ticker,
+                    side=st.quote.side,
+                    price=st.quote.price,
+                    remaining=st.remaining,
+                    queue_ahead=st.queue_ahead,
+                    expires_ts=eff_ts + LEGACY_REST_CYCLE_S,
+                    shield_reason=st.cancel_reason,
+                    closing=st.quote.closing,
+                )
         expired_ghosts = [cid for cid, g in self.ghost_orders.items() if ts >= g.expires_ts]
         for cid in expired_ghosts:
             self.ghost_orders.pop(cid, None)
@@ -1050,17 +1060,32 @@ class SBEShadowEngine:
                 self._recorded_rfq_combos.clear()
             self._last_rfq_db_ts = ts
 
-    def _simulate_trade_on_crypto(self, trade: sbe.TradeEvent, ts: float) -> None:
+    def _prune_crypto_cancelled_and_ghosts(self, ts: float) -> None:
         done = [
             t
             for t, o in self.crypto_orders.items()
             if o.cancel_effective_ts is not None and ts >= o.cancel_effective_ts
         ]
         for t in done:
-            self.crypto_orders.pop(t, None)
+            o = self.crypto_orders.pop(t, None)
+            if o is not None and o.ghost_eligible and o.remaining > EPS and o.cancel_reason is not None:
+                eff_ts = o.cancel_effective_ts if o.cancel_effective_ts is not None else ts
+                self.crypto_ghosts[o.row_id] = _CryptoGhostOrder(
+                    row_id=o.row_id,
+                    ticker=o.ticker,
+                    event_ticker=o.event_ticker,
+                    side=o.side,
+                    price=o.price,
+                    remaining=o.remaining,
+                    expires_ts=eff_ts + LEGACY_REST_CYCLE_S,
+                    cancel_reason=o.cancel_reason,
+                )
         expired_g = [rid for rid, g in self.crypto_ghosts.items() if ts >= g.expires_ts]
         for rid in expired_g:
             self.crypto_ghosts.pop(rid, None)
+
+    def _simulate_trade_on_crypto(self, trade: sbe.TradeEvent, ts: float) -> None:
+        self._prune_crypto_cancelled_and_ghosts(ts)
 
         order = self.crypto_orders.get(trade.market_ticker)
         if order is not None and order.remaining > EPS:
@@ -1119,24 +1144,18 @@ class SBEShadowEngine:
         buf = self.cf_buffers.get(item.index_id)
         if buf is not None:
             buf.push(item.source_ts_ms / 1000.0, item.value_usd)
+        self._prune_crypto_cancelled_and_ghosts(ts)
         for ticker, order in list(self.crypto_orders.items()):
             if order.index_id != item.index_id or order.cancel_effective_ts is not None:
                 continue
-            if abs(item.value_usd - order.spot_at_place) >= order.delta_cancel_usd:
-                reason = f"spot_move={item.value_usd - order.spot_at_place:+.2f}"
+            spot_move = item.value_usd - order.spot_at_place
+            adverse_move = order.adverse_sign * spot_move
+            if adverse_move >= order.delta_cancel_usd:
+                reason = f"adverse_spot_move={spot_move:+.2f}"
                 order.cancel_effective_ts = ts + CANCEL_LATENCY_S
                 order.cancel_reason = reason
+                order.ghost_eligible = True
                 self.store.update_crypto_signal(order.row_id, "delta_cancelled", reason)
-                self.crypto_ghosts[order.row_id] = _CryptoGhostOrder(
-                    row_id=order.row_id,
-                    ticker=order.ticker,
-                    event_ticker=order.event_ticker,
-                    side=order.side,
-                    price=order.price,
-                    remaining=order.remaining,
-                    expires_ts=ts + LEGACY_REST_CYCLE_S,
-                    cancel_reason=reason,
-                )
 
     def _prune_memory_caches(self, ts: float) -> None:
         stale_legs = [k for k, (cached_ts, _) in self.leg_cache.items() if ts - cached_ts > 300.0]
@@ -1159,6 +1178,8 @@ class SBEShadowEngine:
 
     def flush_accruals_and_heartbeat(self, now_ts: float | None = None) -> dict[str, Any]:
         ts = time.time() if now_ts is None else now_ts
+        self._prune_cancelled_and_ghosts(ts)
+        self._prune_crypto_cancelled_and_ghosts(ts)
         for cid in list(self.shadow_orders):
             self.shield.accrual.flush(cid, ts)
         snaps = self.shield.accrual.snapshots_by_ticker()
@@ -1326,6 +1347,11 @@ class SBEShadowEngine:
                         price = opp.market_bid if side == "yes" else round(1.0 - opp.market_ask, 4)
                         if price < 0.15 or price > 0.90:
                             continue
+                        adverse_sign = -1 if side == "yes" else 1
+                        max_fair_move = max(0.025, 0.5 * abs(edge))
+                        adverse_cancel_usd = crypto_pricer.delta_cancel_threshold_usd(opp.delta, max_fair_move)
+                        if live_tick is not None and adverse_sign * (spot - surf.spot) >= 0.5 * adverse_cancel_usd:
+                            continue
                         row_id = self.store.insert_crypto_signal(
                             now_ts,
                             opp.ticker,
@@ -1341,7 +1367,7 @@ class SBEShadowEngine:
                             opp.market_ask,
                             edge,
                             side,
-                            opp.delta_cancel_usd,
+                            adverse_cancel_usd,
                         )
                         self.crypto_orders[opp.ticker] = _CryptoShadowOrder(
                             row_id=row_id,
@@ -1351,8 +1377,9 @@ class SBEShadowEngine:
                             side=side,
                             price=price,
                             spot_at_place=spot,
-                            delta_cancel_usd=opp.delta_cancel_usd,
+                            delta_cancel_usd=adverse_cancel_usd,
                             placed_ts=now_ts,
+                            adverse_sign=adverse_sign,
                         )
                         self.crypto_signals_count += 1
                         if opp.ticker not in self._subscribed_crypto_trades:
@@ -1483,13 +1510,17 @@ def sbe_status(db_path: str | Path = DEFAULT_SHADOW_DB) -> dict[str, Any]:
         weather_tot = con.execute(
             "SELECT hard_state, COUNT(*) AS c FROM sbe_weather_signals GROUP BY hard_state"
         ).fetchall()
+        acc_row = con.execute("SELECT COALESCE(SUM(delta_usd), 0.0) AS total FROM sbe_lp_accruals").fetchone()
         uptime_h = ((hb["ts"] - first_hb["ts"]) / 3600.0) if hb and first_hb and first_hb["ts"] else 0.0
-        accrued = float(hb["lp_accrued_total_usd"]) if hb else 0.0
-        pace_day = (accrued / (uptime_h / 24.0)) if uptime_h > 0.05 else 0.0
+        session_accrued = float(hb["lp_accrued_total_usd"]) if hb else 0.0
+        all_time_accrued = max(session_accrued, float(acc_row["total"]) if acc_row else 0.0)
+        pace_day = (all_time_accrued / (uptime_h / 24.0)) if uptime_h > 0.05 else 0.0
         return {
             "db_path": str(path),
             "uptime_hours": round(uptime_h, 2),
             "latest_heartbeat": dict(hb) if hb else None,
+            "lp_accrued_all_time_usd": round(all_time_accrued, 4),
+            "lp_accrued_session_usd": round(session_accrued, 4),
             "lp_accrued_pace_usd_day": round(pace_day, 2),
             "lp_quotes_by_status": {r["status"]: r["c"] for r in lp_quotes},
             "lp_fills_vs_counterfactual_saves": [dict(r) for r in lp_fills],
