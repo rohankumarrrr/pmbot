@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import gc
 import json
 import sqlite3
 import time
@@ -119,6 +120,20 @@ CREATE TABLE IF NOT EXISTS sbe_crypto_signals (
     cancel_reason TEXT
 );
 
+CREATE TABLE IF NOT EXISTS sbe_crypto_fills (
+    id TEXT PRIMARY KEY,
+    signal_id INTEGER NOT NULL,
+    ticker TEXT NOT NULL,
+    event_ticker TEXT NOT NULL,
+    side TEXT NOT NULL,
+    price REAL NOT NULL,
+    contracts REAL NOT NULL,
+    fill_ts REAL NOT NULL,
+    spot_at_fill REAL,
+    is_counterfactual INTEGER NOT NULL DEFAULT 0,
+    cancel_reason TEXT
+);
+
 CREATE TABLE IF NOT EXISTS sbe_weather_signals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -224,6 +239,22 @@ class _CryptoShadowOrder:
     spot_at_place: float
     delta_cancel_usd: float
     placed_ts: float
+    contracts: float = 10.0
+    remaining: float = 10.0
+    cancel_effective_ts: float | None = None
+    cancel_reason: str | None = None
+
+
+@dataclass(slots=True)
+class _CryptoGhostOrder:
+    row_id: int
+    ticker: str
+    event_ticker: str
+    side: str
+    price: float
+    remaining: float
+    expires_ts: float
+    cancel_reason: str
 
 
 class ShadowStore:
@@ -398,6 +429,40 @@ class ShadowStore:
         self.con.execute(
             "UPDATE sbe_crypto_signals SET status=?, cancel_reason=? WHERE id=?",
             [status, reason, row_id],
+        )
+
+    def insert_crypto_fill(
+        self,
+        signal_id: int,
+        ticker: str,
+        event_ticker: str,
+        side: str,
+        price: float,
+        contracts: float,
+        ts: float,
+        spot: float | None,
+        *,
+        counterfactual: bool = False,
+        cancel_reason: str | None = None,
+    ) -> None:
+        self.con.execute(
+            """INSERT INTO sbe_crypto_fills
+               (id, signal_id, ticker, event_ticker, side, price, contracts, fill_ts, spot_at_fill,
+                is_counterfactual, cancel_reason)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                uuid.uuid4().hex,
+                signal_id,
+                ticker,
+                event_ticker,
+                side,
+                price,
+                contracts,
+                ts,
+                spot,
+                int(counterfactual),
+                cancel_reason,
+            ],
         )
 
     def insert_weather_signal(self, ts: float, sig: weather_anchor.WeatherSignal, report: weather_anchor.WeatherEventReport) -> None:
@@ -596,7 +661,12 @@ class SBEShadowEngine:
             "SOLUSD_RTI": crypto_pricer.TickBuffer("SOLUSD_RTI"),
         }
         self.crypto_orders: dict[str, _CryptoShadowOrder] = {}
+        self.crypto_ghosts: dict[int, _CryptoGhostOrder] = {}
         self._subscribed_tickers: set[str] = set()
+        self._subscribed_crypto_trades: set[str] = set()
+        self._heartbeat_seq: int = 0
+        self.crypto_fills_count: int = 0
+        self.crypto_counterfactual_saves: int = 0
 
         self.started_ts = time.time()
         self.events_total = 0
@@ -910,6 +980,7 @@ class SBEShadowEngine:
             close_actions = self._simulate_trade_on_lp(item, ts)
             if close_actions:
                 self._apply_shield_actions(close_actions, ts)
+            self._simulate_trade_on_crypto(item, ts)
             book = self.books.get(item.market_ticker)
             actions = self.shield.on_trade(item, book, now=ts)
             self._apply_shield_actions(actions, ts)
@@ -979,6 +1050,65 @@ class SBEShadowEngine:
                 self._recorded_rfq_combos.clear()
             self._last_rfq_db_ts = ts
 
+    def _simulate_trade_on_crypto(self, trade: sbe.TradeEvent, ts: float) -> None:
+        done = [
+            t
+            for t, o in self.crypto_orders.items()
+            if o.cancel_effective_ts is not None and ts >= o.cancel_effective_ts
+        ]
+        for t in done:
+            self.crypto_orders.pop(t, None)
+        expired_g = [rid for rid, g in self.crypto_ghosts.items() if ts >= g.expires_ts]
+        for rid in expired_g:
+            self.crypto_ghosts.pop(rid, None)
+
+        order = self.crypto_orders.get(trade.market_ticker)
+        if order is not None and order.remaining > EPS:
+            through, at = _trade_hits_order(order.side, order.price, trade)
+            if through or at:
+                qty = order.remaining if through else min(order.remaining, trade.count)
+                order.remaining -= qty
+                self.crypto_fills_count += 1
+                buf = self.cf_buffers.get(order.index_id)
+                spot = buf.latest().price if buf and buf.latest() else order.spot_at_place
+                self.store.insert_crypto_fill(
+                    order.row_id,
+                    order.ticker,
+                    order.event_ticker,
+                    order.side,
+                    order.price,
+                    qty,
+                    ts,
+                    spot,
+                    counterfactual=False,
+                )
+                if order.remaining <= EPS:
+                    self.store.update_crypto_signal(order.row_id, "filled")
+                    self.crypto_orders.pop(trade.market_ticker, None)
+
+        for rid, g in list(self.crypto_ghosts.items()):
+            if g.ticker != trade.market_ticker or g.remaining <= EPS:
+                continue
+            through, at = _trade_hits_order(g.side, g.price, trade)
+            if through or at:
+                qty = g.remaining if through else min(g.remaining, trade.count)
+                g.remaining -= qty
+                self.crypto_counterfactual_saves += 1
+                self.store.insert_crypto_fill(
+                    g.row_id,
+                    g.ticker,
+                    g.event_ticker,
+                    g.side,
+                    g.price,
+                    qty,
+                    ts,
+                    None,
+                    counterfactual=True,
+                    cancel_reason=g.cancel_reason,
+                )
+                if g.remaining <= EPS:
+                    self.crypto_ghosts.pop(rid, None)
+
     def handle_feed_event(self, item: Any, now_ts: float | None = None) -> None:
         ts = time.time() if now_ts is None else now_ts
         if not isinstance(item, sbe.CfBenchmarks5HzEvent):
@@ -990,11 +1120,42 @@ class SBEShadowEngine:
         if buf is not None:
             buf.push(item.source_ts_ms / 1000.0, item.value_usd)
         for ticker, order in list(self.crypto_orders.items()):
-            if order.index_id != item.index_id:
+            if order.index_id != item.index_id or order.cancel_effective_ts is not None:
                 continue
             if abs(item.value_usd - order.spot_at_place) >= order.delta_cancel_usd:
-                self.store.update_crypto_signal(order.row_id, "delta_cancelled", f"spot_move={item.value_usd - order.spot_at_place:+.2f}")
-                self.crypto_orders.pop(ticker, None)
+                reason = f"spot_move={item.value_usd - order.spot_at_place:+.2f}"
+                order.cancel_effective_ts = ts + CANCEL_LATENCY_S
+                order.cancel_reason = reason
+                self.store.update_crypto_signal(order.row_id, "delta_cancelled", reason)
+                self.crypto_ghosts[order.row_id] = _CryptoGhostOrder(
+                    row_id=order.row_id,
+                    ticker=order.ticker,
+                    event_ticker=order.event_ticker,
+                    side=order.side,
+                    price=order.price,
+                    remaining=order.remaining,
+                    expires_ts=ts + LEGACY_REST_CYCLE_S,
+                    cancel_reason=reason,
+                )
+
+    def _prune_memory_caches(self, ts: float) -> None:
+        stale_legs = [k for k, (cached_ts, _) in self.leg_cache.items() if ts - cached_ts > 300.0]
+        for k in stale_legs:
+            self.leg_cache.pop(k, None)
+        if len(self.leg_cache) > 10000:
+            oldest = sorted(self.leg_cache.items(), key=lambda kv: kv[1][0])[: len(self.leg_cache) - 8000]
+            for k, _ in oldest:
+                self.leg_cache.pop(k, None)
+        if len(self._recorded_rfq_ids) > 10000:
+            self._recorded_rfq_ids.clear()
+        stale_depth = [
+            k for k, (depth_ts, _) in self.shield._recent_pre_delta_depth.items() if ts - depth_ts > 10.0
+        ]
+        for k in stale_depth:
+            self.shield._recent_pre_delta_depth.pop(k, None)
+        self._heartbeat_seq += 1
+        if self._heartbeat_seq % 5 == 0:
+            gc.collect()
 
     def flush_accruals_and_heartbeat(self, now_ts: float | None = None) -> dict[str, Any]:
         ts = time.time() if now_ts is None else now_ts
@@ -1034,6 +1195,7 @@ class SBEShadowEngine:
         }
         self.store.insert_heartbeat(hb)
         self.store.commit()
+        self._prune_memory_caches(ts)
         if self.cfg.record_tape:
             prune_tape_dir(self.cfg.tape_dir, self.cfg.max_tape_bytes)
         return hb
@@ -1144,11 +1306,12 @@ class SBEShadowEngine:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.lp_refresh_s)
 
-    async def _crypto_loop(self, stop_event: asyncio.Event) -> None:
+    async def _crypto_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             try:
                 surfaces = await asyncio.to_thread(crypto_pricer.scan_live_crypto, self.client)
                 now_ts = time.time()
+                new_crypto_tickers: list[str] = []
                 for surf in surfaces:
                     live_tick = self.cf_buffers[surf.index_id].latest() if surf.index_id in self.cf_buffers else None
                     spot = live_tick.price if live_tick is not None else surf.spot
@@ -1192,6 +1355,11 @@ class SBEShadowEngine:
                             placed_ts=now_ts,
                         )
                         self.crypto_signals_count += 1
+                        if opp.ticker not in self._subscribed_crypto_trades:
+                            new_crypto_tickers.append(opp.ticker)
+                if new_crypto_tickers and main_ws.connected:
+                    await main_ws.subscribe(["trade"], market_tickers=sorted(set(new_crypto_tickers)))
+                    self._subscribed_crypto_trades.update(new_crypto_tickers)
                 self.store.commit()
             except Exception as exc:
                 print(json.dumps({"sbe_shadow_err": "crypto_loop", "detail": repr(exc)}), flush=True)
@@ -1270,7 +1438,7 @@ class SBEShadowEngine:
             asyncio.create_task(_consume_feeds()),
             asyncio.create_task(self._lp_refresh_loop(main_ws, stop_event)),
             asyncio.create_task(self._leg_fetcher_loop(stop_event)),
-            asyncio.create_task(self._crypto_loop(stop_event)),
+            asyncio.create_task(self._crypto_loop(main_ws, stop_event)),
             asyncio.create_task(self._weather_loop(stop_event)),
             asyncio.create_task(self._heartbeat_loop(stop_event)),
         ]
@@ -1308,6 +1476,10 @@ def sbe_status(db_path: str | Path = DEFAULT_SHADOW_DB) -> dict[str, Any]:
         crypto_tot = con.execute(
             "SELECT status, COUNT(*) AS c FROM sbe_crypto_signals GROUP BY status"
         ).fetchall()
+        crypto_fills = con.execute(
+            "SELECT is_counterfactual, COUNT(*) AS c, COALESCE(SUM(price * contracts), 0) AS notional "
+            "FROM sbe_crypto_fills GROUP BY is_counterfactual"
+        ).fetchall()
         weather_tot = con.execute(
             "SELECT hard_state, COUNT(*) AS c FROM sbe_weather_signals GROUP BY hard_state"
         ).fetchall()
@@ -1323,6 +1495,7 @@ def sbe_status(db_path: str | Path = DEFAULT_SHADOW_DB) -> dict[str, Any]:
             "lp_fills_vs_counterfactual_saves": [dict(r) for r in lp_fills],
             "rfq_signals": dict(rfq_tot) if rfq_tot else {},
             "crypto_signals_by_status": {r["status"]: r["c"] for r in crypto_tot},
+            "crypto_fills_vs_counterfactual_saves": [dict(r) for r in crypto_fills],
             "weather_signals_by_state": {r["hard_state"]: r["c"] for r in weather_tot},
         }
     finally:

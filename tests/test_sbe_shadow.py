@@ -194,7 +194,29 @@ def test_sbe_shadow_rfq_evaluation_and_cf5hz_delta_cancel(tmp_path):
         raw_data="{}",
     )
     eng.handle_feed_event(tick, now_ts=t0)
+    assert eng.crypto_orders["KXBTCD-TEST"].cancel_effective_ts is not None
+    assert row_id in eng.crypto_ghosts
+
+    hit_after_cancel = sbe.TradeEvent(
+        sid=2,
+        seq=1,
+        sending_ts_ms=int((t0 + 1.0) * 1000),
+        request_id=0,
+        market_ticker="KXBTCD-TEST",
+        count=15.0,
+        event_ts_ms=int((t0 + 1.0) * 1000),
+        yes_price=0.28,
+        taker_side="yes",
+        is_block_trade=False,
+        trade_id="2" * 32,
+    )
+    eng.handle_main_event(hit_after_cancel, now_ts=t0 + 1.0)
     assert "KXBTCD-TEST" not in eng.crypto_orders
+    assert eng.crypto_fills_count == 0
+    assert eng.crypto_counterfactual_saves == 1
+
+    eng._prune_memory_caches(t0 + 400.0)
+    assert "LEG-A" not in eng.leg_cache
     eng.store.close()
 
 
