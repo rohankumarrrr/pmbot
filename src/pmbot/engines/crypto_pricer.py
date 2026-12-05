@@ -559,6 +559,8 @@ class LipQuoteOpportunity:
     maker_fee_rate: float
     lip_reward_day: float
     implied_vol: float | None
+    yes_bid_size: float = 0.0
+    yes_ask_size: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -804,6 +806,8 @@ def evaluate_event_surface(
                         maker_fee_rate=m_fee,
                         lip_reward_day=q.lip_reward_day,
                         implied_vol=strike_vols.get(strike),
+                        yes_bid_size=q.yes_bid_size,
+                        yes_ask_size=q.yes_ask_size,
                     )
                 )
 

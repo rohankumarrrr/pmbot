@@ -305,6 +305,44 @@ def test_inflight_cancel_fill_does_not_double_count_as_ghost_and_kxrt_family_spl
     eng.store.close()
 
 
+def test_crypto_queue_ahead_blocks_partial_at_price_fills_and_fills_after_drain(tmp_path):
+    cfg = ShadowConfig(
+        db_path=str(tmp_path / "shadow.sqlite"),
+        tape_dir=str(tmp_path / "tape"),
+        record_tape=False,
+    )
+    eng = SBEShadowEngine(KalshiClient(), cfg)
+    t0 = 1_796_370_000.0
+    row_id = eng.store.insert_crypto_signal(
+        t0, "KXBTCD-QTEST", "KXBTCD-EV", "BRTI", 50000.0, 50500.0, 3600.0, 0.8, 1.5, 0.15, 0.25, 0.27, -0.11, "no", 50.0
+    )
+    from pmbot.sbe_shadow import _CryptoShadowOrder
+
+    eng.crypto_orders["KXBTCD-QTEST"] = _CryptoShadowOrder(
+        row_id, "KXBTCD-QTEST", "KXBTCD-EV", "BRTI", "no", 0.73, 50000.0, 50.0, t0, adverse_sign=1, queue_ahead=50.0
+    )
+    # Trade AT our price (yes=0.27 -> no=0.73) for 40 contracts: drains queue from 50 -> 10, 0 fill.
+    t1 = sbe.TradeEvent(
+        sid=2, seq=1, sending_ts_ms=int((t0 + 1.0) * 1000), request_id=0,
+        market_ticker="KXBTCD-QTEST", count=40.0, event_ts_ms=int((t0 + 1.0) * 1000),
+        yes_price=0.27, taker_side="yes", is_block_trade=False, trade_id="a" * 32,
+    )
+    eng.handle_main_event(t1, now_ts=t0 + 1.0)
+    assert eng.crypto_fills_count == 0
+    assert eng.crypto_orders["KXBTCD-QTEST"].queue_ahead == 10.0
+
+    # Next trade AT our price for 15 contracts: clears last 10 queue, fills 5 of our 10 contracts.
+    t2 = sbe.TradeEvent(
+        sid=2, seq=2, sending_ts_ms=int((t0 + 2.0) * 1000), request_id=0,
+        market_ticker="KXBTCD-QTEST", count=15.0, event_ts_ms=int((t0 + 2.0) * 1000),
+        yes_price=0.27, taker_side="yes", is_block_trade=False, trade_id="b" * 32,
+    )
+    eng.handle_main_event(t2, now_ts=t0 + 2.0)
+    assert eng.crypto_fills_count == 1
+    assert eng.crypto_orders["KXBTCD-QTEST"].remaining == 5.0
+    eng.store.close()
+
+
 def test_prune_tape_dir_enforces_quota(tmp_path):
     for i in range(4):
         p = tmp_path / f"chunk_{i}.jsonl.gz"

@@ -243,6 +243,7 @@ class _CryptoShadowOrder:
     adverse_sign: int = 1
     contracts: float = 10.0
     remaining: float = 10.0
+    queue_ahead: float = 0.0
     cancel_effective_ts: float | None = None
     cancel_reason: str | None = None
     ghost_eligible: bool = False
@@ -258,6 +259,7 @@ class _CryptoGhostOrder:
     remaining: float
     expires_ts: float
     cancel_reason: str
+    queue_ahead: float = 0.0
 
 
 class ShadowStore:
@@ -1079,6 +1081,7 @@ class SBEShadowEngine:
                     remaining=o.remaining,
                     expires_ts=eff_ts + LEGACY_REST_CYCLE_S,
                     cancel_reason=o.cancel_reason,
+                    queue_ahead=o.queue_ahead,
                 )
         expired_g = [rid for rid, g in self.crypto_ghosts.items() if ts >= g.expires_ts]
         for rid in expired_g:
@@ -1091,32 +1094,45 @@ class SBEShadowEngine:
         if order is not None and order.remaining > EPS:
             through, at = _trade_hits_order(order.side, order.price, trade)
             if through or at:
-                qty = order.remaining if through else min(order.remaining, trade.count)
-                order.remaining -= qty
-                self.crypto_fills_count += 1
-                buf = self.cf_buffers.get(order.index_id)
-                spot = buf.latest().price if buf and buf.latest() else order.spot_at_place
-                self.store.insert_crypto_fill(
-                    order.row_id,
-                    order.ticker,
-                    order.event_ticker,
-                    order.side,
-                    order.price,
-                    qty,
-                    ts,
-                    spot,
-                    counterfactual=False,
-                )
-                if order.remaining <= EPS:
-                    self.store.update_crypto_signal(order.row_id, "filled")
-                    self.crypto_orders.pop(trade.market_ticker, None)
+                size = trade.count
+                if at:
+                    take = min(order.queue_ahead, size)
+                    order.queue_ahead -= take
+                    size -= take
+                if through or (at and size > EPS):
+                    qty = order.remaining if through else min(order.remaining, size)
+                    order.remaining -= qty
+                    self.crypto_fills_count += 1
+                    buf = self.cf_buffers.get(order.index_id)
+                    spot = buf.latest().price if buf and buf.latest() else order.spot_at_place
+                    self.store.insert_crypto_fill(
+                        order.row_id,
+                        order.ticker,
+                        order.event_ticker,
+                        order.side,
+                        order.price,
+                        qty,
+                        ts,
+                        spot,
+                        counterfactual=False,
+                    )
+                    if order.remaining <= EPS:
+                        self.store.update_crypto_signal(order.row_id, "filled")
+                        self.crypto_orders.pop(trade.market_ticker, None)
 
         for rid, g in list(self.crypto_ghosts.items()):
             if g.ticker != trade.market_ticker or g.remaining <= EPS:
                 continue
             through, at = _trade_hits_order(g.side, g.price, trade)
             if through or at:
-                qty = g.remaining if through else min(g.remaining, trade.count)
+                size = trade.count
+                if at:
+                    take = min(g.queue_ahead, size)
+                    g.queue_ahead -= take
+                    size -= take
+                if not (through or (at and size > EPS)):
+                    continue
+                qty = g.remaining if through else min(g.remaining, size)
                 g.remaining -= qty
                 self.crypto_counterfactual_saves += 1
                 self.store.insert_crypto_fill(
@@ -1369,6 +1385,7 @@ class SBEShadowEngine:
                             side,
                             adverse_cancel_usd,
                         )
+                        queue_ahead = max(0.0, opp.yes_bid_size if side == "yes" else opp.yes_ask_size)
                         self.crypto_orders[opp.ticker] = _CryptoShadowOrder(
                             row_id=row_id,
                             ticker=opp.ticker,
@@ -1380,6 +1397,7 @@ class SBEShadowEngine:
                             delta_cancel_usd=adverse_cancel_usd,
                             placed_ts=now_ts,
                             adverse_sign=adverse_sign,
+                            queue_ahead=queue_ahead,
                         )
                         self.crypto_signals_count += 1
                         if opp.ticker not in self._subscribed_crypto_trades:
