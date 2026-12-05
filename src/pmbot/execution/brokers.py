@@ -296,45 +296,69 @@ class KalshiBroker(_Base):
         """Reconcile with the exchange, which is the source of truth for orders and fills."""
         ours = {o["client_order_id"]: o for o in self.ledger.query(
             "SELECT * FROM orders WHERE mode=? AND status IN ('resting','partial','submitting')", [self.mode])}
-        if not ours:
-            return 0
-        oldest = min(o["created_ts"] for o in ours.values())
         by_exchange_id: dict[str, str] = {}
-        # Orders the ledger holds as resting that the exchange has cancelled. The bot's own cancels are marked
-        # in the ledger when they are sent, so these were cancelled on the exchange's side: a lease that
-        # lapsed, a trading pause (orders carry cancel-on-pause), or something else worth knowing about.
-        gone, lapsed, when = 0, 0, []
-        for eo in self.client.orders(min_ts=oldest - 60):
-            coid = eo.get("client_order_id")
-            if coid not in ours:
-                continue
-            by_exchange_id[eo["order_id"]] = coid
-            status = {"resting": "resting", "canceled": "cancelled", "executed": "filled"}.get(eo.get("status"), "resting")
-            if status == "cancelled" and count(eo.get("fill_count_fp")) > 0:
-                status = "partial_cancelled"
-            if status in ("cancelled", "partial_cancelled") and ours[coid]["status"] in ("resting", "partial"):
-                gone += 1
-                lapsed += ours[coid]["expires_ts"] <= now()
-                when.append(str(eo.get("last_update_time") or ""))
-            self.ledger.execute("UPDATE orders SET status=?, exchange_order_id=?, updated_ts=? WHERE client_order_id=?",
-                                [status, eo["order_id"], now(), coid])
-        if gone:
-            self.ledger.risk_event("cancelled_by_exchange", f"{gone} of {len(ours)} resting orders were cancelled on the exchange, "
-                                   f"not by the bot ({lapsed} past their expiry); exchange times {min(when)[:19]} to {max(when)[:19]}")
+        if ours:
+            oldest = min(o["created_ts"] for o in ours.values())
+            # Orders the ledger holds as resting that the exchange has cancelled. The bot's own cancels are marked
+            # in the ledger when they are sent, so these were cancelled on the exchange's side: a lease that
+            # lapsed, a trading pause (orders carry cancel-on-pause), or something else worth knowing about.
+            gone, lapsed, when = 0, 0, []
+            for eo in self.client.orders(min_ts=oldest - 60):
+                coid = eo.get("client_order_id")
+                if coid not in ours:
+                    continue
+                by_exchange_id[eo["order_id"]] = coid
+                status = {"resting": "resting", "canceled": "cancelled", "executed": "filled"}.get(eo.get("status"), "resting")
+                if status == "cancelled" and count(eo.get("fill_count_fp")) > 0:
+                    status = "partial_cancelled"
+                if status in ("cancelled", "partial_cancelled") and ours[coid]["status"] in ("resting", "partial"):
+                    gone += 1
+                    lapsed += ours[coid]["expires_ts"] <= now()
+                    when.append(str(eo.get("last_update_time") or ""))
+                self.ledger.execute("UPDATE orders SET status=?, exchange_order_id=?, updated_ts=? WHERE client_order_id=?",
+                                    [status, eo["order_id"], now(), coid])
+            if gone:
+                self.ledger.risk_event("cancelled_by_exchange", f"{gone} of {len(ours)} resting orders were cancelled on the exchange, "
+                                       f"not by the bot ({lapsed} past their expiry); exchange times {min(when)[:19]} to {max(when)[:19]}")
+            # A 'submitting' row the exchange has never heard of was a request that never arrived.
+            for coid, o in ours.items():
+                if o["status"] == "submitting" and coid not in by_exchange_id.values() and now() - o["created_ts"] > 120:
+                    self._set_status(coid, "rejected")
+
+        # Reconcile fills across all placed orders in this mode, not just those still resting:
+        # an order filled just before cancel() (404 race) or cancel_all() is already marked 'cancelled'
+        # locally, yet its fill must still be booked and its status corrected to 'filled'/'partial_cancelled'.
+        all_rows = self.ledger.query(
+            "SELECT * FROM orders WHERE mode=? AND exchange_order_id IS NOT NULL", [self.mode])
+        if not all_rows:
+            return 0
+        all_by_ex = {r["exchange_order_id"]: r for r in all_rows}
+        sync_key = f"last_fill_sync:{self.mode}"
+        last_sync = self.ledger.get_state(sync_key)
+        fill_min_ts = (int(last_sync) - 3600) if last_sync is not None else (min(r["created_ts"] for r in all_rows) - 60)
+        if ours:
+            fill_min_ts = min(fill_min_ts, min(o["created_ts"] for o in ours.values()) - 60)
         made = 0
-        for f in self.client.fills(min_ts=oldest - 60):
-            coid = by_exchange_id.get(f.get("order_id"))
-            if not coid or self.ledger.one("SELECT 1 FROM fills WHERE id=?", [f["fill_id"]]):
+        touched_cancelled: set[str] = set()
+        for f in self.client.fills(min_ts=fill_min_ts):
+            o = all_by_ex.get(f.get("order_id"))
+            if o is None:
                 continue
-            o = ours[coid]
+            coid = o["client_order_id"]
+            if self.ledger.one("SELECT 1 FROM fills WHERE id=?", [f["fill_id"]]):
+                continue
             self.ledger.insert("fills", {
                 "id": f["fill_id"], "client_order_id": coid, "ticker": o["ticker"], "side": o["side"],
                 "price": o["price"], "contracts": count(f.get("count_fp")), "fee": dollars(f.get("fee_cost")),
                 "ts": parse_ts(f.get("created_time")) or now(), "simulated": False,
             })
             made += 1
-        # A 'submitting' row the exchange has never heard of was a request that never arrived.
-        for coid, o in ours.items():
-            if o["status"] == "submitting" and coid not in by_exchange_id.values() and now() - o["created_ts"] > 120:
-                self._set_status(coid, "rejected")
+            if o["status"] == "cancelled":
+                touched_cancelled.add(coid)
+        for coid in touched_cancelled:
+            row = self.ledger.one("SELECT contracts FROM orders WHERE client_order_id=?", [coid])
+            filled = self._filled(coid)
+            new_status = "filled" if row and filled >= row["contracts"] - 1e-9 else "partial_cancelled"
+            self._set_status(coid, new_status)
+        self.ledger.set_state(sync_key, now())
         return made

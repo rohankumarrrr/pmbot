@@ -23,6 +23,7 @@ lp:
   enter_after_cycles: 4           # promoted from twin (Exp 4): avoid one-cycle book spikes
   min_bid_price: 0.15             # promoted from twin (Exp 10): skip <15c longshots (-74% to -91% return on live/twin)
   keep_committed_while_accrued: true  # promoted from twin (Exp 7): avoid forfeiting <$1 accrued rewards
+  stay_until_payout: true             # promoted from twin (Exp 12): count stay cost only to $1 floor (0 fills in 48h, yield cancels -79%)
   skip_held_markets: true         # promoted from twin (Exp 11): no new opening bid on a market already held, so a loser is not averaged down
   fill_prob_day: 0.18             # promoted from twin (Exp 6): calibrated daily fill rate
   fill_return:                    # <15c kept at -0.45 (live's stricter bar / twin Exp 9); 15-85c calibrated from Exp 6

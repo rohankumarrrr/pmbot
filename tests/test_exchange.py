@@ -226,6 +226,23 @@ def test_cancelling_an_order_the_exchange_forgot_is_not_an_error(rig):
     assert status(ledger, "d1") == "cancelled"
 
 
+def test_fill_racing_with_cancel_is_still_synced_and_passes_self_check(rig):
+    """If an order fills seconds before cancel() (404 race), sync() must still book the fill and upgrade status."""
+    from pmbot.consistency import check
+    exchange, broker, ledger = rig
+    coid = broker.place("d1", "T-1", "no", 0.95, 10, 3600)
+    exchange.execute("ord-1", 10)
+    # cancel() sees 404 or already-executed order and marks the row cancelled locally
+    exchange.orders.pop("ord-1", None)
+    broker.cancel(coid, "would_cross")
+    assert status(ledger, "d1") == "cancelled"
+    age(ledger)
+    # Next sync() must recover the fill even though no resting orders remain
+    assert broker.sync() == 1
+    assert status(ledger, "d1") == "filled"
+    assert check(ledger, broker.client, "demo").ok
+
+
 # --- self-check ---------------------------------------------------------------
 
 def age(ledger, seconds=600):
