@@ -77,6 +77,7 @@ Kalshi's `kalshi.predictions.sbe.v1` WebSocket protocol replaces 300-second REST
   - `crypto_pricer.py`: Student-t digital option pricer and exact discrete Brownian-bridge final-60s TWAP variance-collapse model driven by `cfbenchmarks_value_5hz`, with analytical delta-cancel thresholds.
   - `weather_anchor.py`: 24-station NWS/ASOS METAR `RMK` (Local Standard Time) ground-truth engine flagging mathematically `dead`/`locked` `KXHIGH*` brackets and stale quotes.
 - **Shadow Harness & Tape Recorder (`sbe_shadow.py`, `recorder.py`):** Runs all four engines concurrently in read-only shadow mode (`pmbot sbe-shadow`) against live production SBE streams, logging every shield cancel alongside a 300-second unshielded counterfactual ghost order to directly measure avoided adverse selection, while rotating gzipped tape under a strict disk quota.
+- **Live Read-Only Quant Terminal (`web/`, `pmbot dashboard-server`):** Serves a multi-view dark TradingView Lightweight Charts web app over HTTP and Server-Sent Events (`/api/stream`), opening every SQLite database strictly in read-only mode (`?mode=ro`, `PRAGMA query_only=ON`, short busy timeout) so observability never locks or writes to any live bot ledger. Static single-account snapshots (`pmbot dashboard`, `scripts/dashboard.sh`) remain available alongside the live server.
 
 ## Strategy 2: forecast blend
 

@@ -1,0 +1,537 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>pmbot · Quant Terminal</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/lightweight-charts.standalone.production.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <div class="tv-shell">
+    <div class="tv-chrome">
+    <header class="tv-topbar">
+      <div class="brand-cluster">
+        <div class="brand-mark">PM</div>
+        <div class="brand-text">
+          <div class="brand-title">PMBOT <span class="brand-sub">QUANT TERMINAL</span></div>
+          <div class="brand-meta">
+            <span class="conn-pill" id="conn-pill"><i class="dot"></i><span id="conn-label">CONNECTING</span></span>
+            <span class="ro-pill">READ-ONLY DB</span>
+            <span class="meta-clock" id="last-sync">--:--:--</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="ticker-strip" id="ticker-strip">
+        <button class="tick-chip" data-jump="engine3" data-asset="BRTI">
+          <span class="tick-sym">BTC</span>
+          <span class="tick-px mono" id="tick-BRTI">--</span>
+          <span class="tick-tag">5Hz</span>
+        </button>
+        <button class="tick-chip" data-jump="engine3" data-asset="ETHUSD_RTI">
+          <span class="tick-sym">ETH</span>
+          <span class="tick-px mono" id="tick-ETHUSD_RTI">--</span>
+          <span class="tick-tag">5Hz</span>
+        </button>
+        <button class="tick-chip" data-jump="engine3" data-asset="SOLUSD_RTI">
+          <span class="tick-sym">SOL</span>
+          <span class="tick-px mono" id="tick-SOLUSD_RTI">--</span>
+          <span class="tick-tag">5Hz</span>
+        </button>
+        <div class="wire-pill" id="wire-pill">
+          <span class="mono" id="wire-eps">-- msg/s</span>
+          <span class="sep">·</span>
+          <span class="mono" id="wire-p50">-- ms</span>
+        </div>
+      </div>
+
+      <div class="fleet-pills" id="fleet-pills"></div>
+    </header>
+
+    <nav class="tv-tabs" id="tv-tabs" aria-label="Dashboard views">
+      <button class="tv-tab active" data-tab="command"><span class="tab-key">1</span>Command Center</button>
+      <button class="tv-tab" data-tab="engine1"><span class="tab-key">2</span>Engine 1 · LIP v2</button>
+      <button class="tv-tab" data-tab="engine2"><span class="tab-key">3</span>Engine 2 · RFQ</button>
+      <button class="tv-tab" data-tab="engine3"><span class="tab-key">4</span>Engine 3 · Crypto VRP</button>
+      <button class="tv-tab" data-tab="engine4"><span class="tab-key">5</span>Engine 4 · Weather</button>
+      <button class="tv-tab" data-tab="fleet"><span class="tab-key">6</span>REST Fleet</button>
+      <button class="tv-tab" data-tab="labs"><span class="tab-key">7</span>Gates &amp; Labs</button>
+    </nav>
+    </div>
+
+    <main class="tv-main">
+      <section class="view active" id="view-command">
+        <div class="kpi-grid" id="cmd-kpis"></div>
+
+        <div class="split-2">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Engine 1 · SBE LIP v2 Cumulative P&amp;L</h2>
+                <div class="panel-sub">Exact-second accrued estimate vs real fill MTM vs net</div>
+              </div>
+              <div class="panel-actions">
+                <span class="badge badge-est">ESTIMATE</span>
+                <div class="seg" data-tf-group="cmd-e1">
+                  <button class="seg-btn" data-tf="6h">6H</button>
+                  <button class="seg-btn" data-tf="24h">24H</button>
+                  <button class="seg-btn active" data-tf="all">ALL</button>
+                </div>
+              </div>
+            </div>
+            <div class="chart-legend" id="leg-cmd-e1"></div>
+            <div class="tv-chart" id="chart-cmd-e1" style="height:290px"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Engine 3 · Crypto VRP Shielded vs Ghost P&amp;L</h2>
+                <div class="panel-sub">Strictly 1-per-ticker settled P&amp;L at 0% maker fee (post-adverse shield)</div>
+              </div>
+              <div class="panel-actions">
+                <span class="badge badge-sim">SHADOW SIM</span>
+              </div>
+            </div>
+            <div class="chart-legend" id="leg-cmd-e3"></div>
+            <div class="tv-chart" id="chart-cmd-e3" style="height:290px"></div>
+          </article>
+        </div>
+
+        <div class="engine-cards-grid" id="cmd-engine-cards"></div>
+
+        <div class="split-2-asym">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>SBE Binary Wire Telemetry</h2>
+                <div class="panel-sub">Real-time frame throughput (msg/s) and wire latency (p50 / p95 ms)</div>
+              </div>
+              <div class="panel-actions">
+                <span class="badge badge-live">LIVE SBE</span>
+              </div>
+            </div>
+            <div class="chart-legend" id="leg-cmd-wire"></div>
+            <div class="tv-chart" id="chart-cmd-wire" style="height:220px"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Fleet &amp; Service Pulse</h2>
+                <div class="panel-sub">Local systemd services and remote live status</div>
+              </div>
+            </div>
+            <div id="cmd-services"></div>
+          </article>
+        </div>
+      </section>
+
+      <section class="view" id="view-engine1">
+        <div class="kpi-grid" id="e1-kpis"></div>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Engine 1 · Exact-Second LIP Accrual vs Adverse Fill MTM</h2>
+              <div class="panel-sub">Interactive TradingView multi-series curve ($500 shadow bankroll / $50 max quote)</div>
+            </div>
+            <div class="panel-actions">
+              <span class="badge badge-est">ESTIMATE</span>
+              <div class="seg" data-tf-group="e1-main">
+                <button class="seg-btn" data-tf="6h">6H</button>
+                <button class="seg-btn" data-tf="24h">24H</button>
+                <button class="seg-btn active" data-tf="all">ALL</button>
+              </div>
+            </div>
+          </div>
+          <div class="chart-legend" id="leg-e1-main"></div>
+          <div class="tv-chart" id="chart-e1-main" style="height:330px"></div>
+        </article>
+
+        <div class="split-2">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>$1.00 Payout Floor Progress Board</h2>
+                <div class="panel-sub">Kalshi pays only programs reaching ≥$1.00 by end of period</div>
+              </div>
+              <div class="panel-actions">
+                <div class="seg" id="e1-floor-filter">
+                  <button class="seg-btn active" data-filter="all">All</button>
+                  <button class="seg-btn" data-filter="payable">≥$1 Payable</button>
+                  <button class="seg-btn" data-filter="accruing">&lt;$1 Accruing</button>
+                </div>
+              </div>
+            </div>
+            <div class="floor-board" id="e1-floor-board"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>5-Layer SBE Toxic-Flow Shield</h2>
+                <div class="panel-sub">Real fills vs counterfactual dodged fills and cancel trigger breakdown</div>
+              </div>
+            </div>
+            <div id="e1-shield-summary"></div>
+            <div class="sub-head">Shield Cancel Triggers</div>
+            <div id="e1-shield-bars"></div>
+          </article>
+        </div>
+
+        <div class="split-2">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Active Shadow Quotes</h2>
+                <div class="panel-sub">Current resting LP bids and queue depth</div>
+              </div>
+            </div>
+            <div class="table-wrap" id="e1-quotes-table"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Real Fills vs Counterfactual Saves</h2>
+                <div class="panel-sub">Live Kalshi market marks showing real MTM and avoided losses</div>
+              </div>
+            </div>
+            <div class="table-wrap" id="e1-fills-table"></div>
+          </article>
+        </div>
+      </section>
+
+      <section class="view" id="view-engine2">
+        <div class="kpi-grid" id="e2-kpis"></div>
+
+        <div class="split-2">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>RFQ Conversion Funnel &amp; Readiness</h2>
+                <div class="panel-sub">Cross-category distinct-event/distinct-game independence filter</div>
+              </div>
+              <span class="badge badge-sim">SHADOW SIM</span>
+            </div>
+            <div id="e2-funnel"></div>
+            <div class="callout-info" id="e2-readiness"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Quoted Bid-Ask Spread Distribution (¢)</h2>
+                <div class="panel-sub">Dual-sided maker spread width across quoteable RFQs</div>
+              </div>
+            </div>
+            <div class="tv-chart" id="chart-e2-spread" style="height:260px"></div>
+          </article>
+        </div>
+
+        <div class="split-2">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Combo Leg Count Distribution</h2>
+                <div class="panel-sub">Evaluated vs quoteable RFQs by parlay leg count</div>
+              </div>
+            </div>
+            <div id="e2-legs-bars"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Top Reject Reasons</h2>
+                <div class="panel-sub">Why non-quoteable independent RFQs were filtered</div>
+              </div>
+            </div>
+            <div id="e2-reject-bars"></div>
+          </article>
+        </div>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Live Quoted &amp; Evaluated RFQ Tape</h2>
+              <div class="panel-sub">Most recent deduplicated cross-category combos priced by Poisson-binomial DP</div>
+            </div>
+          </div>
+          <div class="table-wrap" id="e2-recent-table"></div>
+        </article>
+      </section>
+
+      <section class="view" id="view-engine3">
+        <div class="toolbar-row">
+          <div class="seg" id="e3-asset-seg">
+            <button class="seg-btn active" data-asset="BRTI">BTC · BRTI</button>
+            <button class="seg-btn" data-asset="ETHUSD_RTI">ETH · ETHUSD_RTI</button>
+            <button class="seg-btn" data-asset="SOLUSD_RTI">SOL · SOLUSD_RTI</button>
+          </div>
+          <div class="seg" id="e3-cohort-seg">
+            <button class="seg-btn active" data-cohort="post_queue_ahead">Strict Post-Queue-Ahead (24h)</button>
+            <button class="seg-btn" data-cohort="post_adverse_only">All Post-Adverse Shield</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid" id="e3-kpis"></div>
+
+        <div class="split-2">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2 id="e3-candle-title">BTC · CF Benchmarks 5 Hz Price Action</h2>
+                <div class="panel-sub">Live candlesticks merged from 5 Hz SBE tape &amp; signal snapshots</div>
+              </div>
+              <div class="panel-actions">
+                <span class="live-px-badge mono" id="e3-live-px">--</span>
+              </div>
+            </div>
+            <div class="chart-legend" id="leg-e3-candle"></div>
+            <div class="tv-chart" id="chart-e3-candle" style="height:310px"></div>
+            <div class="sub-head" style="margin-top:12px">Implied Vol (IV%) vs Realized Vol (RV%) Spread</div>
+            <div class="chart-legend" id="leg-e3-vol"></div>
+            <div class="tv-chart" id="chart-e3-vol" style="height:150px"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Shielded vs Unshielded Ghost Cumulative P&amp;L</h2>
+                <div class="panel-sub" id="e3-cohort-sub">0% maker fee · strict 1-per-ticker deduplication</div>
+              </div>
+              <span class="badge badge-sim">SHADOW SIM</span>
+            </div>
+            <div class="chart-legend" id="leg-e3-pnl"></div>
+            <div class="tv-chart" id="chart-e3-pnl" style="height:260px"></div>
+            <div class="sub-head" style="margin-top:14px">95% Event-Cluster Bootstrap ROI Confidence Intervals</div>
+            <div id="e3-ci-plot"></div>
+          </article>
+        </div>
+
+        <div class="split-2">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Per-Asset Edge Breakdown (BTC / ETH / SOL)</h2>
+                <div class="panel-sub">Real shielded performance per underlying (highlight: BTC/ETH alpha vs SOL drag)</div>
+              </div>
+            </div>
+            <div class="asset-grid" id="e3-asset-cards"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>YES vs NO Directional Symmetry</h2>
+                <div class="panel-sub">Confirms edge is not a one-way crypto directional beta bet</div>
+              </div>
+            </div>
+            <div class="asset-grid" id="e3-side-cards"></div>
+          </article>
+        </div>
+
+        <div class="split-2">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Recent Crypto VRP Signals</h2>
+                <div class="panel-sub">Student-t binary fair value, IV−RV spread, and adverse delta-cancel threshold</div>
+              </div>
+            </div>
+            <div class="table-wrap" id="e3-signals-table"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Recent Real &amp; Counterfactual Fills</h2>
+                <div class="panel-sub">Settled Kalshi outcomes and counterfactual saves</div>
+              </div>
+            </div>
+            <div class="table-wrap" id="e3-fills-table"></div>
+          </article>
+        </div>
+      </section>
+
+      <section class="view" id="view-engine4">
+        <div class="kpi-grid" id="e4-kpis"></div>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>17-City NOAA / ASOS Ground-Truth Station Matrix</h2>
+              <div class="panel-sub" id="e4-date-sub">Live observed METAR max °F vs remaining NWS hourly forecast max °F</div>
+            </div>
+            <span class="badge badge-sim">SHADOW SIM</span>
+          </div>
+          <div class="weather-grid" id="e4-city-grid"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Top Edge Weather Signals</h2>
+              <div class="panel-sub">Hard-bound dead/locked brackets and high-edge open markets</div>
+            </div>
+          </div>
+          <div class="table-wrap" id="e4-signals-table"></div>
+        </article>
+      </section>
+
+      <section class="view" id="view-fleet">
+        <div class="fleet-overview-grid" id="fleet-cards"></div>
+
+        <div class="toolbar-row">
+          <div class="seg" id="fleet-bot-seg">
+            <button class="seg-btn active" data-bot="live">Live (Real · Halted)</button>
+            <button class="seg-btn" data-bot="twin">Twin (Live Mirror)</button>
+            <button class="seg-btn" data-bot="paper">Paper ($1,000 Sim)</button>
+            <button class="seg-btn" data-bot="demo">Demo (Fake Money)</button>
+          </div>
+          <div id="fleet-selected-badges"></div>
+        </div>
+
+        <div class="kpi-grid" id="fleet-kpis"></div>
+
+        <div class="split-2">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2 id="fleet-eq-title">Account Equity Curve</h2>
+                <div class="panel-sub">Cash plus marked open positions per bot cycle</div>
+              </div>
+            </div>
+            <div class="chart-legend" id="leg-fleet-eq"></div>
+            <div class="tv-chart" id="chart-fleet-eq" style="height:280px"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Rewards: Estimated vs Credited</h2>
+                <div class="panel-sub">Bot reward estimates (amber) vs exchange-credited cash (emerald)</div>
+              </div>
+            </div>
+            <div class="chart-legend" id="leg-fleet-rw"></div>
+            <div class="tv-chart" id="chart-fleet-rw" style="height:280px"></div>
+          </article>
+        </div>
+
+        <div class="split-2">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Open Positions</h2>
+                <div class="panel-sub">Worst unrealized P&amp;L first</div>
+              </div>
+            </div>
+            <div class="table-wrap" id="fleet-pos-table"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Resting Quotes &amp; Closing Offers</h2>
+                <div class="panel-sub">Zero-margin closing offers marked CLOSING</div>
+              </div>
+            </div>
+            <div class="table-wrap" id="fleet-rest-table"></div>
+          </article>
+        </div>
+
+        <div class="split-2">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Runtime Overrides, Cancels &amp; Forecaster</h2>
+                <div class="panel-sub">Active lp.* runtime changes, paused families, and 24h cancel reasons</div>
+              </div>
+            </div>
+            <div id="fleet-controls-body"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Recent Fills &amp; Risk Events</h2>
+                <div class="panel-sub">Newest fills and risk-manager log</div>
+              </div>
+            </div>
+            <div class="table-wrap" id="fleet-fills-table"></div>
+            <div class="sub-head" style="margin-top:12px">Risk Events</div>
+            <div class="table-wrap" id="fleet-risk-table"></div>
+          </article>
+        </div>
+      </section>
+
+      <section class="view" id="view-labs">
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Go / No-Go Experiment Gates</h2>
+              <div class="panel-sub">Thresholds fixed in config/gates.yaml + live 48h SBE Shadow Lab gate</div>
+            </div>
+          </div>
+          <div class="gates-grid" id="labs-gates-grid"></div>
+        </article>
+
+        <div class="split-2">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Experiment, Repair &amp; Milestone Timeline</h2>
+                <div class="panel-sub">Parsed live from docs/STATUS.md</div>
+              </div>
+              <div class="seg" id="labs-exp-filter">
+                <button class="seg-btn active" data-tag="all">All</button>
+                <button class="seg-btn" data-tag="experiment">Experiments</button>
+                <button class="seg-btn" data-tag="repair">Repairs</button>
+                <button class="seg-btn" data-tag="milestone">Milestones</button>
+              </div>
+            </div>
+            <div class="timeline" id="labs-timeline"></div>
+          </article>
+
+          <div class="stack">
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>SBE Binary Tape Recorder &amp; Offline Research</h2>
+                  <div class="panel-sub">Rotating gzipped SBE stream archive and 2.8M-trade historical datasets</div>
+                </div>
+              </div>
+              <div id="labs-tape-box"></div>
+              <div class="sub-head" style="margin-top:14px">Offline Research Artifacts (research/out/)</div>
+              <div class="table-wrap" id="labs-research-table"></div>
+            </article>
+
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Live Heartbeat &amp; Log Console</h2>
+                  <div class="panel-sub">Sanitized tail refreshed via 2s SSE stream</div>
+                </div>
+                <div class="panel-actions">
+                  <div class="seg" id="labs-log-filter">
+                    <button class="seg-btn active" data-src="all">All</button>
+                    <button class="seg-btn" data-src="sbe">SBE</button>
+                    <button class="seg-btn" data-src="twin">Twin</button>
+                    <button class="seg-btn" data-src="paper">Paper</button>
+                    <button class="seg-btn" data-src="demo">Demo</button>
+                  </div>
+                </div>
+              </div>
+              <div class="log-console mono" id="labs-log-console"></div>
+            </article>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

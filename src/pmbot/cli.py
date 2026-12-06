@@ -173,6 +173,22 @@ def cmd_sbe_status(args, cfg) -> None:
     print(json.dumps(sbe_status(args.db), indent=2))
 
 
+def cmd_dashboard_server(args, cfg) -> None:
+    from .web.server import run_server
+
+    run_server(
+        host=args.host,
+        port=args.port,
+        root_dir=args.root,
+        sbe_db=args.sbe_db,
+        tape_dir=args.tape_dir,
+        logs_dir=args.logs_dir,
+        fast_interval_s=args.fast_interval,
+        full_interval_s=args.full_interval,
+        allow_ssh=not args.no_ssh,
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="pmbot")
     ap.add_argument("--config", default=None)
@@ -222,6 +238,17 @@ def main() -> None:
     ss = sub.add_parser("sbe-status", help="summarize the SBE multi-engine shadow database")
     ss.add_argument("--db", default="data/sbe_shadow.sqlite")
     ss.set_defaults(fn=cmd_sbe_status)
+    ds = sub.add_parser("dashboard-server", help="run the live read-only TradingView web dashboard")
+    ds.add_argument("--host", default="127.0.0.1")
+    ds.add_argument("--port", type=int, default=8787)
+    ds.add_argument("--root", default=".")
+    ds.add_argument("--sbe-db", default=None)
+    ds.add_argument("--tape-dir", default=None)
+    ds.add_argument("--logs-dir", default=None)
+    ds.add_argument("--fast-interval", type=float, default=2.0)
+    ds.add_argument("--full-interval", type=float, default=15.0)
+    ds.add_argument("--no-ssh", action="store_true")
+    ds.set_defaults(fn=cmd_dashboard_server)
     args = ap.parse_args()
     args.fn(args, config.load(args.config))
 

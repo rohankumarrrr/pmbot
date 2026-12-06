@@ -46,6 +46,7 @@ pmbot status                # cash, positions, resting orders, halts
 pmbot score                 # forecasts vs the market, and the gate 0 verdict
 pmbot lp                    # reward-strategy report
 pmbot dashboard             # write data/dashboard.html: equity, positions, quotes, fills, rewards
+pmbot dashboard-server      # run live read-only TradingView web terminal with 2s SSE streaming
 pmbot universe              # events the forecaster would consider
 pmbot halt "reason"         # kill switch: cancel everything and stop
 pmbot resume
@@ -91,6 +92,7 @@ Create demo keys at <https://demo.kalshi.co> (Account → API Keys). For live tr
 | `src/pmbot/kalshi/` | REST client, async V2 executor (`async_exec.py`), Binary SBE v1 codec (`sbe.py`), async WS stream (`ws.py`), and fee model |
 | `src/pmbot/orderbook.py`, `recorder.py` | Integer-scaled L2 orderbook manager with sequence-gap detection and rotating compressed SBE tape recorder |
 | `src/pmbot/sbe_shield.py`, `sbe_shadow.py` | 5-layer real-time toxic-flow shield, exact-second LIP accrual tracker, and 4-engine SBE shadow harness |
+| `src/pmbot/web/` | Strictly read-only (`?mode=ro`) live TradingView web dashboard with 2s SSE telemetry and multi-engine views |
 | `src/pmbot/engines/` | Quantitative pricing engines: `rfq_pricer.py`, `crypto_pricer.py`, `weather_anchor.py` |
 | `src/pmbot/catalog.py`, `universe.py` | Market ingestion and the forecast universe filter |
 | `src/pmbot/llm/` | Claude CLI backend and the screen → research → ensemble pipeline |

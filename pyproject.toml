@@ -29,7 +29,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-pmbot = ["ledger/schema.sql"]
+pmbot = ["ledger/schema.sql", "web/static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
