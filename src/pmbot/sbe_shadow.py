@@ -1313,7 +1313,10 @@ class SBEShadowEngine:
                     if not sq.closing:
                         at_risk += sq.at_risk
 
-                new_tickers = sorted({sq.ticker for sq in picked} - self._subscribed_tickers)
+                needed_tickers = {sq.ticker for sq in picked} | {
+                    st.quote.ticker for st in self.shadow_orders.values() if st.cancel_effective_ts is None
+                }
+                new_tickers = sorted(needed_tickers - self._subscribed_tickers)
                 for _ in range(20):
                     if main_ws.connected or stop_event.is_set():
                         break
@@ -1402,9 +1405,12 @@ class SBEShadowEngine:
                         self.crypto_signals_count += 1
                         if opp.ticker not in self._subscribed_crypto_trades:
                             new_crypto_tickers.append(opp.ticker)
-                if new_crypto_tickers and main_ws.connected:
-                    await main_ws.subscribe(["trade"], market_tickers=sorted(set(new_crypto_tickers)))
-                    self._subscribed_crypto_trades.update(new_crypto_tickers)
+                to_sub_crypto = sorted(
+                    (set(new_crypto_tickers) | set(self.crypto_orders.keys())) - self._subscribed_crypto_trades
+                )
+                if to_sub_crypto and main_ws.connected:
+                    await main_ws.subscribe(["trade"], market_tickers=to_sub_crypto)
+                    self._subscribed_crypto_trades.update(to_sub_crypto)
                 self.store.commit()
             except Exception as exc:
                 print(json.dumps({"sbe_shadow_err": "crypto_loop", "detail": repr(exc)}), flush=True)
@@ -1438,6 +1444,87 @@ class SBEShadowEngine:
             hb = self.flush_accruals_and_heartbeat()
             print(json.dumps({"sbe_shadow_heartbeat": hb}), flush=True)
 
+    async def _run_main_stream(
+        self,
+        main_ws: KalshiSBEStream,
+        stop_event: asyncio.Event,
+        *,
+        retry_base_s: float = 1.0,
+        retry_max_s: float = 30.0,
+    ) -> None:
+        attempt = 0
+        while not stop_event.is_set():
+            try:
+                async with main_ws:
+                    attempt = 0
+                    self._subscribed_tickers.clear()
+                    self._subscribed_crypto_trades.clear()
+                    await main_ws.subscribe(["communications"])
+                    lp_tickers = sorted(
+                        {st.quote.ticker for st in self.shadow_orders.values() if st.cancel_effective_ts is None}
+                    )
+                    if lp_tickers:
+                        await main_ws.subscribe(["orderbook_delta", "trade"], market_tickers=lp_tickers)
+                        self._subscribed_tickers.update(lp_tickers)
+                    crypto_tickers = sorted(self.crypto_orders.keys())
+                    if crypto_tickers:
+                        await main_ws.subscribe(["trade"], market_tickers=crypto_tickers)
+                        self._subscribed_crypto_trades.update(crypto_tickers)
+                    async for item in main_ws:
+                        self.handle_main_event(item)
+                        if stop_event.is_set():
+                            break
+                if stop_event.is_set():
+                    break
+                print(json.dumps({"sbe_shadow_err": "main_ws_eof", "attempt": attempt}), flush=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(
+                    json.dumps({"sbe_shadow_err": "main_ws", "attempt": attempt, "detail": repr(exc)}),
+                    flush=True,
+                )
+            delay = min(retry_max_s, retry_base_s * (2 ** min(attempt, 6)))
+            attempt += 1
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+
+    async def _run_feeds_stream(
+        self,
+        feeds_ws: KalshiSBEStream,
+        stop_event: asyncio.Event,
+        *,
+        retry_base_s: float = 1.0,
+        retry_max_s: float = 30.0,
+    ) -> None:
+        attempt = 0
+        while not stop_event.is_set():
+            try:
+                async with feeds_ws:
+                    attempt = 0
+                    await feeds_ws.subscribe(
+                        ["cfbenchmarks_value_5hz"],
+                        index_ids=["BRTI", "ETHUSD_RTI", "SOLUSD_RTI"],
+                    )
+                    async for item in feeds_ws:
+                        self.handle_feed_event(item)
+                        if stop_event.is_set():
+                            break
+                if stop_event.is_set():
+                    break
+                print(json.dumps({"sbe_shadow_err": "feeds_ws_eof", "attempt": attempt}), flush=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(
+                    json.dumps({"sbe_shadow_err": "feeds_ws", "attempt": attempt, "detail": repr(exc)}),
+                    flush=True,
+                )
+            delay = min(retry_max_s, retry_base_s * (2 ** min(attempt, 6)))
+            attempt += 1
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+
     async def run(self) -> dict[str, Any]:
         stop_event = asyncio.Event()
         main_ws = KalshiSBEStream(
@@ -1452,25 +1539,6 @@ class SBEShadowEngine:
             endpoint="external-feeds",
         )
 
-        async def _consume_main() -> None:
-            async with main_ws:
-                await main_ws.subscribe(["communications"])
-                async for item in main_ws:
-                    self.handle_main_event(item)
-                    if stop_event.is_set():
-                        break
-
-        async def _consume_feeds() -> None:
-            async with feeds_ws:
-                await feeds_ws.subscribe(
-                    ["cfbenchmarks_value_5hz"],
-                    index_ids=["BRTI", "ETHUSD_RTI", "SOLUSD_RTI"],
-                )
-                async for item in feeds_ws:
-                    self.handle_feed_event(item)
-                    if stop_event.is_set():
-                        break
-
         async def _timer() -> None:
             if self.cfg.duration_s is not None:
                 await asyncio.sleep(self.cfg.duration_s)
@@ -1479,8 +1547,8 @@ class SBEShadowEngine:
                 await feeds_ws.close()
 
         tasks = [
-            asyncio.create_task(_consume_main()),
-            asyncio.create_task(_consume_feeds()),
+            asyncio.create_task(self._run_main_stream(main_ws, stop_event)),
+            asyncio.create_task(self._run_feeds_stream(feeds_ws, stop_event)),
             asyncio.create_task(self._lp_refresh_loop(main_ws, stop_event)),
             asyncio.create_task(self._leg_fetcher_loop(stop_event)),
             asyncio.create_task(self._crypto_loop(main_ws, stop_event)),
@@ -1491,7 +1559,13 @@ class SBEShadowEngine:
             tasks.append(asyncio.create_task(_timer()))
 
         try:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for idx, res in enumerate(results):
+                if isinstance(res, Exception) and not isinstance(res, asyncio.CancelledError):
+                    print(
+                        json.dumps({"sbe_shadow_err": "task_exit", "task_idx": idx, "detail": repr(res)}),
+                        flush=True,
+                    )
         finally:
             stop_event.set()
             hb = self.flush_accruals_and_heartbeat()

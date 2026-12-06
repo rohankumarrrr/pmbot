@@ -156,6 +156,13 @@ class KalshiSBEStream:
 
     async def connect(self) -> None:
         self._closed = False
+        if self.book_manager is not None:
+            for sid in list(self._active_subs):
+                self.book_manager.reset_sid(sid)
+        self._active_subs.clear()
+        self._pending_subscribes.clear()
+        self._last_gap_resync.clear()
+        self._resubscribed_sids.clear()
         ws = await self._connect_fn(
             self.url,
             additional_headers=self._handshake_headers(),
@@ -423,18 +430,18 @@ class KalshiSBEStream:
                 return
             try:
                 raw = await ws.recv()
+                if isinstance(raw, (bytes, bytearray, memoryview)):
+                    event: StreamEvent = decode_sbe(raw)
+                    await self._handle_sbe(event)
+                else:
+                    event = _parse_control(raw)
+                    await self._handle_control(event)
             except (ConnectionClosed, OSError):
                 if self._closed or not self.auto_reconnect:
                     self._ws = None
                     return
                 await self._reconnect()
                 continue
-            if isinstance(raw, (bytes, bytearray, memoryview)):
-                event: StreamEvent = decode_sbe(raw)
-                await self._handle_sbe(event)
-            else:
-                event = _parse_control(raw)
-                await self._handle_control(event)
             yield event
 
     async def run(self, on_event: EventCallback) -> None:

@@ -350,3 +350,118 @@ def test_prune_tape_dir_enforces_quota(tmp_path):
     removed = prune_tape_dir(tmp_path, max_bytes=250)
     assert removed == 2
     assert len(list(tmp_path.glob("*.jsonl.gz"))) == 2
+
+
+def test_ws_consumers_retry_initial_connect_and_resubscribe_active_orders(tmp_path, capsys):
+    import asyncio
+    import json
+    import socket
+    from websockets.exceptions import ConnectionClosedOK
+    from websockets.frames import Close
+    from pmbot.kalshi.ws import KalshiSBEStream
+
+    class FakeWS:
+        def __init__(self, frames, on_recv_done=None):
+            self._frames = list(frames)
+            self._on_recv_done = on_recv_done
+            self.subprotocol = sbe.SUBPROTOCOL
+            self.sent = []
+            self.closed = False
+
+        async def send(self, data):
+            self.sent.append(json.loads(data))
+
+        async def recv(self):
+            if not self._frames:
+                if self._on_recv_done:
+                    self._on_recv_done()
+                raise ConnectionClosedOK(Close(1000, "done"), None)
+            return self._frames.pop(0)
+
+        async def close(self):
+            self.closed = True
+
+    cfg = ShadowConfig(
+        db_path=str(tmp_path / "shadow.sqlite"),
+        tape_dir=str(tmp_path / "tape"),
+        record_tape=False,
+    )
+    eng = SBEShadowEngine(KalshiClient(), cfg)
+    t0 = 1_796_370_000.0
+    prog = Program("KXTEST-LP", "KXTEST", 100.0, 100.0, 0.5, t0 - 3600, t0 + 86400)
+    eng.programs["KXTEST-LP"] = prog
+    eng.shield.set_program(prog)
+    eng.place_shadow_lp_quote("KXTEST-LP", "yes", 0.55, 20.0, 100.0, 100.0, now_ts=t0)
+    from pmbot.sbe_shadow import _CryptoShadowOrder
+
+    row_id = eng.store.insert_crypto_signal(
+        t0, "KXBTCD-RETRY", "KXBTCD-EV", "BRTI", 50000.0, 50500.0, 3600.0, 0.8, 1.5, 0.15, 0.25, 0.27, -0.11, "no", 50.0
+    )
+    eng.crypto_orders["KXBTCD-RETRY"] = _CryptoShadowOrder(
+        row_id, "KXBTCD-RETRY", "KXBTCD-EV", "BRTI", "no", 0.73, 50000.0, 50.0, t0, adverse_sign=1, queue_ahead=10.0
+    )
+
+    main_stop = asyncio.Event()
+    main_attempts = 0
+    main_sockets: list[FakeWS] = []
+
+    async def main_connect(*args, **kwargs):
+        nonlocal main_attempts
+        main_attempts += 1
+        if main_attempts == 1:
+            raise socket.gaierror(-3, "Temporary failure in name resolution")
+        ws = FakeWS(
+            [json.dumps({"id": 1, "type": "subscribed", "msg": {"channel": "communications", "sid": 1}})],
+            on_recv_done=main_stop.set,
+        )
+        main_sockets.append(ws)
+        return ws
+
+    feeds_stop = asyncio.Event()
+    feeds_attempts = 0
+    feeds_sockets: list[FakeWS] = []
+
+    async def feeds_connect(*args, **kwargs):
+        nonlocal feeds_attempts
+        feeds_attempts += 1
+        if feeds_attempts == 1:
+            raise socket.gaierror(-3, "Temporary failure in name resolution")
+        ws = FakeWS(
+            [json.dumps({"id": 1, "type": "subscribed", "msg": {"channel": "cfbenchmarks_value_5hz", "sid": 2}})],
+            on_recv_done=feeds_stop.set,
+        )
+        feeds_sockets.append(ws)
+        return ws
+
+    async def scenario():
+        main_ws = KalshiSBEStream(
+            eng.client, env="prod", endpoint="external-api-ws", auto_reconnect=False, connect_fn=main_connect
+        )
+        feeds_ws = KalshiSBEStream(
+            eng.client, env="prod", endpoint="external-feeds", auto_reconnect=False, connect_fn=feeds_connect
+        )
+        await asyncio.gather(
+            eng._run_main_stream(main_ws, main_stop, retry_base_s=0.001, retry_max_s=0.005),
+            eng._run_feeds_stream(feeds_ws, feeds_stop, retry_base_s=0.001, retry_max_s=0.005),
+        )
+
+    asyncio.run(scenario())
+    eng.store.close()
+
+    assert main_attempts == 2
+    assert feeds_attempts == 2
+    assert len(main_sockets) == 1
+    assert len(feeds_sockets) == 1
+    main_cmds = [(m["cmd"], m["params"]) for m in main_sockets[0].sent]
+    assert ("subscribe", {"channels": ["communications"]}) in main_cmds
+    assert ("subscribe", {"channels": ["orderbook_delta", "trade"], "market_tickers": ["KXTEST-LP"]}) in main_cmds
+    assert ("subscribe", {"channels": ["trade"], "market_tickers": ["KXBTCD-RETRY"]}) in main_cmds
+    assert eng._subscribed_tickers == {"KXTEST-LP"}
+    assert eng._subscribed_crypto_trades == {"KXBTCD-RETRY"}
+    assert feeds_sockets[0].sent[0]["params"] == {
+        "channels": ["cfbenchmarks_value_5hz"],
+        "index_ids": ["BRTI", "ETHUSD_RTI", "SOLUSD_RTI"],
+    }
+    captured = capsys.readouterr().out
+    assert '"sbe_shadow_err": "main_ws"' in captured
+    assert '"sbe_shadow_err": "feeds_ws"' in captured
