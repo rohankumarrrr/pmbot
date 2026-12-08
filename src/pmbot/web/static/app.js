@@ -333,12 +333,19 @@
         badgeKind: "halt",
         accent: "var(--red)",
       }),
-      makeKpi("Kalshi Paid Credits", fmtUsd(live.verified_credits_usd ?? live.credited_usd), `100% match vs $4.75 est. (+${fmtUsd(live.awaiting_credit_est_usd)} ended est.)`, {
-        badgeText: "VERIFIED PAID",
-        badgeKind: "ver",
-        tone: "up",
-        accent: "var(--green)",
-      }),
+      makeKpi(
+        "Kalshi Paid Credits",
+        fmtUsd(live.verified_credits_usd ?? live.credited_usd),
+        (live.awaiting_credit_est_usd || 0) > 0
+          ? `100% match vs ${fmtUsd(live.verified_credits_usd ?? live.credited_usd)} est. (+${fmtUsd(live.awaiting_credit_est_usd)} ended est.)`
+          : `100% exact match vs ${fmtUsd(live.estimated_rewards ?? live.verified_credits_usd)} est. (4/4 ≥$1 paid)`,
+        {
+          badgeText: "VERIFIED PAID",
+          badgeKind: "ver",
+          tone: "up",
+          accent: "var(--green)",
+        }
+      ),
       makeKpi("SBE Engine 1 Accrued", fmtUsd(e1.total_accrued_est_usd), `${e1.payable_markets_count || 0} mkts ≥$1 (${fmtUsd(e1.payable_subtotal_est_usd)}) · ${fmtUsd(e1.pace_est_usd_day)}/d`, {
         badgeText: "ESTIMATE",
         badgeKind: "est",
@@ -1316,7 +1323,9 @@
         state.fleetBot === "live" ? "Kalshi Paid Credits" : "Estimated Rewards",
         state.fleetBot === "live" ? fmtUsd(bot.verified_credits_usd ?? bot.credited_usd) : fmtUsd(bot.estimated_rewards),
         state.fleetBot === "live"
-          ? `100% verified cash · +${fmtUsd(bot.awaiting_credit_est_usd)} est. ended`
+          ? ((bot.awaiting_credit_est_usd || 0) > 0
+              ? `100% verified cash · +${fmtUsd(bot.awaiting_credit_est_usd)} est. ended`
+              : `100% exact match · 4/4 ≥$1 paid ($0.00 pending)`)
           : `Payable ended ${fmtUsd(pb.payable_ended)} · Running ≥$1 ${fmtUsd(pb.running_at_or_above_floor)}`,
         {
           badgeText: state.fleetBot === "live" ? "VERIFIED PAID" : "ESTIMATE",

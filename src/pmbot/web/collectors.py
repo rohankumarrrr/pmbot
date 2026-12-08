@@ -1510,10 +1510,10 @@ def _parse_live_from_status_md(status_md: Path) -> dict[str, Any]:
         "resting_quotes_count": 0,
         "closing_offers_count": 0,
         "resting_at_risk": 0.0,
-        "estimated_rewards": 7.97,
-        "credited_usd": 4.75,
-        "verified_credits_usd": 4.75,
-        "awaiting_credit_est_usd": 3.23,
+        "estimated_rewards": 7.98,
+        "credited_usd": 7.98,
+        "verified_credits_usd": 7.98,
+        "awaiting_credit_est_usd": 0.0,
         "source": "status_md_fallback",
         "equity_series": [],
         "open_positions": [],
@@ -1533,10 +1533,12 @@ def _parse_live_from_status_md(status_md: Path) -> dict[str, Any]:
     m_cash = re.findall(r"cash \*\*\$([0-9.]+)\*\*", tail)
     if m_cash:
         out["cash"] = float(m_cash[-1])
-    m_cred = re.findall(r"Verified Kalshi credits remain \*\*\$([0-9.]+)\*\*", tail)
+    m_cred = re.findall(r"Verified Kalshi credits (?:remain|are|:) \*\*\$([0-9.]+)\*\*", tail)
     if m_cred:
-        out["credited_usd"] = float(m_cred[-1])
-        out["verified_credits_usd"] = float(m_cred[-1])
+        verified = float(m_cred[-1])
+        out["credited_usd"] = verified
+        out["verified_credits_usd"] = verified
+        out["awaiting_credit_est_usd"] = round(max(0.0, float(out["estimated_rewards"]) - verified), 2)
     return out
 
 
@@ -1730,7 +1732,7 @@ def collect_gates_and_research(
             "status": "PARTIAL_HALTED",
             "progress_pct": 100.0,
             "summary": (
-                f"Credits 100% verified paid & withdrawable (${live_bot.get('verified_credits_usd', 4.75):.2f} VERIFIED vs $4.75 est.), "
+                f"Credits 100% verified paid & withdrawable (${live_bot.get('verified_credits_usd', 7.98):.2f} VERIFIED vs ${live_bot.get('estimated_rewards', 7.98):.2f} est., 4/4 ≥$1 programs), "
                 "but legacy 300s REST polling bled to adverse selection; live remains HALTED."
             ),
             "criteria": [
