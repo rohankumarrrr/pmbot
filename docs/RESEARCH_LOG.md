@@ -58,3 +58,35 @@ Every logged item must state **(a) Source**, **(b) Verified Finding**, **(c) Con
   - *Finding:* Community post-mortems report that directional momentum, whale chasing, and buying crashing favorites bleed out on short-duration crypto markets once Kalshi's `0.07 * C * P * (1-P)` taker fee and adverse selection hit; the surviving edge is **0%-fee passive maker quoting with fast adverse-flow protection**.
   - *Impact on `pmbot`:* Directly corroborates Engine 3's live shadow design (0% maker fee + 5 Hz CF Benchmarks delta-cancel shield: `+12.6%` shielded vs `+6.1%` unshielded across 84 hourly events).
   - *Status:* `validated`.
+
+---
+
+## 2026-12-09 — Day 2 Sweep (Execution Safety Gaps, CFTC Rule 40.11, RFQ Winner's Curse & Weather Ensembles)
+
+### 1. Kalshi API & Execution Mechanics
+- **Concrete Codebase Gap Caught — `cancel_order_on_pause` & Server-Side `order_groups` Missing in `async_exec.py`:**
+  - *Finding:* Kalshi's `order_groups` enforce a server-side rolling 15-second contract fill limit that instantly cancels all group orders if tripped, and `cancel_order_on_pause: true` automatically pulls orders on unexpected market halts or Thursday 03:00–05:00 ET maintenance. Also confirmed `amend_order` preserves queue priority **only** when amending expiry or decreasing size (price changes or size increases lose queue position). Auditing our repo showed `src/pmbot/kalshi/client.py` sets `cancel_order_on_pause: True` and supports `order_group_id`, whereas `src/pmbot/kalshi/async_exec.py` has **neither** wired yet.
+  - *Impact on `pmbot`:* Add `cancel_order_on_pause=True` and `order_group_id` support to `OrderRequest` / `AsyncKalshiExecutor` (plus an engine-level 15s contract cap group) **before** launching the SBE Demo Execution Gate; always use expiry-only amends for lease extension to preserve queue priority.
+  - *Status:* `queued` (prerequisite for SBE Demo Execution Gate).
+- **Pyth SBE Asset Scope Clarified (`docs.kalshi.com`):**
+  - *Finding:* Kalshi's Pyth WebSocket feed streams real-time spot metals, commodities, FX pairs, Treasury yields, and crypto indices (requires an active Pyth feed subscription on authenticated WS).
+  - *Impact on `pmbot`:* Worth testing in shadow whether our read-only key receives Pyth template `34` ticks for Treasury/FX/metals markets.
+  - *Status:* `queued`.
+
+### 2. Prediction Market Ecosystem & Regulatory Shifts
+- **CFTC Final Rule (Reg 40.11 + Appendix F, Dec 4, 2026) & Insider-Trading Enforcement Pressure:**
+  - *Finding:* On Dec 4, 2026, the CFTC finalized its "public interest" / gaming review rule (90-day scrutiny timeline for war/terrorism/assassination/unlawful contracts) amid Congressional pressure following political and military insider-trading scandals (speech-content and foreign-leader markets). Traditional brokerages (IBKR/ForecastEx, CME/FanDuel Predicts, Robinhood) continue expanding regulated event-contract distribution.
+  - *Impact on `pmbot`:* Reinforces keeping `cancel_order_on_pause=True` on all orders and favoring objective, externally-anchored categories (**Crypto CF Benchmarks**, **Weather NWS ASOS**, **Macro**) over political/single-official insider-prone contracts in Engine 1 LIP quoting.
+  - *Status:* `queued` (incorporate category/insider-risk filter & `cancel_order_on_pause` into Engine 1).
+
+### 3. Academic & Quantitative Microstructure Literature
+- **Barzykin, Bergault, Guéant & Lemmel (arXiv / *Risk* Cutting Edge, 2025–2026) — *"Optimal Quoting under Adverse Selection and Price Reading"* & Hendershott et al. (*Journal of Finance*, 2026) — *"Quote Competition in Corporate Bonds"*:**
+  - *Finding:* Multi-dealer RFQ quoting faces two compounding hazards: (a) **winner's curse** (winning an $N$-dealer common-value auction implies having the most aggressive / mispriced quote), and (b) **skew sniffing** (counterparties read dealer quote skews to infer inventory).
+  - *Impact on `pmbot` (Engine 2 RFQ):* In the SBE Demo Execution Gate, shade Engine 2 quotes wider than naive leg-sum fair value as a function of leg count and book liquidity, avoid leaking small-account inventory via predictable skew, and evaluate Engine 2 strictly on **post-fill markout conditional on acceptance** rather than raw hit rate.
+  - *Status:* `queued` (Engine 2 Demo Gate design).
+
+### 4. Practitioner & Community Signal (Live-Verified!)
+- **Calibrated Weather Ensemble Pipeline (`ensemble-api.open-meteo.com` — Live-Verified 51 ECMWF IFS Members):**
+  - *Finding:* Verified `https://ensemble-api.open-meteo.com/v1/ensemble` returns **51 live `ecmwf_ifs025` daily-max members** with zero authentication (`<1s`). Practitioner post-mortems warn raw global ensembles suffer severe local microclimate bias (e.g., `+5°F` to `+7°F` warm bias at coastal stations like KLAX) and under-dispersion; profitable pipelines apply **(i) 30–60d rolling per-station bias correction against NWS CLI truth**, **(ii) inverse-MAE weighting across ECMWF + GEFS + NWS NBM**, **(iii) Student-t / KDE integration over Kalshi strike brackets**, and **(iv) multi-model consensus gating on 1–3 day horizons** (letting ASOS hard bounds handle same-day tails).
+  - *Impact on `pmbot` (Engine 4):* Log daily `ecmwf_ifs025` 51-member ensemble forecasts alongside our existing NWS/ASOS tracker (`504/504` late-day `favorite_maker`) to build a rolling per-station bias & MAE table for calibrated 1–3 day intraday bracket pricing.
+  - *Status:* `queued` (shadow logger + bias-calibration table in Engine 4).
