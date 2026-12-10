@@ -16,10 +16,12 @@ from pmbot.kalshi.async_exec import (
     ADVANCED_WRITE_REFILL_PER_SEC,
     AsyncKalshiExecutor,
     BatchCancelItem,
+    FeeGuardViolation,
     HourlyOrderLimiter,
     OrderRateLimitError,
     OrderRequest,
     WriteTokenBucket,
+    is_zero_maker_fee,
 )
 from pmbot.kalshi.client import API_PREFIX, KalshiError
 from pmbot.sbe_shield import (
@@ -909,4 +911,120 @@ def test_async_exec_batch_chunking_token_cost_and_cancel_all():
     assert cancel_sizes == [2, 2, 1]
     cancel_all_call = [q for m, p, _, q in calls if m == "DELETE" and p == f"{API_PREFIX}/portfolio/events/orders"]
     assert cancel_all_call == [{"subaccount": "3"}]
+
+
+def test_async_exec_order_group_lifecycle():
+    pub_key, pem = _make_ed25519_keypair()
+    calls: list[tuple[str, str, dict | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ts = request.headers["KALSHI-ACCESS-TIMESTAMP"]
+        sig = request.headers["KALSHI-ACCESS-SIGNATURE"]
+        pub_key.verify(base64.b64decode(sig), f"{ts}{request.method}{request.url.path}".encode())
+        body = json.loads(request.content.decode()) if request.content else None
+        calls.append((request.method, request.url.path, body))
+        if request.url.path.endswith("/create"):
+            return httpx.Response(201, json={"order_group_id": "og-42"})
+        if request.method == "DELETE" and request.url.path.endswith("/og-missing"):
+            return httpx.Response(404, json={"error": "not_found"})
+        return httpx.Response(204)
+
+    async def run() -> None:
+        async with AsyncKalshiExecutor(
+            "https://mock.kalshi.local",
+            "test-key-id",
+            pem,
+            subaccount=2,
+            transport=httpx.MockTransport(handler),
+        ) as executor:
+            with pytest.raises(ValueError):
+                await executor.create_order_group(0)
+            created = await executor.create_order_group(50)
+            assert created == {"order_group_id": "og-42"}
+            assert await executor.trigger_order_group("og-42") is None
+            assert await executor.reset_order_group("og-42") is None
+            assert await executor.delete_order_group("og-42") is None
+            assert await executor.delete_order_group("og-missing") is None
+
+    asyncio.run(run())
+    assert calls == [
+        ("POST", f"{API_PREFIX}/portfolio/order_groups/create", {"contracts_limit": 50, "subaccount": 2}),
+        ("PUT", f"{API_PREFIX}/portfolio/order_groups/og-42/trigger", {}),
+        ("PUT", f"{API_PREFIX}/portfolio/order_groups/og-42/reset", {}),
+        ("DELETE", f"{API_PREFIX}/portfolio/order_groups/og-42", None),
+        ("DELETE", f"{API_PREFIX}/portfolio/order_groups/og-missing", None),
+    ]
+
+
+def test_async_exec_maker_fee_guard_and_read_isolation():
+    assert is_zero_maker_fee("quadratic", 1.0) is True
+    assert is_zero_maker_fee("quadratic_with_maker_fees", 1.0) is False
+    assert is_zero_maker_fee("flat", 1.0) is False
+    assert is_zero_maker_fee("", 1.0) is False
+    assert is_zero_maker_fee("unknown_future_type", 1.0) is False
+
+    scheduled_payload = {
+        "series_fee_change_arr": [
+            {
+                "series_ticker": "KXBTCD",
+                "fee_type": "quadratic_with_maker_fees",
+                "fee_multiplier": 1,
+                "scheduled_ts": "2026-12-20T00:00:00Z",
+            },
+            {
+                "series_ticker": "UNRELATED",
+                "fee_type": "quadratic_with_maker_fees",
+                "fee_multiplier": 1,
+                "scheduled_ts": "2026-12-20T00:00:00Z",
+            },
+        ]
+    }
+    series_meta = {
+        "KXBTCD": {"series": {"ticker": "KXBTCD", "fee_type": "quadratic", "fee_multiplier": 1}},
+        "KXHIGHNY": {"series": {"ticker": "KXHIGHNY", "fee_type": "quadratic", "fee_multiplier": 1}},
+        "KXBAD": {"series": {"ticker": "KXBAD", "fee_type": "quadratic_with_maker_fees", "fee_multiplier": 1}},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "KALSHI-ACCESS-KEY" not in request.headers
+        if request.url.path == f"{API_PREFIX}/series/fee_changes":
+            return httpx.Response(200, json=scheduled_payload)
+        if request.url.path.startswith(f"{API_PREFIX}/series/"):
+            ticker = request.url.path.rsplit("/", 1)[-1]
+            return httpx.Response(200, json=series_meta[ticker])
+        raise AssertionError(f"unexpected path {request.url.path}")
+
+    bucket = WriteTokenBucket(capacity=900.0, tokens_per_write=10.0)
+
+    async def run() -> None:
+        async with AsyncKalshiExecutor(
+            "https://mock.kalshi.local",
+            token_bucket=bucket,
+            transport=httpx.MockTransport(handler),
+        ) as executor:
+            # Clean series has 0 violations
+            assert await executor.check_maker_fee_guard(["KXHIGHNY"]) == []
+            # Catches both scheduled switch on KXBTCD and live maker-fee on KXBAD
+            violations = await executor.check_maker_fee_guard(["KXBTCD", "KXHIGHNY", "KXBAD"])
+            assert violations == [
+                FeeGuardViolation(
+                    series_ticker="KXBTCD",
+                    source="scheduled_fee_change",
+                    fee_type="quadratic_with_maker_fees",
+                    fee_multiplier=1.0,
+                    scheduled_ts="2026-12-20T00:00:00Z",
+                ),
+                FeeGuardViolation(
+                    series_ticker="KXBAD",
+                    source="current_series",
+                    fee_type="quadratic_with_maker_fees",
+                    fee_multiplier=1.0,
+                    scheduled_ts=None,
+                ),
+            ]
+            # Public reads must not burn write tokens
+            assert bucket.available() == pytest.approx(900.0)
+
+    asyncio.run(run())
+
 

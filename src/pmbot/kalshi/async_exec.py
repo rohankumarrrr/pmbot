@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .client import API_PREFIX, DEMO, PROD, RETRY_STATUS, KalshiError
+from .fees import MAKER_SHARE, fee_rate
 
 ADVANCED_WRITE_REFILL_PER_SEC = 300.0
 ADVANCED_WRITE_CAPACITY = 900.0
@@ -33,6 +34,22 @@ class OrderRateLimitError(RuntimeError):
         self.used = used
         self.requested = requested
         self.limit = limit
+
+
+@dataclass(frozen=True)
+class FeeGuardViolation:
+    series_ticker: str
+    source: Literal["current_series", "scheduled_fee_change"]
+    fee_type: str
+    fee_multiplier: float
+    scheduled_ts: str | None = None
+
+
+def is_zero_maker_fee(fee_type: str | None, fee_multiplier: float = 1.0) -> bool:
+    """Fail-closed check: True only when Kalshi's fee schedule guarantees 0% maker fees."""
+    if not fee_type or fee_type not in MAKER_SHARE:
+        return False
+    return fee_rate(maker=True, fee_type=fee_type, fee_multiplier=float(fee_multiplier)) == 0.0
 
 
 @dataclass(frozen=True)
@@ -515,6 +532,155 @@ class AsyncKalshiExecutor:
             retry=False,
         )
 
+    async def _read_request(
+        self,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        auth: bool = False,
+        retry: bool = True,
+    ) -> Any:
+        full = API_PREFIX + path
+        clean_params = {k: v for k, v in (params or {}).items() if v not in (None, "")}
+        attempts = self.max_cancel_retries if retry else 1
+        for attempt in range(attempts):
+            headers = self._auth_headers("GET", full) if auth else None
+            try:
+                response = await self._http.request(
+                    "GET",
+                    full,
+                    params=clean_params or None,
+                    headers=headers,
+                )
+            except httpx.TransportError:
+                if attempt == attempts - 1:
+                    raise
+                await self._sleeper(min(0.1 * 2**attempt, 2.0))
+                continue
+            if response.status_code in RETRY_STATUS and attempt < attempts - 1:
+                await self._sleeper(min(0.2 * 2**attempt, 5.0))
+                continue
+            if response.status_code >= 400:
+                raise KalshiError(response.status_code, response.text, path)
+            return response.json() if response.content else None
+        raise KalshiError(0, "retries exhausted", path)
+
+    async def create_order_group(
+        self,
+        contracts_limit: int,
+        *,
+        subaccount: int | None = None,
+    ) -> dict[str, Any]:
+        """Provision a Kalshi server-side rolling 15-second contract fill limit group."""
+        if contracts_limit < 1:
+            raise ValueError(f"contracts_limit must be >= 1, got {contracts_limit}")
+        sub = self.subaccount if subaccount is None else subaccount
+        body: dict[str, Any] = {"contracts_limit": int(contracts_limit)}
+        if sub is not None:
+            body["subaccount"] = sub
+        return await self._write_request(
+            "POST",
+            "/portfolio/order_groups/create",
+            token_cost=self.tokens_per_write,
+            json_body=body,
+            retry=False,
+        )
+
+    async def trigger_order_group(self, order_group_id: str) -> Any:
+        """Kill switch: cancels every order in the group and blocks new ones until reset."""
+        return await self._write_request(
+            "PUT",
+            f"/portfolio/order_groups/{order_group_id}/trigger",
+            token_cost=self.tokens_per_write,
+            retry=True,
+        )
+
+    async def reset_order_group(self, order_group_id: str) -> Any:
+        """Reset a triggered order group so new orders may be accepted again."""
+        return await self._write_request(
+            "PUT",
+            f"/portfolio/order_groups/{order_group_id}/reset",
+            token_cost=self.tokens_per_write,
+            retry=True,
+        )
+
+    async def delete_order_group(
+        self,
+        order_group_id: str,
+        *,
+        ignore_not_found: bool = True,
+    ) -> Any:
+        """Delete an order group (cancels any resting orders in it)."""
+        return await self._write_request(
+            "DELETE",
+            f"/portfolio/order_groups/{order_group_id}",
+            token_cost=self.tokens_per_write,
+            retry=True,
+            ignore_not_found=ignore_not_found,
+        )
+
+    async def get_series(self, series_ticker: str) -> dict[str, Any]:
+        """Fetch live series metadata (including current `fee_type` and `fee_multiplier`)."""
+        resp = await self._read_request(f"/series/{series_ticker}", auth=False)
+        if isinstance(resp, dict) and isinstance(resp.get("series"), dict):
+            return resp["series"]
+        return resp if isinstance(resp, dict) else {}
+
+    async def get_series_fee_changes(
+        self,
+        *,
+        series_ticker: str | None = None,
+        show_historical: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Query Kalshi's `/series/fee_changes` schedule (empty list = no changes)."""
+        params: dict[str, Any] = {"show_historical": "true" if show_historical else "false"}
+        if series_ticker:
+            params["series_ticker"] = series_ticker
+        resp = await self._read_request("/series/fee_changes", params=params, auth=False)
+        if isinstance(resp, dict):
+            items = resp.get("series_fee_change_arr")
+            if isinstance(items, list):
+                return items
+        return []
+
+    async def check_maker_fee_guard(self, series_tickers: Sequence[str]) -> list[FeeGuardViolation]:
+        """Verify every watched series currently has 0% maker fees and 0 scheduled maker-fee switches."""
+        watched = {s.upper() for s in series_tickers if s}
+        if not watched:
+            return []
+        violations: list[FeeGuardViolation] = []
+        scheduled = await self.get_series_fee_changes(show_historical=False)
+        for item in scheduled:
+            ticker = str(item.get("series_ticker") or "").upper()
+            if ticker not in watched:
+                continue
+            fee_type = str(item.get("fee_type") or "")
+            fee_mult = float(item.get("fee_multiplier", 1.0) or 1.0)
+            if not is_zero_maker_fee(fee_type, fee_mult):
+                violations.append(
+                    FeeGuardViolation(
+                        series_ticker=ticker,
+                        source="scheduled_fee_change",
+                        fee_type=fee_type,
+                        fee_multiplier=fee_mult,
+                        scheduled_ts=item.get("scheduled_ts"),
+                    )
+                )
+        for ticker in sorted(watched):
+            meta = await self.get_series(ticker)
+            fee_type = str(meta.get("fee_type") or "")
+            fee_mult = float(meta.get("fee_multiplier", 1.0) or 1.0)
+            if not is_zero_maker_fee(fee_type, fee_mult):
+                violations.append(
+                    FeeGuardViolation(
+                        series_ticker=ticker,
+                        source="current_series",
+                        fee_type=fee_type,
+                        fee_multiplier=fee_mult,
+                    )
+                )
+        return violations
+
     async def extend_lease(
         self,
         order_id: str,
@@ -539,9 +705,11 @@ __all__ = [
     "AsyncKalshiExecutor",
     "BatchCancelItem",
     "DEMO",
+    "FeeGuardViolation",
     "HourlyOrderLimiter",
     "OrderRateLimitError",
     "OrderRequest",
     "PROD",
     "WriteTokenBucket",
+    "is_zero_maker_fee",
 ]
