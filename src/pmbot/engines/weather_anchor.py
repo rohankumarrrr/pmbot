@@ -868,3 +868,176 @@ def scan_live_weather(
             kalshi.close()
 
     return reports
+
+
+OPEN_METEO_ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
+
+
+@dataclass(frozen=True, slots=True)
+class EnsembleForecast:
+    icao: str
+    target_date: dt.date
+    model: str
+    fetched_ts: float
+    member_count: int
+    mean_f: float
+    std_f: float
+    p10_f: float
+    p25_f: float
+    p50_f: float
+    p75_f: float
+    p90_f: float
+    min_f: float
+    max_f: float
+    members_f: tuple[float, ...]
+
+
+def _quantile_sorted(vals: Sequence[float], q: float) -> float:
+    if not vals:
+        return 0.0
+    if len(vals) == 1:
+        return float(vals[0])
+    pos = max(0.0, min(1.0, q)) * (len(vals) - 1)
+    lo = int(math.floor(pos))
+    hi = int(math.ceil(pos))
+    if lo == hi:
+        return float(vals[lo])
+    frac = pos - lo
+    return float(vals[lo]) * (1.0 - frac) + float(vals[hi]) * frac
+
+
+def parse_open_meteo_ensemble(
+    payload: dict | list,
+    stations: Sequence[StationSpec],
+    *,
+    model: str = "ecmwf_ifs025",
+    fetched_ts: float | None = None,
+) -> list[EnsembleForecast]:
+    """Parse Open-Meteo batched or single-station ensemble JSON into EnsembleForecast rows."""
+    ts_now = dt.datetime.now(dt.timezone.utc).timestamp() if fetched_ts is None else float(fetched_ts)
+    items = payload if isinstance(payload, list) else [payload]
+    out: list[EnsembleForecast] = []
+    for station, item in zip(stations, items):
+        if not isinstance(item, dict):
+            continue
+        daily = item.get("daily") or {}
+        dates = daily.get("time") or []
+        member_keys = sorted(k for k in daily.keys() if k.startswith("temperature_2m_max"))
+        if not dates or not member_keys:
+            continue
+        for day_idx, date_str in enumerate(dates):
+            try:
+                tdate = dt.date.fromisoformat(str(date_str))
+            except ValueError:
+                continue
+            vals: list[float] = []
+            for k in member_keys:
+                series = daily.get(k)
+                if isinstance(series, list) and day_idx < len(series) and series[day_idx] is not None:
+                    vals.append(float(series[day_idx]))
+            if not vals:
+                continue
+            vals.sort()
+            n = len(vals)
+            mean_v = sum(vals) / n
+            var_v = sum((x - mean_v) ** 2 for x in vals) / max(1, n - 1) if n > 1 else 0.0
+            out.append(
+                EnsembleForecast(
+                    icao=station.icao,
+                    target_date=tdate,
+                    model=model,
+                    fetched_ts=ts_now,
+                    member_count=n,
+                    mean_f=round(mean_v, 3),
+                    std_f=round(math.sqrt(var_v), 3),
+                    p10_f=round(_quantile_sorted(vals, 0.10), 3),
+                    p25_f=round(_quantile_sorted(vals, 0.25), 3),
+                    p50_f=round(_quantile_sorted(vals, 0.50), 3),
+                    p75_f=round(_quantile_sorted(vals, 0.75), 3),
+                    p90_f=round(_quantile_sorted(vals, 0.90), 3),
+                    min_f=round(vals[0], 3),
+                    max_f=round(vals[-1], 3),
+                    members_f=tuple(round(v, 2) for v in vals),
+                )
+            )
+    return out
+
+
+def fetch_open_meteo_ensembles(
+    stations: Sequence[StationSpec],
+    *,
+    model: str = "ecmwf_ifs025",
+    forecast_days: int = 3,
+    http: httpx.Client | None = None,
+) -> list[EnsembleForecast]:
+    """Fetch 51-member ECMWF IFS daily-max ensembles for all stations in one HTTP call."""
+    unique: list[StationSpec] = []
+    seen: set[str] = set()
+    for st in stations:
+        if st.icao not in seen:
+            seen.add(st.icao)
+            unique.append(st)
+    if not unique:
+        return []
+    owns = http is None
+    client = http or httpx.Client(timeout=20.0, headers={"User-Agent": NWS_HEADERS["User-Agent"]})
+    try:
+        r = client.get(
+            OPEN_METEO_ENSEMBLE_URL,
+            params={
+                "latitude": ",".join(f"{s.lat:.4f}" for s in unique),
+                "longitude": ",".join(f"{s.lon:.4f}" for s in unique),
+                "daily": "temperature_2m_max",
+                "temperature_unit": "fahrenheit",
+                "timezone": "auto",
+                "forecast_days": int(forecast_days),
+                "models": model,
+            },
+        )
+        r.raise_for_status()
+        return parse_open_meteo_ensemble(r.json(), unique, model=model)
+    finally:
+        if owns:
+            client.close()
+
+
+def ensemble_bracket_prob(
+    members_f: Sequence[float],
+    strike_type: str,
+    floor_strike: float | None,
+    cap_strike: float | None,
+    *,
+    bias_f: float = 0.0,
+    kernel_sigma_f: float = 1.0,
+) -> float:
+    """Smooth Gaussian-kernel mixture probability over bias-corrected ensemble members.
+
+    Applies continuity correction (+0.5 / -0.5 °F) matching NWS CLI integer rounding
+    and averages normal CDFs centered at `(member - bias_f)` with bandwidth `kernel_sigma_f`.
+    """
+    if not members_f:
+        return 0.0
+    bw = max(0.25, float(kernel_sigma_f))
+    total = 0.0
+    for m in members_f:
+        mu = float(m) - float(bias_f)
+        if strike_type in ("greater", "greater_or_equal"):
+            if floor_strike is None:
+                raise ValueError("floor_strike required for greater strike_type")
+            edge = floor_strike + 0.5 if strike_type == "greater" else floor_strike - 0.5
+            p = 1.0 - norm_cdf((edge - mu) / bw)
+        elif strike_type in ("less", "less_or_equal"):
+            if cap_strike is None:
+                raise ValueError("cap_strike required for less strike_type")
+            edge = cap_strike - 0.5 if strike_type == "less" else cap_strike + 0.5
+            p = norm_cdf((edge - mu) / bw)
+        elif strike_type == "between":
+            if floor_strike is None or cap_strike is None:
+                raise ValueError("floor_strike and cap_strike required for between strike_type")
+            lo_edge = floor_strike - 0.5
+            hi_edge = cap_strike + 0.5
+            p = max(0.0, norm_cdf((hi_edge - mu) / bw) - norm_cdf((lo_edge - mu) / bw))
+        else:
+            raise ValueError(f"unsupported strike_type: {strike_type!r}")
+        total += p
+    return max(0.0, min(1.0, total / len(members_f)))

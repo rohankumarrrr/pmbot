@@ -139,6 +139,114 @@ class TickBuffer:
             sum_sq += r * r
         return math.sqrt((sum_sq / elapsed) * YEAR_SEC)
 
+    def jump_stats(
+        self,
+        *,
+        short_sec: float = 30.0,
+        long_sec: float = 900.0,
+        sample_interval_sec: float = 1.0,
+        min_short_returns: int = 5,
+        min_long_returns: int = 20,
+    ) -> "JumpStats | None":
+        """Compute short/long realized-vol spike ratio and bipower-variation jump share.
+
+        Uses Barndorff-Nielsen & Shephard bipower variation BV = (pi/2) * sum(|r_i| * |r_{i-1}|)
+        on 1-second sampled 5 Hz CF Benchmarks ticks to isolate discontinuous jump bursts
+        from continuous diffusive volatility.
+        """
+        if not self._ticks:
+            return None
+        rv_long = self.realized_vol_annualized(
+            lookback_sec=long_sec,
+            sample_interval_sec=sample_interval_sec,
+            min_returns=min_long_returns,
+        )
+        rv_short = self.realized_vol_annualized(
+            lookback_sec=short_sec,
+            sample_interval_sec=sample_interval_sec,
+            min_returns=min_short_returns,
+        )
+        end_ts = self._ticks[-1].ts
+        window = [t for t in self._ticks if t.ts >= end_ts - short_sec]
+        if len(window) < min_short_returns + 1:
+            return None
+        sampled: list[Tick] = [window[0]]
+        for tick in window[1:]:
+            if sample_interval_sec <= 0.0 or (tick.ts - sampled[-1].ts) >= sample_interval_sec - 1e-9:
+                sampled.append(tick)
+        if len(sampled) < min_short_returns + 1:
+            return None
+        stats = bipower_jump_stats([t.price for t in sampled])
+        if stats is None:
+            return None
+        jump_share, max_abs_ret = stats
+        rv_ratio = (rv_short / rv_long) if (rv_short is not None and rv_long is not None and rv_long > 1e-9) else None
+        return JumpStats(
+            rv_short=rv_short,
+            rv_long=rv_long,
+            rv_ratio=rv_ratio,
+            jump_share=jump_share,
+            max_abs_log_ret=max_abs_ret,
+            returns_count=len(sampled) - 1,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class JumpStats:
+    rv_short: float | None
+    rv_long: float | None
+    rv_ratio: float | None
+    jump_share: float
+    max_abs_log_ret: float
+    returns_count: int
+
+
+def bipower_jump_stats(prices: Sequence[float]) -> tuple[float, float] | None:
+    """Return (bipower_jump_share in [0, 1], max_abs_log_return) for a price series."""
+    rets: list[float] = []
+    for prev, curr in zip(prices, prices[1:]):
+        if prev > 0.0 and curr > 0.0:
+            rets.append(math.log(curr / prev))
+    if len(rets) < 2:
+        return None
+    rv = sum(r * r for r in rets)
+    max_abs = max(abs(r) for r in rets)
+    if rv <= 1e-18:
+        return 0.0, max_abs
+    # Finite-sample unbiased scaling factor n / (n - 1) for BV
+    n = len(rets)
+    bv = (math.pi / 2.0) * (n / (n - 1)) * sum(abs(rets[i]) * abs(rets[i - 1]) for i in range(1, n))
+    jump_share = max(0.0, min(1.0, 1.0 - bv / rv))
+    return jump_share, max_abs
+
+
+def pin_risk_zscore(spot: float, strike: float, tau_sec: float, sigma: float) -> float | None:
+    """Signed standardized distance |log(spot/strike)| / (sigma * sqrt(tau_yr))."""
+    if spot <= 0.0 or strike <= 0.0 or tau_sec <= 0.0 or sigma <= 0.0:
+        return None
+    denom = sigma * math.sqrt(tau_sec / YEAR_SEC)
+    if denom <= 1e-12:
+        return None
+    return math.log(spot / strike) / denom
+
+
+def is_pin_risk(
+    spot: float,
+    strike: float,
+    tau_sec: float,
+    sigma: float,
+    *,
+    max_tau_sec: float = 900.0,
+    max_abs_z: float = 1.25,
+) -> bool:
+    """True when a digital contract is both close to expiry and near the strike (gamma pin zone)."""
+    if tau_sec <= 0.0 or tau_sec > max_tau_sec:
+        return False
+    z = pin_risk_zscore(spot, strike, tau_sec, sigma)
+    if z is None:
+        return False
+    return abs(z) <= max_abs_z
+
 
 def realized_vol_from_closes(closes: Sequence[float], interval_sec: float = 60.0) -> float | None:
     if len(closes) < 2 or interval_sec <= 0.0:

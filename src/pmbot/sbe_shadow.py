@@ -153,6 +153,23 @@ CREATE TABLE IF NOT EXISTS sbe_weather_signals (
     is_favorite_maker INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS sbe_weather_ensembles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    icao TEXT NOT NULL,
+    target_date TEXT NOT NULL,
+    model TEXT NOT NULL,
+    member_count INTEGER NOT NULL,
+    mean_f REAL NOT NULL,
+    std_f REAL NOT NULL,
+    p10_f REAL NOT NULL,
+    p50_f REAL NOT NULL,
+    p90_f REAL NOT NULL,
+    min_f REAL NOT NULL,
+    max_f REAL NOT NULL,
+    members_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS sbe_heartbeats (
     ts REAL PRIMARY KEY,
     events_total INTEGER NOT NULL,
@@ -191,6 +208,7 @@ class ShadowConfig:
     lp_refresh_s: float = 300.0
     crypto_refresh_s: float = 60.0
     weather_refresh_s: float = 300.0
+    ensemble_refresh_s: float = 3600.0
     heartbeat_s: float = 60.0
     max_tape_bytes: int = 2 * 1024 * 1024 * 1024
     record_tape: bool = True
@@ -496,6 +514,29 @@ class ShadowStore:
             ],
         )
 
+    def insert_weather_ensemble(self, ens: weather_anchor.EnsembleForecast) -> None:
+        self.con.execute(
+            """INSERT INTO sbe_weather_ensembles
+               (ts, icao, target_date, model, member_count, mean_f, std_f,
+                p10_f, p50_f, p90_f, min_f, max_f, members_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                ens.fetched_ts,
+                ens.icao,
+                ens.target_date.isoformat(),
+                ens.model,
+                ens.member_count,
+                ens.mean_f,
+                ens.std_f,
+                ens.p10_f,
+                ens.p50_f,
+                ens.p90_f,
+                ens.min_f,
+                ens.max_f,
+                json.dumps(list(ens.members_f)),
+            ],
+        )
+
     def insert_heartbeat(self, row: dict[str, Any]) -> None:
         self.con.execute(
             """INSERT OR REPLACE INTO sbe_heartbeats
@@ -681,6 +722,8 @@ class SBEShadowEngine:
         self.cf_ticks = 0
         self.crypto_signals_count = 0
         self.weather_signals_count = 0
+        self.weather_ensembles_count = 0
+        self._last_ensemble_ts = 0.0
         self.lp_fills_count = 0
         self.counterfactual_saves_count = 0
         self.shield_cancels: collections.Counter[str] = collections.Counter()
@@ -1418,6 +1461,17 @@ class SBEShadowEngine:
                 await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.crypto_refresh_s)
 
     async def _weather_loop(self, stop_event: asyncio.Event) -> None:
+        default_stations = [
+            weather_anchor.STATIONS_BY_ICAO[icao]
+            for icao in sorted(
+                {
+                    weather_anchor.SERIES_TO_ICAO[s]
+                    for s in weather_anchor.DEFAULT_LIVE_HIGH_SERIES
+                    if s in weather_anchor.SERIES_TO_ICAO
+                }
+            )
+            if icao in weather_anchor.STATIONS_BY_ICAO
+        ]
         while not stop_event.is_set():
             try:
                 reports = await asyncio.to_thread(weather_anchor.scan_live_weather, self.client)
@@ -1434,6 +1488,19 @@ class SBEShadowEngine:
                 self.store.commit()
             except Exception as exc:
                 print(json.dumps({"sbe_shadow_err": "weather_loop", "detail": repr(exc)}), flush=True)
+            if self.cfg.ensemble_refresh_s > 0 and (time.time() - self._last_ensemble_ts) >= self.cfg.ensemble_refresh_s:
+                try:
+                    ensembles = await asyncio.to_thread(
+                        weather_anchor.fetch_open_meteo_ensembles,
+                        default_stations,
+                    )
+                    for ens in ensembles:
+                        self.store.insert_weather_ensemble(ens)
+                        self.weather_ensembles_count += 1
+                    self.store.commit()
+                    self._last_ensemble_ts = time.time()
+                except Exception as exc:
+                    print(json.dumps({"sbe_shadow_err": "weather_ensemble", "detail": repr(exc)}), flush=True)
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.weather_refresh_s)
 
