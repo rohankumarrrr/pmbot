@@ -1599,11 +1599,13 @@ class SBEShadowEngine:
             env="prod",
             endpoint="external-api-ws",
             book_manager=self.books,
+            idle_timeout_s=90.0,
         )
         feeds_ws = KalshiSBEStream(
             self.client,
             env="prod",
             endpoint="external-feeds",
+            idle_timeout_s=90.0,
         )
 
         async def _timer() -> None:

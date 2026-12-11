@@ -105,6 +105,7 @@ class KalshiSBEStream:
         backoff_max: float = 30.0,
         ping_interval: float | None = 20.0,
         ping_timeout: float | None = 20.0,
+        idle_timeout_s: float | None = None,
         max_size: int | None = 16 * 1024 * 1024,
         gap_resync_cooldown_s: float = 2.0,
         connect_fn: Callable[..., Any] | None = None,
@@ -118,10 +119,12 @@ class KalshiSBEStream:
         self.backoff_max = backoff_max
         self.ping_interval = ping_interval
         self.ping_timeout = ping_timeout
+        self.idle_timeout_s = idle_timeout_s
         self.max_size = max_size
         self.gap_resync_cooldown_s = gap_resync_cooldown_s
         self._connect_fn = connect_fn or ws_connect
         self._rng = rng or random.Random()
+        self.idle_reconnects = 0
 
         self._ws: Any = None
         self._req_id = 0
@@ -429,13 +432,23 @@ class KalshiSBEStream:
             if ws is None:
                 return
             try:
-                raw = await ws.recv()
+                if self.idle_timeout_s is not None and self.idle_timeout_s > 0.0:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=self.idle_timeout_s)
+                else:
+                    raw = await ws.recv()
                 if isinstance(raw, (bytes, bytearray, memoryview)):
                     event: StreamEvent = decode_sbe(raw)
                     await self._handle_sbe(event)
                 else:
                     event = _parse_control(raw)
                     await self._handle_control(event)
+            except asyncio.TimeoutError:
+                if self._closed or not self.auto_reconnect:
+                    self._ws = None
+                    return
+                self.idle_reconnects += 1
+                await self._reconnect()
+                continue
             except (ConnectionClosed, OSError):
                 if self._closed or not self.auto_reconnect:
                     self._ws = None

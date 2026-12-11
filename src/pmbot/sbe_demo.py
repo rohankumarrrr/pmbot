@@ -132,6 +132,7 @@ class DemoGateConfig:
     db_path: str = DEFAULT_DEMO_DB
     key_dir: str = DEFAULT_DEMO_KEY_DIR
     bankroll_usd: float = 60.0
+    min_free_cash_usd: float = 25.0
     max_quote_usd: float = 4.0
     max_lp_quotes: int = 8
     contracts_per_side: int = 10
@@ -145,6 +146,8 @@ class DemoGateConfig:
     lease_renew_before_s: int = 360
     order_group_contracts_limit: int = 150
     max_orders_per_hour: int = 240
+    ws_idle_timeout_s: float = 90.0
+    skip_held_markets: bool = True
     # Engine 3 replay-validated gates
     crypto_assets: tuple[str, ...] = ("BTC",)
     crypto_min_rvol: float = 0.80
@@ -365,6 +368,50 @@ class DemoGateStore:
             ],
         )
 
+    def known_exchange_orders(self) -> dict[str, dict[str, Any]]:
+        rows = self.con.execute(
+            """SELECT exchange_order_id, client_order_id, engine, ticker, side, price, contracts, closing
+               FROM sbe_demo_orders
+               WHERE exchange_order_id IS NOT NULL AND exchange_order_id != ''"""
+        ).fetchall()
+        return {str(r["exchange_order_id"]): dict(r) for r in rows}
+
+    def existing_fill_ids(self) -> set[str]:
+        return {str(r[0]) for r in self.con.execute("SELECT fill_id FROM sbe_demo_fills").fetchall()}
+
+    def load_inventory_from_fills(self) -> tuple[dict[str, float], dict[str, float]]:
+        """Return (signed_yes_contracts_by_ticker, open_cost_usd_by_ticker) from persisted fills."""
+        signed_qty: dict[str, float] = collections.defaultdict(float)
+        cost_yes: dict[str, float] = collections.defaultdict(float)
+        cost_no: dict[str, float] = collections.defaultdict(float)
+        qty_yes: dict[str, float] = collections.defaultdict(float)
+        qty_no: dict[str, float] = collections.defaultdict(float)
+        rows = self.con.execute(
+            "SELECT ticker, side, price, contracts FROM sbe_demo_fills ORDER BY fill_ts ASC"
+        ).fetchall()
+        for r in rows:
+            t = str(r["ticker"])
+            side = str(r["side"]).lower()
+            p = float(r["price"])
+            c = float(r["contracts"])
+            if side == "yes":
+                signed_qty[t] += c
+                qty_yes[t] += c
+                cost_yes[t] += p * c
+            else:
+                signed_qty[t] -= c
+                qty_no[t] += c
+                cost_no[t] += p * c
+        open_cost: dict[str, float] = {}
+        for t, net in signed_qty.items():
+            if abs(net) < 0.5:
+                continue
+            if net > 0 and qty_yes[t] > 0:
+                open_cost[t] = abs(net) * (cost_yes[t] / qty_yes[t])
+            elif net < 0 and qty_no[t] > 0:
+                open_cost[t] = abs(net) * (cost_no[t] / qty_no[t])
+        return dict(signed_qty), open_cost
+
 
 def pick_engine1_side_with_optimism_tax(
     yes_bid: float,
@@ -577,7 +624,13 @@ class SBEDemoGateRunner:
         self.live_orders: dict[str, _LiveOrder] = {}
         self._recent_orders: dict[str, _LiveOrder] = {}
         self.by_exchange_id: dict[str, str] = {}
-        self.net_positions: dict[str, float] = collections.defaultdict(float)
+        self._known_ex_orders: dict[str, dict[str, Any]] = self.store.known_exchange_orders()
+        for ex_id, row in self._known_ex_orders.items():
+            self.by_exchange_id[ex_id] = str(row["client_order_id"])
+        self._seen_fill_ids: set[str] = self.store.existing_fill_ids()
+        loaded_pos, loaded_cost = self.store.load_inventory_from_fills()
+        self.net_positions: dict[str, float] = collections.defaultdict(float, loaded_pos)
+        self.open_inventory_cost: dict[str, float] = dict(loaded_cost)
         self._subscribed_tickers: set[str] = set()
         self._pending_cancel_cids: set[str] = set()
         self._cancel_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
@@ -585,18 +638,39 @@ class SBEDemoGateRunner:
         self._fee_violations: list[FeeGuardViolation] = []
         self._shard_balances: dict[int, float] = {}
         self._rfq_timestamps: collections.deque[float] = collections.deque()
+        self._last_fill_sync_ts: float = 0.0
+        self._main_ws: KalshiSBEStream | None = None
+        self._feeds_ws: KalshiSBEStream | None = None
 
         self.started_ts = time.time()
         self.events_total = 0
         self.orders_placed = 0
         self.orders_cancelled = 0
         self.fills_received = 0
+        self.fills_rest_synced = 0
         self.leases_renewed = 0
         self.rfq_evaluated = 0
         self.rfq_submitted = 0
         self.last_drift = 0
         self._place_rtts: collections.deque[float] = collections.deque(maxlen=256)
         self._cancel_rtts: collections.deque[float] = collections.deque(maxlen=256)
+
+    def _total_open_inventory_cost(self) -> float:
+        return round(sum(self.open_inventory_cost.values()), 4)
+
+    def _record_fill_inventory(self, ticker: str, side: str, price: float, contracts: float) -> None:
+        prev = self.net_positions[ticker]
+        delta = contracts if side == "yes" else -contracts
+        nxt = prev + delta
+        self.net_positions[ticker] = nxt
+        if abs(nxt) < 0.5:
+            self.open_inventory_cost.pop(ticker, None)
+        elif (prev >= 0 and delta > 0) or (prev <= 0 and delta < 0):
+            self.open_inventory_cost[ticker] = self.open_inventory_cost.get(ticker, 0.0) + price * contracts
+        else:
+            # Reducing position: scale remaining cost proportionally
+            if abs(prev) > 1e-9:
+                self.open_inventory_cost[ticker] = self.open_inventory_cost.get(ticker, 0.0) * (abs(nxt) / abs(prev))
 
     def _new_coid(self, engine: str) -> str:
         return f"{SBE_CLIENT_PREFIX}{engine}-{uuid.uuid4().hex[:12]}"
@@ -715,6 +789,16 @@ class SBEDemoGateRunner:
             self._recent_orders.pop(oldest_k, None)
         if ex_id:
             self.by_exchange_id[ex_id] = coid
+            self._known_ex_orders[ex_id] = {
+                "exchange_order_id": ex_id,
+                "client_order_id": coid,
+                "engine": engine,
+                "ticker": ticker,
+                "side": side,
+                "price": price,
+                "contracts": contracts,
+                "closing": int(closing),
+            }
         if engine == "lip":
             self.shield.register_quote(
                 TrackedQuote(
@@ -792,10 +876,8 @@ class SBEDemoGateRunner:
                 for coid, reason in coid_meta:
                     lo = self.live_orders.pop(coid, None)
                     if lo is not None:
-                        if lo.exchange_order_id:
-                            self.by_exchange_id.pop(lo.exchange_order_id, None)
                         self.shield.remove_quote(coid, now=now_ts)
-                        self.orders_cancelled += 1
+                    self.orders_cancelled += 1
                     self._pending_cancel_cids.discard(coid)
                     self.store.mark_order_closed(
                         coid, status="cancelled", cancel_reason=reason, cancel_rtt_ms=rtt_ms, closed_ts=now_ts
@@ -858,19 +940,26 @@ class SBEDemoGateRunner:
                 self._shard_balances = await asyncio.to_thread(self._refresh_balances_sync)
                 shard0_bal = self._shard_balances.get(0, 0.0)
                 active_lp = [o for o in self.live_orders.values() if o.engine == "lip" and not o.closing]
-                at_risk = sum(o.price * o.remaining for o in self.live_orders.values() if not o.closing)
-                budget = min(self.cfg.bankroll_usd, max(0.0, shard0_bal * 0.40))
-                if len(active_lp) < self.cfg.max_lp_quotes and at_risk < budget:
+                resting_risk = sum(o.price * o.remaining for o in self.live_orders.values() if not o.closing)
+                inv_cost = self._total_open_inventory_cost()
+                total_exposure = resting_risk + inv_cost
+                cash_headroom = max(0.0, shard0_bal - resting_risk - self.cfg.min_free_cash_usd)
+                budget_headroom = max(0.0, self.cfg.bankroll_usd - total_exposure)
+                deployable = min(cash_headroom, budget_headroom)
+                if len(active_lp) < self.cfg.max_lp_quotes and deployable >= 0.50:
                     cands = await asyncio.to_thread(self._select_demo_lip_candidates_sync)
                     held_tickers = {o.ticker for o in self.live_orders.values()}
+                    if self.cfg.skip_held_markets:
+                        held_tickers |= {t for t, qty in self.net_positions.items() if abs(qty) >= 0.5}
                     new_tickers: list[str] = []
+                    spent_this_pass = 0.0
                     for ticker, side, price, qty, _ in cands:
                         if len(active_lp) >= self.cfg.max_lp_quotes:
                             break
                         if ticker in held_tickers or self.shield.is_ticker_cooling(ticker) or self.shield.is_family_cooling(ticker):
                             continue
                         risk = price * qty
-                        if at_risk + risk > budget:
+                        if spent_this_pass + risk > deployable:
                             continue
                         lo = await self._place_live_order(
                             engine="lip",
@@ -884,7 +973,7 @@ class SBEDemoGateRunner:
                         if lo is not None:
                             active_lp.append(lo)
                             held_tickers.add(ticker)
-                            at_risk += risk
+                            spent_this_pass += risk
                             if ticker not in self._subscribed_tickers:
                                 new_tickers.append(ticker)
                     if new_tickers and main_ws.connected:
@@ -998,7 +1087,10 @@ class SBEDemoGateRunner:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.lease_check_s)
 
-    def _reconcile_sync(self) -> tuple[set[str], dict[str, dict[str, Any]], dict[int, float]]:
+    def _reconcile_sync(
+        self,
+        min_fill_ts: int,
+    ) -> tuple[set[str], dict[str, dict[str, Any]], dict[int, float], list[dict[str, Any]]]:
         listing = [
             o
             for o in self.client.orders(status="resting")
@@ -1007,7 +1099,109 @@ class SBEDemoGateRunner:
         ex_cids = {str(o["client_order_id"]) for o in listing}
         by_cid = {str(o["client_order_id"]): o for o in listing}
         bals = self._refresh_balances_sync()
-        return ex_cids, by_cid, bals
+        raw_fills = list(self.client.fills(min_ts=min_fill_ts)) if min_fill_ts > 0 else list(self.client.fills(limit=200))
+        return ex_cids, by_cid, bals, raw_fills
+
+    async def _reconcile_once(self) -> None:
+        min_ts = max(0, int(self._last_fill_sync_ts) - 120) if self._last_fill_sync_ts > 0 else 0
+        ex_cids, by_cid, bals, raw_fills = await asyncio.to_thread(self._reconcile_sync, min_ts)
+        self._shard_balances = bals
+        now_ts = time.time()
+
+        # Belt-and-suspenders REST fill backfill for any fills missed over WebSocket
+        rest_synced_here = 0
+        filled_cids_this_pass: set[str] = set()
+        for f in raw_fills:
+            ex_oid = str(f.get("order_id") or "")
+            if ex_oid not in self._known_ex_orders:
+                continue
+            fid = str(f.get("fill_id") or f.get("trade_id") or "")
+            if not fid or fid in self._seen_fill_ids:
+                continue
+            meta = self._known_ex_orders[ex_oid]
+            coid = str(meta["client_order_id"])
+            engine = str(meta["engine"])
+            ticker = str(f.get("ticker") or f.get("market_ticker") or meta["ticker"])
+            side = str(f.get("outcome_side") or f.get("side") or meta["side"]).lower()
+            qty = count(f.get("count_fp") or f.get("count"))
+            if qty <= 0.0:
+                continue
+            side_price = dollars(f.get("yes_price_dollars")) if side == "yes" else dollars(f.get("no_price_dollars"))
+            if side_price <= 0.0:
+                side_price = float(meta["price"])
+            fee_cost = dollars(f.get("fee_cost"))
+            fts = float(f.get("ts") or now_ts)
+            self._seen_fill_ids.add(fid)
+            self.fills_received += 1
+            self.fills_rest_synced += 1
+            rest_synced_here += 1
+            filled_cids_this_pass.add(coid)
+            self._record_fill_inventory(ticker, side, side_price, qty)
+            self.store.insert_fill(
+                fill_id=fid,
+                client_order_id=coid,
+                exchange_order_id=ex_oid,
+                engine=engine,
+                ticker=ticker,
+                side=side,
+                price=side_price,
+                contracts=qty,
+                fee_cost=fee_cost,
+                fill_ts=fts,
+                source="rest_reconcile",
+            )
+            self.store.mark_order_closed(coid, status="filled", cancel_reason="rest_fill_sync", closed_ts=fts)
+            lo = self.live_orders.get(coid)
+            if lo is not None:
+                lo.remaining = max(0.0, lo.remaining - qty)
+                if lo.remaining <= EPS:
+                    self.live_orders.pop(coid, None)
+                    self.shield.remove_quote(coid, now=now_ts)
+        if rest_synced_here > 0:
+            self.store.log_event(
+                "rest_fill_sync",
+                {
+                    "fills_synced": rest_synced_here,
+                    "open_inventory_usd": round(self._total_open_inventory_cost(), 2),
+                },
+                ts=now_ts,
+            )
+        self._last_fill_sync_ts = now_ts
+
+        # Exclude orders placed < 15s ago (listing lag) or pending cancel
+        local_settled = {
+            coid
+            for coid, lo in self.live_orders.items()
+            if (now_ts - lo.placed_ts) >= 15.0 and coid not in self._pending_cancel_cids
+        }
+        stale_cids = local_settled - ex_cids
+        for coid in stale_cids:
+            lo = self.live_orders.pop(coid, None)
+            if lo is not None:
+                self.shield.remove_quote(coid, now=now_ts)
+                if coid not in filled_cids_this_pass:
+                    self.store.mark_order_closed(
+                        coid, status="closed_on_exchange", cancel_reason="reconcile_sync", closed_ts=now_ts
+                    )
+        orphan_cids = ex_cids - set(self.live_orders.keys())
+        for coid in orphan_cids:
+            o = by_cid[coid]
+            oid = o.get("order_id")
+            if oid:
+                with contextlib.suppress(Exception):
+                    await self.executor.cancel_order(str(oid), ignore_not_found=True)
+        self.last_drift = len(orphan_cids)
+        self.store.insert_reconcile(
+            ts=now_ts,
+            local_resting=len(self.live_orders),
+            exchange_resting=len(ex_cids),
+            orphans=len(orphan_cids),
+            stale=len(stale_cids),
+            balance_usd=bals.get(0, 0.0),
+            shard2_balance_usd=bals.get(2, 0.0),
+            order_group_id=self.order_group_id,
+        )
+        self.store.commit()
 
     async def _reconcile_loop(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
@@ -1016,45 +1210,7 @@ class SBEDemoGateRunner:
             if stop_event.is_set():
                 break
             try:
-                ex_cids, by_cid, bals = await asyncio.to_thread(self._reconcile_sync)
-                self._shard_balances = bals
-                now_ts = time.time()
-                # Exclude orders placed < 15s ago (listing lag) or pending cancel
-                local_settled = {
-                    coid
-                    for coid, lo in self.live_orders.items()
-                    if (now_ts - lo.placed_ts) >= 15.0 and coid not in self._pending_cancel_cids
-                }
-                # Any order that vanished on the exchange (e.g. Demo sandbox sweep or expiry) is synced closed
-                stale_cids = local_settled - ex_cids
-                for coid in stale_cids:
-                    lo = self.live_orders.pop(coid, None)
-                    if lo is not None:
-                        if lo.exchange_order_id:
-                            self.by_exchange_id.pop(lo.exchange_order_id, None)
-                        self.shield.remove_quote(coid, now=now_ts)
-                        self.store.mark_order_closed(
-                            coid, status="closed_on_exchange", cancel_reason="reconcile_sync", closed_ts=now_ts
-                        )
-                orphan_cids = ex_cids - set(self.live_orders.keys())
-                for coid in orphan_cids:
-                    o = by_cid[coid]
-                    oid = o.get("order_id")
-                    if oid:
-                        with contextlib.suppress(Exception):
-                            await self.executor.cancel_order(str(oid), ignore_not_found=True)
-                self.last_drift = len(orphan_cids)
-                self.store.insert_reconcile(
-                    ts=now_ts,
-                    local_resting=len(self.live_orders),
-                    exchange_resting=len(ex_cids),
-                    orphans=len(orphan_cids),
-                    stale=len(stale_cids),
-                    balance_usd=bals.get(0, 0.0),
-                    shard2_balance_usd=bals.get(2, 0.0),
-                    order_group_id=self.order_group_id,
-                )
-                self.store.commit()
+                await self._reconcile_once()
             except Exception as exc:
                 self.store.log_event("reconcile_error", repr(exc))
                 self.store.commit()
@@ -1095,10 +1251,14 @@ class SBEDemoGateRunner:
             engine = lo.engine if lo else "unknown"
             side = (item.purchased_side or (lo.side if lo else "yes")).lower()
             side_price = item.yes_price if side == "yes" else round(1.0 - item.yes_price, 4)
+            fid = item.trade_id or f"sbe-{uuid.uuid4().hex[:12]}"
+            if fid in self._seen_fill_ids:
+                return
+            self._seen_fill_ids.add(fid)
             self.fills_received += 1
-            self.net_positions[item.market_ticker] += item.count if side == "yes" else -item.count
+            self._record_fill_inventory(item.market_ticker, side, side_price, item.count)
             self.store.insert_fill(
-                fill_id=item.trade_id or f"sbe-{uuid.uuid4().hex[:12]}",
+                fill_id=fid,
                 client_order_id=coid,
                 exchange_order_id=item.order_id,
                 engine=engine,
@@ -1236,8 +1396,12 @@ class SBEDemoGateRunner:
             "placed": self.orders_placed,
             "cancelled": self.orders_cancelled,
             "fills": self.fills_received,
+            "fills_rest_synced": self.fills_rest_synced,
+            "open_inventory_usd": round(self._total_open_inventory_cost(), 2),
             "leases_renewed": self.leases_renewed,
             "rfqs_seen": self.rfq_evaluated,
+            "main_idle_reconnects": self._main_ws.idle_reconnects if self._main_ws else 0,
+            "feeds_idle_reconnects": self._feeds_ws.idle_reconnects if self._feeds_ws else 0,
             "place_rtt_p50_ms": p_rtts[len(p_rtts) // 2] if p_rtts else None,
             "cancel_rtt_p50_ms": c_rtts[len(c_rtts) // 2] if c_rtts else None,
             "fee_guard_ok": self._fee_guard_ok,
@@ -1271,8 +1435,23 @@ class SBEDemoGateRunner:
     async def run(self) -> dict[str, Any]:
         stop_event = asyncio.Event()
         await self._init_order_group()
-        main_ws = KalshiSBEStream(self.client, env="demo", endpoint="external-api-ws", book_manager=self.books)
-        feeds_ws = KalshiSBEStream(self.client, env="demo", endpoint="external-feeds")
+        with contextlib.suppress(Exception):
+            await self._reconcile_once()
+        main_ws = KalshiSBEStream(
+            self.client,
+            env="demo",
+            endpoint="external-api-ws",
+            book_manager=self.books,
+            idle_timeout_s=self.cfg.ws_idle_timeout_s,
+        )
+        feeds_ws = KalshiSBEStream(
+            self.client,
+            env="demo",
+            endpoint="external-feeds",
+            idle_timeout_s=self.cfg.ws_idle_timeout_s,
+        )
+        self._main_ws = main_ws
+        self._feeds_ws = feeds_ws
 
         async def _timer() -> None:
             if self.cfg.duration_s is not None:

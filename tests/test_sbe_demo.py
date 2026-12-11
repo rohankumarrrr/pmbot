@@ -291,3 +291,143 @@ def test_demo_gate_runner_order_group_fill_delta_cancel_and_safe_shutdown(tmp_pa
     assert summary["fills"]["count"] == 1
     assert summary["orders_by_status"].get("filled", 0) == 1
     assert summary["orders_by_status"].get("cancelled", 0) >= 2
+
+
+def test_ws_idle_timeout_forces_zombie_reconnect():
+    from pmbot.kalshi.ws import KalshiSBEStream, SUBPROTOCOL
+
+    connects = {"n": 0}
+
+    class FakeZombieWS:
+        subprotocol = SUBPROTOCOL
+
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.sent: list[str] = []
+            self.closed = False
+            self._reads = 0
+
+        async def send(self, msg: str) -> None:
+            self.sent.append(msg)
+
+        async def recv(self):
+            self._reads += 1
+            if self.idx == 1:
+                if self._reads == 1:
+                    return json.dumps({"type": "subscribed", "id": 1, "sid": 1, "msg": {"channel": "communications"}})
+                # Zombie socket: hangs silently forever without closing TCP!
+                await asyncio.sleep(5.0)
+            # Second connection delivers fresh control message cleanly
+            if self._reads == 1:
+                return json.dumps({"type": "subscribed", "id": 2, "sid": 1, "msg": {"channel": "communications"}})
+            await asyncio.sleep(5.0)
+
+        async def close(self) -> None:
+            self.closed = True
+
+    sockets: list[FakeZombieWS] = []
+
+    async def fake_connect(*args, **kwargs):
+        connects["n"] += 1
+        ws = FakeZombieWS(connects["n"])
+        sockets.append(ws)
+        return ws
+
+    async def run() -> int:
+        c = KalshiClient(DEMO, key_id="k", private_key_pem=_pem())
+        try:
+            stream = KalshiSBEStream(
+                c,
+                env="demo",
+                endpoint="external-api-ws",
+                idle_timeout_s=0.05,
+                backoff_base=0.01,
+                backoff_max=0.02,
+                connect_fn=fake_connect,
+            )
+            async with stream:
+                await stream.subscribe(["communications"])
+                got = []
+                async for ev in stream:
+                    got.append(ev)
+                    if len(got) >= 2:
+                        break
+            return stream.idle_reconnects
+        finally:
+            c.close()
+
+    reconnects = asyncio.run(run())
+    assert connects["n"] == 2
+    assert reconnects == 1
+    assert sockets[0].closed is True
+    # Resubscribed automatically after zombie reconnect
+    assert any('"communications"' in m for m in sockets[1].sent)
+
+
+def test_demo_gate_rest_fill_backfill_and_inventory_bankroll_cap(tmp_path):
+    pem = _pem()
+    db_path = tmp_path / "backfill.sqlite"
+
+    class StubClient(KalshiClient):
+        def orders(self, **params):
+            return iter([])
+
+        def balance(self):
+            return {"balance_breakdown": [{"exchange_index": 0, "balance": "100.0000"}]}
+
+        def fills(self, **params):
+            return iter(
+                [
+                    {
+                        "fill_id": "f-rest-1",
+                        "order_id": "ex-1",
+                        "ticker": "MKT-HOLD",
+                        "outcome_side": "no",
+                        "no_price_dollars": "0.8000",
+                        "count_fp": "50.00",
+                        "fee_cost": "0.0000",
+                        "ts": 1796970000,
+                    }
+                ]
+            )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(201, json={"order": {"order_id": "ex-1", "status": "resting"}})
+
+    async def run() -> None:
+        sc = StubClient(DEMO, key_id="demo-k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = DemoGateConfig(db_path=str(db_path), bankroll_usd=40.0, min_free_cash_usd=25.0)
+        runner = SBEDemoGateRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            lo = await runner._place_live_order(engine="lip", ticker="MKT-HOLD", side="no", price=0.80, contracts=50)
+            assert lo is not None
+            # Missed WS fill is caught by REST reconcile backfill
+            await runner._reconcile_once()
+            assert runner.fills_received == 1
+            assert runner.fills_rest_synced == 1
+            assert runner.net_positions["MKT-HOLD"] == pytest.approx(-50.0)
+            assert runner._total_open_inventory_cost() == pytest.approx(40.0)
+            # Second reconcile is idempotent (no duplicate fill)
+            await runner._reconcile_once()
+            assert runner.fills_received == 1
+            # Bankroll cap exhausted ($40 inv_cost == $40 bankroll_usd) -> deployable == 0
+            assert max(0.0, runner.cfg.bankroll_usd - runner._total_open_inventory_cost()) == pytest.approx(0.0)
+        finally:
+            await ex.aclose()
+            sc.close()
+            runner.store.close()
+
+    asyncio.run(run())
+    # Persistence across restart: a fresh runner reloads inventory cost & skips held market
+    sc2 = StubClient(DEMO, key_id="demo-k", private_key_pem=pem)
+    ex2 = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+    runner2 = SBEDemoGateRunner(DemoGateConfig(db_path=str(db_path), bankroll_usd=40.0), sync_client=sc2, executor=ex2)
+    try:
+        assert runner2.net_positions["MKT-HOLD"] == pytest.approx(-50.0)
+        assert runner2._total_open_inventory_cost() == pytest.approx(40.0)
+    finally:
+        asyncio.run(ex2.aclose())
+        sc2.close()
+        runner2.store.close()
+
