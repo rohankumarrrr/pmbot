@@ -17,7 +17,9 @@ from pmbot.web.collectors import (
     POST_ADVERSE_ONLY_TS,
     POST_QUEUE_AHEAD_TS,
     MarketMetaCache,
+    collect_gates_and_research,
     collect_latest_cf_ticks_from_tape,
+    collect_sbe_demo,
     collect_sbe_engines,
     sanitize_text,
 )
@@ -294,3 +296,49 @@ def test_dashboard_http_and_sse_server_end_to_end(tmp_path):
         httpd.shutdown()
         httpd.server_close()
         th.join(timeout=2.0)
+
+
+def test_collect_sbe_demo_and_dynamic_demo_gate_card(tmp_path):
+    from pmbot.sbe_demo import DEMO_SCHEMA
+
+    ws = _build_synthetic_workspace(tmp_path)
+    demo_db = ws / "data" / "sbe_demo.sqlite"
+    con = sqlite3.connect(demo_db)
+    con.executescript(DEMO_SCHEMA)
+    t0 = time.time() - 12 * 3600
+    con.execute(
+        """INSERT INTO sbe_demo_orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        ("sbe-cls-1", "ex-1", "cls", "MKT-A", "yes", 0.49, 5.0, 1, "resting", None, 42.5, None, t0 + 10, t0 + 910, None),
+    )
+    con.execute(
+        """INSERT INTO sbe_demo_orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        ("sbe-lip-1", "ex-2", "lip", "MKT-B", "no", 0.60, 10.0, 0, "cancelled", "queue_drained", 38.0, 29.5, t0, t0 + 900, t0 + 60),
+    )
+    for i in range(12):
+        con.execute(
+            """INSERT INTO sbe_demo_fills VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (f"f-{i}", "sbe-lip-1", "ex-2", "lip", "MKT-B", "no", 0.60, 2.0, 0.0, t0 + i * 60, "rest_reconcile"),
+        )
+    for i in range(25):
+        con.execute(
+            """INSERT INTO sbe_demo_reconcile VALUES (?,?,?,?,?,?,?,?,?)""",
+            (t0 + i * 1800, 1, 1, 0, 0, 0, 250.0, 0.0, "og-1"),
+        )
+    con.commit()
+    con.close()
+
+    demo = collect_sbe_demo(ws)
+    assert demo["available"] is True
+    assert demo["fake_money"] is True
+    assert demo["closing_resting"] == 1
+    assert demo["fills"]["count"] == 12
+    assert demo["reconcile_totals"]["checks"] == 25
+    assert demo["reconcile_totals"]["total_drift"] == 0
+    assert demo["latency_ms"]["avg_place"] == pytest.approx(40.25)
+    assert demo["latency_ms"]["avg_cancel"] == pytest.approx(29.5)
+
+    gates_res = collect_gates_and_research(ws, {"uptime_hours": 100.0}, {}, sbe_demo=demo)
+    gate_by_id = {g["id"]: g for g in gates_res["gates"]}
+    assert gate_by_id["sbe_demo_exec"]["status"] == "RUNNING"
+    assert gate_by_id["sbe_demo_exec"]["criteria"][1]["met"] is True
+    assert gate_by_id["sbe_demo_exec"]["criteria"][3]["met"] is True

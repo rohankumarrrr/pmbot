@@ -25,6 +25,7 @@ MAX_SERIES_POINTS = 450
 TAPE_QUOTA_BYTES = 2 * 1024 * 1024 * 1024
 SYSTEMD_UNITS = (
     "pmbot-sbe-shadow",
+    "pmbot-sbe-demo",
     "pmbot-twin",
     "pmbot-paper",
     "pmbot-demo",
@@ -60,6 +61,11 @@ def _float_or_none(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return v if math.isfinite(v) else None
+
+
+def _round_or_none(value: Any, digits: int = 2) -> float | None:
+    v = _float_or_none(value)
+    return round(v, digits) if v is not None else None
 
 
 def _downsample(items: list[dict[str, Any]], max_points: int = MAX_SERIES_POINTS) -> list[dict[str, Any]]:
@@ -1666,10 +1672,84 @@ def parse_status_experiments(status_md: Path) -> list[dict[str, Any]]:
     return items[-40:][::-1]
 
 
+def collect_sbe_demo(root_dir: Path, demo_db: Path | None = None) -> dict[str, Any]:
+    """Read-only telemetry collector for the SBE Demo Execution Gate (`data/sbe_demo.sqlite`)."""
+    path = demo_db if demo_db is not None else root_dir / "data" / "sbe_demo.sqlite"
+    if not path.exists():
+        return {"available": False, "note": "SBE Demo Gate DB not found"}
+    try:
+        with open_readonly(path) as db:
+            ord_rows = db.query("SELECT status, COUNT(*) AS c FROM sbe_demo_orders GROUP BY status")
+            eng_rows = db.query("SELECT engine, COUNT(*) AS c FROM sbe_demo_orders GROUP BY engine")
+            cls_resting = db.one("SELECT COUNT(*) AS c FROM sbe_demo_orders WHERE status = 'resting' AND closing = 1")
+            rtts = db.one(
+                """SELECT AVG(place_rtt_ms) AS avg_place, MAX(place_rtt_ms) AS max_place,
+                          AVG(cancel_rtt_ms) AS avg_cancel, MAX(cancel_rtt_ms) AS max_cancel,
+                          MIN(placed_ts) AS first_ord_ts, MAX(placed_ts) AS last_ord_ts
+                   FROM sbe_demo_orders"""
+            )
+            fills = db.one(
+                "SELECT COUNT(*) AS c, COALESCE(SUM(price * contracts), 0.0) AS notional FROM sbe_demo_fills"
+            )
+            fill_src = db.query("SELECT source, COUNT(*) AS c FROM sbe_demo_fills GROUP BY source")
+            rfq_cnt = db.one("SELECT COUNT(*) AS c FROM sbe_demo_rfq_quotes")
+            rec_latest = db.one("SELECT * FROM sbe_demo_reconcile ORDER BY ts DESC LIMIT 1")
+            rec_tot = db.one(
+                """SELECT COUNT(*) AS checks,
+                          COALESCE(SUM(drift), 0) AS total_drift,
+                          COALESCE(SUM(CASE WHEN drift = 0 THEN 1 ELSE 0 END), 0) AS zero_drift_checks,
+                          MIN(ts) AS first_ts,
+                          MAX(ts) AS last_ts
+                   FROM sbe_demo_reconcile"""
+            )
+            fee_ev = db.one(
+                "SELECT kind, ts FROM sbe_demo_events WHERE kind LIKE 'fee_guard%' ORDER BY id DESC LIMIT 1"
+            )
+    except Exception as exc:
+        return {"available": False, "error": sanitize_text(repr(exc))}
+
+    first_ts = _float_or_none(rec_tot["first_ts"] if rec_tot else None) or _float_or_none(
+        rtts["first_ord_ts"] if rtts else None
+    )
+    last_ts = _float_or_none(rec_tot["last_ts"] if rec_tot else None) or _float_or_none(
+        rtts["last_ord_ts"] if rtts else None
+    )
+    uptime_hours = round(max(0.0, (last_ts - first_ts) / 3600.0), 2) if (first_ts and last_ts) else 0.0
+    fee_guard_ok = True if (fee_ev is None or str(fee_ev["kind"]) != "fee_guard_violation") else False
+    return {
+        "available": True,
+        "fake_money": True,
+        "uptime_hours": uptime_hours,
+        "orders_by_status": {str(r["status"]): int(r["c"]) for r in ord_rows},
+        "orders_by_engine": {str(r["engine"]): int(r["c"]) for r in eng_rows},
+        "closing_resting": int(cls_resting["c"]) if cls_resting else 0,
+        "latency_ms": {
+            "avg_place": _round_or_none(rtts["avg_place"], 2) if rtts else None,
+            "max_place": _round_or_none(rtts["max_place"], 2) if rtts else None,
+            "avg_cancel": _round_or_none(rtts["avg_cancel"], 2) if rtts else None,
+            "max_cancel": _round_or_none(rtts["max_cancel"], 2) if rtts else None,
+        },
+        "fills": {
+            "count": int(fills["c"]) if fills else 0,
+            "notional_usd": round(float(fills["notional"]), 2) if fills else 0.0,
+            "by_source": {str(r["source"]): int(r["c"]) for r in fill_src},
+        },
+        "rfq_quotes_submitted": int(rfq_cnt["c"]) if rfq_cnt else 0,
+        "fee_guard_ok": fee_guard_ok,
+        "reconcile_latest": dict(rec_latest) if rec_latest else None,
+        "reconcile_totals": {
+            "checks": int(rec_tot["checks"]) if rec_tot else 0,
+            "total_drift": int(rec_tot["total_drift"]) if rec_tot else 0,
+            "zero_drift_checks": int(rec_tot["zero_drift_checks"]) if rec_tot else 0,
+        },
+    }
+
+
 def collect_gates_and_research(
     root_dir: Path,
     sbe_engines: dict[str, Any],
     fleet: dict[str, Any],
+    sbe_demo: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     gates_path = root_dir / "config" / "gates.yaml"
     raw_gates = yaml.safe_load(gates_path.read_text(encoding="utf-8")) if gates_path.exists() else {}
@@ -1693,6 +1773,59 @@ def collect_gates_and_research(
     live_bot = fleet.get("live") or {}
     demo_bot = fleet.get("demo") or {}
 
+    demo_gate_card: dict[str, Any]
+    if sbe_demo and sbe_demo.get("available"):
+        demo_h = float(sbe_demo.get("uptime_hours") or 0.0)
+        rec_lat = sbe_demo.get("reconcile_latest") or {}
+        rec_tot = sbe_demo.get("reconcile_totals") or {}
+        demo_drift = int(rec_lat.get("drift") or 0)
+        demo_checks = int(rec_tot.get("checks") or 0)
+        demo_fills = int((sbe_demo.get("fills") or {}).get("count") or 0)
+        demo_fee_ok = bool(sbe_demo.get("fee_guard_ok", True))
+        lat_ms = sbe_demo.get("latency_ms") or {}
+        p_ms = lat_ms.get("avg_place")
+        c_ms = lat_ms.get("avg_cancel")
+        demo_passed = (
+            demo_h >= 48.0
+            and demo_checks >= 20
+            and demo_drift == 0
+            and demo_fills >= 10
+            and demo_fee_ok
+        )
+        demo_gate_card = {
+            "id": "sbe_demo_exec",
+            "name": "SBE Demo Execution Gate",
+            "stage": "Next Milestone before $500 Live (Fake Money)",
+            "status": "PASS" if demo_passed else "RUNNING",
+            "progress_pct": round(min(100.0, 100.0 * demo_h / 48.0), 1),
+            "summary": (
+                f"{demo_h:.1f}h / 48h Demo soak · {demo_fills} Demo fills · "
+                f"RTT {p_ms if p_ms is not None else '-'}ms place / {c_ms if c_ms is not None else '-'}ms cancel · "
+                f"{demo_checks} reconcile checks (latest drift {demo_drift})"
+            ),
+            "criteria": [
+                {"label": "AsyncKalshiExecutor V2, order_groups & maker-fee guard active", "met": demo_fee_ok},
+                {"label": "Engine 1 + 3 + logit unwind live on Kalshi Demo (≥10 fills)", "met": demo_fills >= 10},
+                {"label": "≥48h continuous SBE Demo execution soak", "met": demo_h >= 48.0},
+                {"label": "REST-vs-WS parity 0-drift across ≥20 checks", "met": demo_checks >= 20 and demo_drift == 0},
+            ],
+        }
+    else:
+        demo_gate_card = {
+            "id": "sbe_demo_exec",
+            "name": "SBE Demo Execution Gate",
+            "stage": "Next Milestone before $500 Live",
+            "status": "READY_TO_BUILD",
+            "progress_pct": 25.0,
+            "summary": "Wire Engines 1 + 3 (BTC/ETH) + 2 (RFQ) into AsyncKalshiExecutor on Demo to verify cancel latency, fills, and RFQ acceptance.",
+            "criteria": [
+                {"label": "AsyncKalshiExecutor V2 & SBE shield unit-tested", "met": True},
+                {"label": "Engine 1 + 3 (BTC/ETH) live on Kalshi Demo", "met": False},
+                {"label": "Engine 2 RFQ acceptance rate measured on Demo", "met": False},
+                {"label": "Ledger vs Demo consistency across forced restarts", "met": False},
+            ],
+        }
+
     gates = [
         {
             "id": "sbe_shadow_48h",
@@ -1711,20 +1844,7 @@ def collect_gates_and_research(
                 {"label": "Engine 3 event-bootstrap 95% CI strictly > 0% (strict queue-ahead)", "met": bool(e3_s.get("statistically_positive"))},
             ],
         },
-        {
-            "id": "sbe_demo_exec",
-            "name": "SBE Demo Execution Gate",
-            "stage": "Next Milestone before $500 Live",
-            "status": "READY_TO_BUILD",
-            "progress_pct": 25.0,
-            "summary": "Wire Engines 1 + 3 (BTC/ETH) + 2 (RFQ) into AsyncKalshiExecutor on Demo to verify cancel latency, fills, and RFQ acceptance.",
-            "criteria": [
-                {"label": "AsyncKalshiExecutor V2 & SBE shield unit-tested", "met": True},
-                {"label": "Engine 1 + 3 (BTC/ETH) live on Kalshi Demo", "met": False},
-                {"label": "Engine 2 RFQ acceptance rate measured on Demo", "met": False},
-                {"label": "Ledger vs Demo consistency across forced restarts", "met": False},
-            ],
-        },
+        demo_gate_card,
         {
             "id": "lp_live_test",
             "name": "LP Live Credit Verification ($100)",

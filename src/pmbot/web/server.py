@@ -15,6 +15,7 @@ from .collectors import (
     collect_gates_and_research,
     collect_live_remote,
     collect_rest_fleet,
+    collect_sbe_demo,
     collect_sbe_engines,
     collect_sbe_fast,
 )
@@ -79,13 +80,15 @@ class DashboardStore:
         if pulse is None:
             pulse = self.refresh_pulse()
         engines = collect_sbe_engines(self.sbe_db, self.tape_dir, self.market_cache)
+        sbe_demo = collect_sbe_demo(self.root_dir)
         fleet = collect_rest_fleet(self.root_dir, live_snapshot=live_snap)
-        gates_research = collect_gates_and_research(self.root_dir, engines, fleet)
+        gates_research = collect_gates_and_research(self.root_dir, engines, fleet, sbe_demo=sbe_demo)
         snap = {
             "generated_ts": time.time(),
             "readonly_db": True,
             "pulse": pulse,
             "sbe": engines,
+            "sbe_demo": sbe_demo,
             "fleet": fleet,
             "gates": gates_research["gates"],
             "experiments": gates_research["experiments"],

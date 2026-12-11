@@ -570,14 +570,21 @@ class AsyncKalshiExecutor:
         contracts_limit: int,
         *,
         subaccount: int | None = None,
+        exchange_index: int | None = None,
     ) -> dict[str, Any]:
-        """Provision a Kalshi server-side rolling 15-second contract fill limit group."""
+        """Provision a Kalshi server-side rolling 15-second contract fill limit group.
+
+        Order groups are scoped to a specific `(subaccount, exchange_index)` shard
+        (e.g. shard 0 for general/LIP/weather, shard 2 for crypto).
+        """
         if contracts_limit < 1:
             raise ValueError(f"contracts_limit must be >= 1, got {contracts_limit}")
         sub = self.subaccount if subaccount is None else subaccount
         body: dict[str, Any] = {"contracts_limit": int(contracts_limit)}
         if sub is not None:
             body["subaccount"] = sub
+        if exchange_index is not None:
+            body["exchange_index"] = int(exchange_index)
         return await self._write_request(
             "POST",
             "/portfolio/order_groups/create",

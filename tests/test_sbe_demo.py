@@ -375,6 +375,12 @@ def test_demo_gate_rest_fill_backfill_and_inventory_bankroll_cap(tmp_path):
         def balance(self):
             return {"balance_breakdown": [{"exchange_index": 0, "balance": "100.0000"}]}
 
+        def positions(self, **params):
+            return iter([{"ticker": "MKT-HOLD", "position_fp": "-50.00"}])
+
+        def get(self, path, **params):
+            return {"markets": []}
+
         def fills(self, **params):
             return iter(
                 [
@@ -430,4 +436,61 @@ def test_demo_gate_rest_fill_backfill_and_inventory_bankroll_cap(tmp_path):
         asyncio.run(ex2.aclose())
         sc2.close()
         runner2.store.close()
+
+
+def test_demo_gate_unwind_open_inventory_places_post_only_logit_closing_offers(tmp_path):
+    pem = _pem()
+    db_path = tmp_path / "unwind.sqlite"
+    placed_payloads: list[dict] = []
+
+    class UnwindClient(KalshiClient):
+        def get(self, path, **params):
+            return {
+                "markets": [
+                    {
+                        "ticker": "MKT-OPEN-NO",
+                        "yes_bid_dollars": "0.4800",
+                        "yes_ask_dollars": "0.5200",
+                    }
+                ]
+            }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/portfolio/events/orders"):
+            body = json.loads(request.content.decode())
+            placed_payloads.append(body)
+            return httpx.Response(201, json={"order": {"order_id": f"ex-cls-{len(placed_payloads)}", "status": "resting"}})
+        return httpx.Response(200, json={"orders": []})
+
+    async def run() -> None:
+        sc = UnwindClient(DEMO, key_id="demo-k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = DemoGateConfig(db_path=str(db_path), contracts_per_side=10, min_contracts=2, max_closing_offers=6)
+        runner = SBEDemoGateRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            # Locally holding -20 NO on MKT-OPEN-NO and +15 YES on MKT-SETTLED
+            runner._record_fill_inventory("MKT-OPEN-NO", "no", 0.50, 20.0)
+            runner._record_fill_inventory("MKT-SETTLED", "yes", 0.40, 15.0)
+            # Exchange confirms -7 NO remaining on MKT-OPEN-NO and 0 on MKT-SETTLED
+            await runner._unwind_open_inventory({"MKT-OPEN-NO": -7.0})
+            # Settled position is cleared
+            assert runner.net_positions["MKT-SETTLED"] == 0.0
+            assert "MKT-SETTLED" not in runner.open_inventory_cost
+            # Closing offer placed on YES (V2 book side="bid" to offset NO), post_only=True, capped at min(20, 7, 10) == 7
+            assert len(placed_payloads) == 1
+            p = placed_payloads[0]
+            assert p["ticker"] == "MKT-OPEN-NO"
+            assert p["side"] == "bid"
+            assert p["post_only"] is True
+            assert float(p["count"]) == pytest.approx(7.0)
+            assert 0.02 <= float(p["price"]) <= 0.51
+            # Second unwind pass does not duplicate an active closing offer
+            await runner._unwind_open_inventory({"MKT-OPEN-NO": -7.0})
+            assert len(placed_payloads) == 1
+        finally:
+            await ex.aclose()
+            sc.close()
+            runner.store.close()
+
+    asyncio.run(run())
 

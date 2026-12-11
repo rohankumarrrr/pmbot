@@ -1489,18 +1489,26 @@ class SBEShadowEngine:
             except Exception as exc:
                 print(json.dumps({"sbe_shadow_err": "weather_loop", "detail": repr(exc)}), flush=True)
             if self.cfg.ensemble_refresh_s > 0 and (time.time() - self._last_ensemble_ts) >= self.cfg.ensemble_refresh_s:
-                try:
-                    ensembles = await asyncio.to_thread(
-                        weather_anchor.fetch_open_meteo_ensembles,
-                        default_stations,
-                    )
-                    for ens in ensembles:
-                        self.store.insert_weather_ensemble(ens)
-                        self.weather_ensembles_count += 1
-                    self.store.commit()
+                any_ok = False
+                for model_name in ("ecmwf_ifs025", "gfs025"):
+                    try:
+                        ensembles = await asyncio.to_thread(
+                            weather_anchor.fetch_open_meteo_ensembles,
+                            default_stations,
+                            model=model_name,
+                        )
+                        for ens in ensembles:
+                            self.store.insert_weather_ensemble(ens)
+                            self.weather_ensembles_count += 1
+                        self.store.commit()
+                        any_ok = True
+                    except Exception as exc:
+                        print(
+                            json.dumps({"sbe_shadow_err": f"weather_ensemble:{model_name}", "detail": repr(exc)}),
+                            flush=True,
+                        )
+                if any_ok:
                     self._last_ensemble_ts = time.time()
-                except Exception as exc:
-                    print(json.dumps({"sbe_shadow_err": "weather_ensemble", "detail": repr(exc)}), flush=True)
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.weather_refresh_s)
 

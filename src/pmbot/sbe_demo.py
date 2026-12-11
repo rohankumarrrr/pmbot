@@ -135,6 +135,7 @@ class DemoGateConfig:
     min_free_cash_usd: float = 25.0
     max_quote_usd: float = 4.0
     max_lp_quotes: int = 8
+    max_closing_offers: int = 6
     contracts_per_side: int = 10
     min_contracts: int = 2
     min_bid_price: float = 0.15
@@ -1090,7 +1091,7 @@ class SBEDemoGateRunner:
     def _reconcile_sync(
         self,
         min_fill_ts: int,
-    ) -> tuple[set[str], dict[str, dict[str, Any]], dict[int, float], list[dict[str, Any]]]:
+    ) -> tuple[set[str], dict[str, dict[str, Any]], dict[int, float], list[dict[str, Any]], dict[str, float]]:
         listing = [
             o
             for o in self.client.orders(status="resting")
@@ -1100,11 +1101,103 @@ class SBEDemoGateRunner:
         by_cid = {str(o["client_order_id"]): o for o in listing}
         bals = self._refresh_balances_sync()
         raw_fills = list(self.client.fills(min_ts=min_fill_ts)) if min_fill_ts > 0 else list(self.client.fills(limit=200))
-        return ex_cids, by_cid, bals, raw_fills
+        ex_positions: dict[str, float] | None = {}
+        try:
+            for pos in self.client.positions():
+                t = str(pos.get("ticker") or "")
+                if not t:
+                    continue
+                qty = float(pos.get("position_fp") if pos.get("position_fp") is not None else (pos.get("position") or 0.0))
+                if abs(qty) > 1e-9:
+                    ex_positions[t] = qty
+        except Exception:
+            ex_positions = None
+        return ex_cids, by_cid, bals, raw_fills, ex_positions
+
+    def _fetch_market_mids_sync(self, tickers: list[str]) -> dict[str, tuple[float, float]]:
+        out: dict[str, tuple[float, float]] = {}
+        if not tickers:
+            return out
+        for i in range(0, len(tickers), 100):
+            chunk = tickers[i : i + 100]
+            try:
+                data = self.client.get("/markets", tickers=",".join(chunk), limit=len(chunk))
+            except Exception:
+                continue
+            for m in data.get("markets") or []:
+                t = str(m.get("ticker") or "")
+                yb = dollars(m.get("yes_bid_dollars"))
+                ya = dollars(m.get("yes_ask_dollars"))
+                lp_px = dollars(m.get("last_price_dollars"))
+                if t and 0.0 < yb < ya < 1.0:
+                    out[t] = (yb, ya)
+                elif t and 0.02 <= lp_px <= 0.98:
+                    out[t] = (max(0.01, round(lp_px - 0.01, 4)), min(0.99, round(lp_px + 0.01, 4)))
+        return out
+
+    async def _unwind_open_inventory(self, ex_positions: dict[str, float] | None) -> None:
+        """Place Feil-Nendel logit-space passive closing offers for open `sbe-*` Demo positions."""
+        if ex_positions is None:
+            return
+        # Clear any locally tracked position that settled or closed on exchange
+        for t in list(self.net_positions.keys()):
+            if abs(self.net_positions[t]) >= 0.5 and abs(ex_positions.get(t, 0.0)) < 0.5:
+                self.net_positions[t] = 0.0
+                self.open_inventory_cost.pop(t, None)
+
+        active_closing = {o.ticker for o in self.live_orders.values() if o.closing}
+        if len(active_closing) >= self.cfg.max_closing_offers:
+            return
+
+        need_close: list[tuple[str, str, float]] = []
+        for t, sbe_net in sorted(self.net_positions.items(), key=lambda kv: -abs(kv[1])):
+            if len(active_closing) + len(need_close) >= self.cfg.max_closing_offers:
+                break
+            if t in active_closing or abs(sbe_net) < self.cfg.min_contracts:
+                continue
+            ex_net = ex_positions.get(t, 0.0)
+            # Only unwind up to the exchange-confirmed same-side position
+            if sbe_net > 0 and ex_net > 0:
+                qty = float(int(min(sbe_net, ex_net, self.cfg.contracts_per_side)))
+                if qty >= self.cfg.min_contracts:
+                    need_close.append((t, "yes", qty))
+            elif sbe_net < 0 and ex_net < 0:
+                qty = float(int(min(abs(sbe_net), abs(ex_net), self.cfg.contracts_per_side)))
+                if qty >= self.cfg.min_contracts:
+                    need_close.append((t, "no", qty))
+
+        if not need_close:
+            return
+        mids = await asyncio.to_thread(self._fetch_market_mids_sync, [t for t, _, _ in need_close])
+        for t, held_side, qty in need_close:
+            ba = mids.get(t)
+            if ba is None:
+                continue
+            yb, ya = ba
+            mid_yes = 0.5 * (yb + ya)
+            close_side, close_price = compute_logit_closing_offer(
+                mid_yes, held_side, qty, gamma=self.cfg.logit_gamma
+            )
+            # Guarantee post-only (never cross opposing best bid)
+            if close_side == "yes":
+                close_price = min(close_price, round(ya - 0.01, 4))
+            else:
+                close_price = min(close_price, round(1.0 - yb - 0.01, 4))
+            if close_price < 0.02 or close_price > 0.98:
+                continue
+            await self._place_live_order(
+                engine="cls",
+                ticker=t,
+                side=close_side,
+                price=close_price,
+                contracts=qty,
+                closing=True,
+                exchange_index=0,
+            )
 
     async def _reconcile_once(self) -> None:
         min_ts = max(0, int(self._last_fill_sync_ts) - 120) if self._last_fill_sync_ts > 0 else 0
-        ex_cids, by_cid, bals, raw_fills = await asyncio.to_thread(self._reconcile_sync, min_ts)
+        ex_cids, by_cid, bals, raw_fills, ex_positions = await asyncio.to_thread(self._reconcile_sync, min_ts)
         self._shard_balances = bals
         now_ts = time.time()
 
@@ -1202,6 +1295,7 @@ class SBEDemoGateRunner:
             order_group_id=self.order_group_id,
         )
         self.store.commit()
+        await self._unwind_open_inventory(ex_positions)
 
     async def _reconcile_loop(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():

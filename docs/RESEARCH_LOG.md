@@ -128,3 +128,26 @@ Every logged item must state **(a) Source**, **(b) Verified Finding**, **(c) Con
   - Caught **3/3** tape-window Engine 1 fills (`VPIN = 1.00`, `signed_imbalance = ±1.00` adverse), including `KXEUIDCEPA-27-27APR01` (`−$13.50` MTM). However, fixed `V=50` buckets gave `mean_vpin = 0.93` across thin Kalshi books, so production VPIN triggers must use adaptive depth-scaled buckets + strict directional threshold (`>= 0.95` adverse) rather than naive `0.70`.
 - **Feil–Nendel Logit-Space Reservation Pricing (`36` real Engine 1 fills) — `implemented`:**
   - On `28/36` tail fills (`mid < 0.25` or `> 0.75`), logit skew compresses boundary shift by `46%` (`1.38¢` vs `2.57¢` linear) while matching mid-band skew (`3.08¢` vs `3.47¢`). Ready for Engine 1 closing offers in Demo Gate.
+
+---
+
+## 2026-12-11 (Day 4 — Multi-Shard Order Groups, NOAA GEFS+ECMWF 82-Member Consensus & Fill-Timing Competing Risks)
+
+### 1. Kalshi API & Execution Mechanics (`order_groups` Shard Scoping)
+- **Multi-shard `order_groups` scoping (`(subaccount, exchange_index)`):** Kalshi's V2 `order_groups` documentation specifies that each order group is strictly bound to its `(subaccount, exchange_index)` tuple (e.g., shard `0` for LIP/Weather vs shard `2` for Crypto hourly ladders), and `GET /portfolio/order_groups?subaccount=...` filters per subaccount.
+  - **Action (`implemented`):** Added optional `exchange_index: int | None = None` to `AsyncKalshiExecutor.create_order_group(...)` in `src/pmbot/kalshi/async_exec.py` (unit-tested in `tests/test_sbe_shield.py`) so live multi-engine deployment can run independent 15-second rolling circuit breakers per shard without cross-shard order rejections.
+
+### 2. Academic Microstructure & Inventory Unwinding Literature
+- **Voigt (2026), *"Optimal Market Making under Endogenous Information Risk in Prediction Markets"*:** Formulates multi-outcome / categorical covariance market making with both passive quote skewing and active IOC inventory unwinding when toxic inventory breaches a threshold.
+  - **Action (`implemented` passive layer; `queued` IOC layer):** Wired automated Feil–Nendel logit-space post-only closing offers (`_unwind_open_inventory`, capped to exchange-confirmed `client.positions()`, up to `max_closing_offers=6`) into `src/pmbot/sbe_demo.py` so open Demo inventory actively unwinds toward flat rather than sitting indefinitely. Active IOC emergency unwind for toxic fills remains queued for replay evaluation.
+- **Competing-Risks Fill Timing & Adverse Selection (Dec 2026):** Models limit-order fill hazard rate jointly with adverse-selection toxicity — fast fills (`fill_ts - placed_ts` short) carry systematically higher informed-flow toxicity than aged queue fills.
+  - **Action (`queued`):** Next replay experiment on our Engine 1 SBE shadow fills (`sbe_lp_fills`) and Demo Gate fills (`sbe_demo_fills`) will stratify realized MTM by quote age at fill (`fill_ts - placed_ts`) and queue-position fraction to test whether a minimum quote-age / fast-fill cooldown further cuts toxic fill bleed.
+
+### 3. Practitioner Weather Ensemble Consensus (ECMWF 51 + NOAA GEFS 31 = 82 Members)
+- **Multi-model ensemble bias cancellation:** Weather prediction-market practitioners emphasize that relying on a single NWP ensemble (even 51-member ECMWF IFS) leaves systematic local station bias (urban heat island / coastal inversion). Combining ECMWF IFS (`ecmwf_ifs025`, 51 members) with NOAA GEFS (`gfs025`, 31 members) and requiring multi-model consensus cuts single-model false positives before placing early-day maker quotes.
+- **Live-verified zero-auth endpoint:** Confirmed `https://ensemble-api.open-meteo.com/v1/ensemble?...&models=gfs025` returns HTTP `200` with `31` live ensemble members per station (`temperature_2m_member01`..`member30` + control).
+  - **Action (`implemented`):** Upgraded `src/pmbot/sbe_shadow.py` (`_weather_loop`) to log both `ecmwf_ifs025` (51 members) and `gfs025` (31 members) hourly into `sbe_weather_ensembles` (**82 combined ensemble members per station**) alongside Engine 4's `706/706` (`100.0%`, `+2.30%` ROI) Dec 3–10 late-day `favorite_maker` record.
+
+### 4. Cross-Venue Maker-Fee & Market Structure Check
+- **Kalshi vs Polymarket / ForecastEx fee landscape:** Verified Kalshi retains `0%` maker fees across standard/crypto/weather series while applying `quadratic_with_maker_fees` to select high-volume macro/sports series (CPI/GDP/Fed/NFL/NBA). Confirms our fail-closed `/series/fee_changes` + `/series/{ticker}` guard (`check_maker_fee_guard`) in `async_exec.py` and `sbe_demo.py` is the exact right defense against silent fee-schedule flips. **Status:** `validated`.
+

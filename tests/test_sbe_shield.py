@@ -941,6 +941,8 @@ def test_async_exec_order_group_lifecycle():
                 await executor.create_order_group(0)
             created = await executor.create_order_group(50)
             assert created == {"order_group_id": "og-42"}
+            created_s2 = await executor.create_order_group(25, exchange_index=2)
+            assert created_s2 == {"order_group_id": "og-42"}
             assert await executor.trigger_order_group("og-42") is None
             assert await executor.reset_order_group("og-42") is None
             assert await executor.delete_order_group("og-42") is None
@@ -949,6 +951,7 @@ def test_async_exec_order_group_lifecycle():
     asyncio.run(run())
     assert calls == [
         ("POST", f"{API_PREFIX}/portfolio/order_groups/create", {"contracts_limit": 50, "subaccount": 2}),
+        ("POST", f"{API_PREFIX}/portfolio/order_groups/create", {"contracts_limit": 25, "subaccount": 2, "exchange_index": 2}),
         ("PUT", f"{API_PREFIX}/portfolio/order_groups/og-42/trigger", {}),
         ("PUT", f"{API_PREFIX}/portfolio/order_groups/og-42/reset", {}),
         ("DELETE", f"{API_PREFIX}/portfolio/order_groups/og-42", None),
