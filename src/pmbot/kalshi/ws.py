@@ -125,6 +125,7 @@ class KalshiSBEStream:
         self._connect_fn = connect_fn or ws_connect
         self._rng = rng or random.Random()
         self.idle_reconnects = 0
+        self.unsolicited_resubscribes = 0
 
         self._ws: Any = None
         self._req_id = 0
@@ -132,6 +133,7 @@ class KalshiSBEStream:
         self._pending_subscribes: dict[tuple[int, str], SubscriptionSpec] = {}
         self._active_subs: dict[int, SubscriptionSpec] = {}
         self._resubscribed_sids: set[int] = set()
+        self._client_unsubscribed_sids: set[int] = set()
         self._last_gap_resync: dict[int, float] = {}
         self._reconnect_attempts = 0
 
@@ -166,6 +168,7 @@ class KalshiSBEStream:
         self._pending_subscribes.clear()
         self._last_gap_resync.clear()
         self._resubscribed_sids.clear()
+        self._client_unsubscribed_sids.clear()
         ws = await self._connect_fn(
             self.url,
             additional_headers=self._handshake_headers(),
@@ -236,6 +239,7 @@ class KalshiSBEStream:
         sid_list = [sids] if isinstance(sids, int) else list(sids)
         req_id = self._next_id()
         for sid in sid_list:
+            self._client_unsubscribed_sids.add(sid)
             self._active_subs.pop(sid, None)
             self._last_gap_resync.pop(sid, None)
             if self.book_manager is not None:
@@ -318,6 +322,18 @@ class KalshiSBEStream:
             if ctrl.sid in self._resubscribed_sids:
                 self._resubscribed_sids.discard(ctrl.sid)
                 return
+            if ctrl.sid in self._client_unsubscribed_sids:
+                self._client_unsubscribed_sids.discard(ctrl.sid)
+                self._active_subs.pop(ctrl.sid, None)
+                self._last_gap_resync.pop(ctrl.sid, None)
+                if self.book_manager is not None:
+                    self.book_manager.clear_sid(ctrl.sid)
+                return
+            # Unsolicited server-side eviction (e.g. backend recycle): restore the subscription
+            if ctrl.sid in self._active_subs:
+                self.unsolicited_resubscribes += 1
+                await self._resubscribe_sid(ctrl.sid)
+                return
             self._active_subs.pop(ctrl.sid, None)
             self._last_gap_resync.pop(ctrl.sid, None)
             if self.book_manager is not None:
@@ -381,6 +397,7 @@ class KalshiSBEStream:
         self._pending_subscribes.clear()
         self._last_gap_resync.clear()
         self._resubscribed_sids.clear()
+        self._client_unsubscribed_sids.clear()
         ws = self._ws
         self._ws = None
         if ws is not None:
@@ -388,6 +405,10 @@ class KalshiSBEStream:
                 await ws.close()
             except Exception:
                 pass
+        # Never spin in a silent reconnect loop with zero subscriptions: exit the
+        # iterator so the caller's outer loop cleanly re-subscribes base channels.
+        if not saved:
+            return
         attempt = 0
         while not self._closed:
             delay = self._backoff_delay(attempt)

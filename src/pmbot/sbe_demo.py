@@ -1412,7 +1412,24 @@ class SBEDemoGateRunner:
         elif isinstance(item, sbe.RfqCreatedEvent):
             self.rfq_evaluated += 1
 
+        elif isinstance(item, ControlMessage) and item.type in ("error", "unsubscribed"):
+            self.store.log_event(
+                f"main_ws_{item.type}",
+                {"sid": item.sid, "id": item.id, "msg": item.msg},
+                ts=now_ts,
+            )
+            self.store.commit()
+
     def handle_feed_event(self, item: sbe.SBEEvent | ControlMessage) -> None:
+        if isinstance(item, ControlMessage):
+            if item.type in ("error", "unsubscribed"):
+                self.store.log_event(
+                    f"feeds_ws_{item.type}",
+                    {"sid": item.sid, "id": item.id, "msg": item.msg},
+                    ts=time.time(),
+                )
+                self.store.commit()
+            return
         if not isinstance(item, sbe.CfBenchmarks5HzEvent):
             return
         self.events_total += 1
@@ -1496,6 +1513,8 @@ class SBEDemoGateRunner:
             "rfqs_seen": self.rfq_evaluated,
             "main_idle_reconnects": self._main_ws.idle_reconnects if self._main_ws else 0,
             "feeds_idle_reconnects": self._feeds_ws.idle_reconnects if self._feeds_ws else 0,
+            "main_unsolicited_resubs": self._main_ws.unsolicited_resubscribes if self._main_ws else 0,
+            "feeds_unsolicited_resubs": self._feeds_ws.unsolicited_resubscribes if self._feeds_ws else 0,
             "place_rtt_p50_ms": p_rtts[len(p_rtts) // 2] if p_rtts else None,
             "cancel_rtt_p50_ms": c_rtts[len(c_rtts) // 2] if c_rtts else None,
             "fee_guard_ok": self._fee_guard_ok,

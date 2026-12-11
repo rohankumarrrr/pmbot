@@ -202,6 +202,66 @@ def test_ws_terminal_error_code_10_resubscribes():
     assert 11 not in stream.active_subscriptions
 
 
+def test_ws_unsolicited_unsubscribed_resubscribes_and_empty_reconnect_exits():
+    frames = [
+        json.dumps({"id": 1, "type": "subscribed", "msg": {"channel": "cfbenchmarks_value_5hz", "sid": 5}}),
+        # Unsolicited server eviction (no client unsubscribe() was called!)
+        json.dumps({"type": "unsubscribed", "sid": 5}),
+        json.dumps({"id": 2, "type": "subscribed", "msg": {"channel": "cfbenchmarks_value_5hz", "sid": 6}}),
+    ]
+    fake = FakeWS(frames)
+
+    async def fake_connect(*args, **kwargs):
+        return fake
+
+    async def scenario():
+        stream = KalshiSBEStream(KalshiClient(DEMO), auto_reconnect=False, connect_fn=fake_connect)
+        async with stream:
+            await stream.subscribe(["cfbenchmarks_value_5hz"], index_ids=["BRTI"])
+            async for _ in stream:
+                pass
+        return stream
+
+    stream = asyncio.run(scenario())
+    assert stream.unsolicited_resubscribes == 1
+    assert len(fake.sent) == 2
+    assert fake.sent[1]["cmd"] == "subscribe"
+    assert fake.sent[1]["params"] == {"channels": ["cfbenchmarks_value_5hz"], "index_ids": ["BRTI"]}
+    assert 6 in stream.active_subscriptions
+
+    # Client-initiated unsubscribe does NOT auto-resubscribe, and idle reconnect with empty saved exits cleanly
+    ws_empty = FakeWS(
+        [
+            json.dumps({"id": 1, "type": "subscribed", "msg": {"channel": "trade", "sid": 9}}),
+            json.dumps({"type": "unsubscribed", "sid": 9}),
+            ConnectionClosedOK(Close(1006, "drop"), None),
+        ]
+    )
+    connects = {"n": 0}
+
+    async def fake_connect_empty(*args, **kwargs):
+        connects["n"] += 1
+        return ws_empty
+
+    async def scenario_empty():
+        stream2 = KalshiSBEStream(
+            KalshiClient(DEMO),
+            auto_reconnect=True,
+            backoff_base=0.001,
+            connect_fn=fake_connect_empty,
+        )
+        async with stream2:
+            await stream2.subscribe(["trade"], market_tickers=["MKT-Z"])
+            async for ev in stream2:
+                if isinstance(ev, ControlMessage) and ev.type == "subscribed":
+                    await stream2.unsubscribe(9)
+        return stream2
+
+    stream2 = asyncio.run(scenario_empty())
+    assert stream2.unsolicited_resubscribes == 0
+    assert connects["n"] == 1  # exited cleanly instead of spinning with saved=[]
+
+
 def test_sbe_recorder_rotation_nonfinite_and_telemetry(tmp_path):
     telemetry_snapshots = []
     rec = SBERecorder(
