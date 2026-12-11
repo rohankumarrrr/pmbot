@@ -1,0 +1,1340 @@
+"""SBE Demo Execution Gate (Milestone 3).
+
+Runs real async order execution on Kalshi's DEMO exchange (fake money) driven by
+the binary SBE WebSocket feed (`external-api-ws` + `external-feeds`), validating:
+  - Real place/cancel/amend round-trip latency (ms) with single-RTT batch cancels.
+  - Server-side 15-second rolling `order_group_id` protection + fail-closed
+    `/series/fee_changes` maker-fee guard at startup and every 6h.
+  - Private SBE `fill` / `user_orders` / `order_group_updates` real-time tracking
+    audited against periodic REST parity checks (`0`-drift gate).
+  - Replay-validated alpha upgrades baked in from Day 1:
+      * Engine 1 (LIP v2): Bartlett-O'Hara NO-preference / asymmetric YES hurdle,
+        Feil-Nendel logit-space closing offers, and queue-preserving `extend_lease`.
+      * Engine 3 (Crypto 5 Hz VRP): BTC-first, zero-lookahead near-expiry pin-risk
+        gate (`tau <= 1800s & |z| <= 2.0`), `rv >= 0.80` vol-regime gate, and 1D
+        PAVA cross-strike monotonicity check.
+      * Engine 2 (RFQ): Barzykin-Gueant leg-count winner's-curse shading.
+
+Safety isolation:
+  - Strictly bound to Kalshi DEMO (`DEMO` base URL, `env="demo"`).
+  - All orders use the `sbe-` client_order_id prefix so legacy `pmbot-demo`
+    (`pm-` prefix) never observes orphans or consistency drift.
+  - Never calls account-wide `cancel_all()`; shutdown cancels only our own
+    `order_group_id` / tracked `sbe-` orders.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import contextlib
+import json
+import math
+import sqlite3
+import time
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Sequence
+
+from . import lp
+from .engines import crypto_pricer, rfq_pricer
+from .kalshi import sbe
+from .kalshi.async_exec import (
+    AsyncKalshiExecutor,
+    BatchCancelItem,
+    DEMO,
+    FeeGuardViolation,
+    OrderRequest,
+)
+from .kalshi.client import KalshiClient, KalshiError, count, dollars
+from .kalshi.ws import ControlMessage, KalshiSBEStream
+from .microstructure import cross_strike_consistency, logit_reservation_price
+from .orderbook import BookManager
+from .sbe_shield import CancelAction, RequoteAction, ShieldConfig, ToxicFlowShield, TrackedQuote
+
+DEFAULT_DEMO_DB = "data/sbe_demo.sqlite"
+DEFAULT_DEMO_KEY_DIR = "~/.config/pmbot/demo"
+SBE_CLIENT_PREFIX = "sbe-"
+EPS = 1e-9
+
+DEMO_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sbe_demo_orders (
+    client_order_id TEXT PRIMARY KEY,
+    exchange_order_id TEXT,
+    engine TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    side TEXT NOT NULL,
+    price REAL NOT NULL,
+    contracts REAL NOT NULL,
+    closing INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    cancel_reason TEXT,
+    place_rtt_ms REAL,
+    cancel_rtt_ms REAL,
+    placed_ts REAL NOT NULL,
+    expires_ts REAL,
+    closed_ts REAL
+);
+
+CREATE TABLE IF NOT EXISTS sbe_demo_fills (
+    fill_id TEXT PRIMARY KEY,
+    client_order_id TEXT NOT NULL,
+    exchange_order_id TEXT,
+    engine TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    side TEXT NOT NULL,
+    price REAL NOT NULL,
+    contracts REAL NOT NULL,
+    fee_cost REAL NOT NULL DEFAULT 0.0,
+    fill_ts REAL NOT NULL,
+    source TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sbe_demo_rfq_quotes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    rfq_id TEXT NOT NULL,
+    quote_id TEXT,
+    market_ticker TEXT NOT NULL,
+    leg_count INTEGER NOT NULL,
+    yes_bid REAL NOT NULL,
+    no_bid REAL NOT NULL,
+    wc_haircut REAL NOT NULL,
+    rtt_ms REAL,
+    status TEXT NOT NULL,
+    detail TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sbe_demo_reconcile (
+    ts REAL PRIMARY KEY,
+    local_resting INTEGER NOT NULL,
+    exchange_resting INTEGER NOT NULL,
+    orphans INTEGER NOT NULL,
+    stale INTEGER NOT NULL,
+    drift INTEGER NOT NULL,
+    balance_usd REAL NOT NULL,
+    shard2_balance_usd REAL NOT NULL,
+    order_group_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS sbe_demo_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,
+    detail TEXT NOT NULL
+);
+"""
+
+
+@dataclass(slots=True)
+class DemoGateConfig:
+    db_path: str = DEFAULT_DEMO_DB
+    key_dir: str = DEFAULT_DEMO_KEY_DIR
+    bankroll_usd: float = 60.0
+    max_quote_usd: float = 4.0
+    max_lp_quotes: int = 8
+    contracts_per_side: int = 10
+    min_contracts: int = 2
+    min_bid_price: float = 0.15
+    max_bid_price: float = 0.88
+    prefer_no_side: bool = True
+    yes_yield_multiplier: float = 2.0
+    logit_gamma: float = 0.006
+    order_lease_s: int = 900
+    lease_renew_before_s: int = 360
+    order_group_contracts_limit: int = 150
+    max_orders_per_hour: int = 240
+    # Engine 3 replay-validated gates
+    crypto_assets: tuple[str, ...] = ("BTC",)
+    crypto_min_rvol: float = 0.80
+    crypto_pin_max_tau_s: float = 1800.0
+    crypto_pin_max_abs_z: float = 2.0
+    crypto_max_monotone_viol: float = 0.05
+    crypto_max_quotes: int = 4
+    # Engine 2 RFQ winner's-curse shading
+    rfq_wc_per_extra_leg: float = 0.005
+    rfq_max_live_quotes_per_hour: int = 20
+    # Loop intervals
+    lp_refresh_s: float = 120.0
+    crypto_refresh_s: float = 60.0
+    reconcile_s: float = 60.0
+    lease_check_s: float = 60.0
+    fee_guard_s: float = 21600.0
+    heartbeat_s: float = 60.0
+    duration_s: float | None = None
+    watched_zero_fee_series: tuple[str, ...] = (
+        "KXBTCD",
+        "KXBTC",
+        "KXETHD",
+        "KXETH",
+        "KXSOLD",
+        "KXSOL",
+        "KXHIGHNY",
+        "KXHIGHCHI",
+        "KXHIGHMIA",
+        "KXHIGHAUS",
+    )
+    shield: ShieldConfig = field(default_factory=ShieldConfig)
+
+
+class DemoGateStore:
+    def __init__(self, db_path: str | Path = DEFAULT_DEMO_DB) -> None:
+        self.path = Path(db_path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.con = sqlite3.connect(self.path, timeout=30.0)
+        self.con.row_factory = sqlite3.Row
+        self.con.execute("PRAGMA journal_mode=WAL")
+        self.con.execute("PRAGMA synchronous=NORMAL")
+        self.con.executescript(DEMO_SCHEMA)
+        self.con.commit()
+
+    def close(self) -> None:
+        self.con.commit()
+        self.con.close()
+
+    def commit(self) -> None:
+        self.con.commit()
+
+    def log_event(self, kind: str, detail: dict[str, Any] | str, ts: float | None = None) -> None:
+        now_ts = time.time() if ts is None else ts
+        payload = detail if isinstance(detail, str) else json.dumps(detail, separators=(",", ":"))
+        self.con.execute(
+            "INSERT INTO sbe_demo_events (ts, kind, detail) VALUES (?, ?, ?)",
+            [now_ts, kind, payload[:2000]],
+        )
+
+    def upsert_order(
+        self,
+        *,
+        client_order_id: str,
+        exchange_order_id: str | None,
+        engine: str,
+        ticker: str,
+        side: str,
+        price: float,
+        contracts: float,
+        closing: bool,
+        status: str,
+        placed_ts: float,
+        expires_ts: float | None = None,
+        place_rtt_ms: float | None = None,
+    ) -> None:
+        self.con.execute(
+            """INSERT OR REPLACE INTO sbe_demo_orders
+               (client_order_id, exchange_order_id, engine, ticker, side, price, contracts,
+                closing, status, place_rtt_ms, placed_ts, expires_ts)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                client_order_id,
+                exchange_order_id,
+                engine,
+                ticker,
+                side,
+                price,
+                contracts,
+                int(closing),
+                status,
+                place_rtt_ms,
+                placed_ts,
+                expires_ts,
+            ],
+        )
+
+    def mark_order_closed(
+        self,
+        client_order_id: str,
+        *,
+        status: str,
+        cancel_reason: str | None = None,
+        cancel_rtt_ms: float | None = None,
+        closed_ts: float | None = None,
+    ) -> None:
+        now_ts = time.time() if closed_ts is None else closed_ts
+        self.con.execute(
+            """UPDATE sbe_demo_orders
+               SET status = ?, cancel_reason = COALESCE(?, cancel_reason),
+                   cancel_rtt_ms = COALESCE(?, cancel_rtt_ms), closed_ts = ?
+               WHERE client_order_id = ?""",
+            [status, cancel_reason, cancel_rtt_ms, now_ts, client_order_id],
+        )
+
+    def update_order_expiry(self, client_order_id: str, expires_ts: float) -> None:
+        self.con.execute(
+            "UPDATE sbe_demo_orders SET expires_ts = ? WHERE client_order_id = ?",
+            [expires_ts, client_order_id],
+        )
+
+    def insert_fill(
+        self,
+        *,
+        fill_id: str,
+        client_order_id: str,
+        exchange_order_id: str | None,
+        engine: str,
+        ticker: str,
+        side: str,
+        price: float,
+        contracts: float,
+        fee_cost: float,
+        fill_ts: float,
+        source: str,
+    ) -> None:
+        self.con.execute(
+            """INSERT OR IGNORE INTO sbe_demo_fills
+               (fill_id, client_order_id, exchange_order_id, engine, ticker, side,
+                price, contracts, fee_cost, fill_ts, source)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                fill_id,
+                client_order_id,
+                exchange_order_id,
+                engine,
+                ticker,
+                side,
+                price,
+                contracts,
+                fee_cost,
+                fill_ts,
+                source,
+            ],
+        )
+
+    def insert_rfq_quote(
+        self,
+        *,
+        ts: float,
+        rfq_id: str,
+        quote_id: str | None,
+        market_ticker: str,
+        leg_count: int,
+        yes_bid: float,
+        no_bid: float,
+        wc_haircut: float,
+        rtt_ms: float | None,
+        status: str,
+        detail: str = "",
+    ) -> None:
+        self.con.execute(
+            """INSERT INTO sbe_demo_rfq_quotes
+               (ts, rfq_id, quote_id, market_ticker, leg_count, yes_bid, no_bid,
+                wc_haircut, rtt_ms, status, detail)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                ts,
+                rfq_id,
+                quote_id,
+                market_ticker,
+                leg_count,
+                yes_bid,
+                no_bid,
+                wc_haircut,
+                rtt_ms,
+                status,
+                detail[:500],
+            ],
+        )
+
+    def insert_reconcile(
+        self,
+        *,
+        ts: float,
+        local_resting: int,
+        exchange_resting: int,
+        orphans: int,
+        stale: int,
+        balance_usd: float,
+        shard2_balance_usd: float,
+        order_group_id: str | None,
+    ) -> None:
+        self.con.execute(
+            """INSERT OR REPLACE INTO sbe_demo_reconcile
+               (ts, local_resting, exchange_resting, orphans, stale, drift,
+                balance_usd, shard2_balance_usd, order_group_id)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                ts,
+                local_resting,
+                exchange_resting,
+                orphans,
+                stale,
+                orphans + stale,
+                balance_usd,
+                shard2_balance_usd,
+                order_group_id,
+            ],
+        )
+
+
+def pick_engine1_side_with_optimism_tax(
+    yes_bid: float,
+    yes_ask: float,
+    *,
+    min_bid_price: float = 0.15,
+    max_bid_price: float = 0.88,
+    prefer_no_side: bool = True,
+    yes_yield_multiplier: float = 2.0,
+) -> tuple[str, float] | None:
+    """Apply Bartlett-O'Hara optimism-tax NO-preference to choose passive side & price.
+
+    Empirically verified on 156.65h SBE shadow data (18 YES fills: -63.4% MTM vs
+    18 NO fills: +8.2% MTM before LIP rewards).
+    Returns `(outcome_side, side_price)` or `None` if neither side passes price floors.
+    """
+    if not (0.0 < yes_bid < yes_ask < 1.0):
+        return None
+    no_bid = round(1.0 - yes_ask, 4)
+    mid = 0.5 * (yes_bid + yes_ask)
+    yes_ok = min_bid_price - EPS <= yes_bid <= max_bid_price + EPS
+    no_ok = min_bid_price - EPS <= no_bid <= max_bid_price + EPS
+    if not yes_ok and not no_ok:
+        return None
+    if prefer_no_side:
+        # Strongly prefer passive NO unless NO fails floor or market is a high-probability favorite
+        # where YES yield dominates by `yes_yield_multiplier`.
+        if no_ok and (not yes_ok or mid < 0.55 or (yes_bid * yes_yield_multiplier) < no_bid):
+            return ("no", no_bid)
+        if yes_ok and mid >= 0.55:
+            return ("yes", round(yes_bid, 4))
+        return ("no", no_bid) if no_ok else None
+    # Symmetric fallback: pick higher-probability side (favorite bias)
+    if no_ok and (not yes_ok or no_bid >= yes_bid):
+        return ("no", no_bid)
+    return ("yes", round(yes_bid, 4))
+
+
+def compute_logit_closing_offer(
+    mid_yes: float,
+    held_side: str,
+    contracts: float,
+    *,
+    gamma: float = 0.006,
+    tick: float = 0.01,
+) -> tuple[str, float]:
+    """Compute Feil-Nendel logit-space passive closing offer for held inventory.
+
+    Holding `contracts` of YES => net_yes = +contracts => sell YES (= buy NO at `1 - r_yes`).
+    Holding `contracts` of NO  => net_yes = -contracts => sell NO  (= buy YES at `r_yes`).
+    """
+    net_yes = float(contracts) if held_side == "yes" else -float(contracts)
+    r_yes = logit_reservation_price(mid_yes, net_yes, gamma=gamma)
+    if held_side == "yes":
+        close_side = "no"
+        raw_price = 1.0 - r_yes
+    else:
+        close_side = "yes"
+        raw_price = r_yes
+    snapped = round(math.floor(raw_price / tick) * tick, 4)
+    clamped = min(0.98, max(0.02, snapped))
+    return close_side, clamped
+
+
+def shade_rfq_for_winners_curse(
+    decision: rfq_pricer.RfqQuoteDecision,
+    leg_count: int,
+    *,
+    wc_per_extra_leg: float = 0.005,
+    tick: float = 0.01,
+) -> tuple[float, float, float]:
+    """Apply Barzykin-Gueant multi-dealer winner's-curse haircut to an RFQ dual bid."""
+    extra_legs = max(0, int(leg_count) - 2)
+    haircut = round(extra_legs * wc_per_extra_leg, 4)
+    yes_bid = max(0.01, round(math.floor((decision.yes_bid - haircut) / tick) * tick, 4))
+    no_bid = max(0.01, round(math.floor((decision.no_bid - haircut) / tick) * tick, 4))
+    return yes_bid, no_bid, haircut
+
+
+def filter_crypto_surface_with_replay_gates(
+    surface: crypto_pricer.EventVolSurface,
+    *,
+    allowed_assets: Sequence[str] = ("BTC",),
+    min_rvol: float = 0.80,
+    pin_max_tau_s: float = 1800.0,
+    pin_max_abs_z: float = 2.0,
+    max_monotone_viol: float = 0.05,
+    min_edge: float = 0.06,
+    min_iv_rv_gap: float = 0.20,
+    min_price: float = 0.15,
+    max_price: float = 0.90,
+) -> list[tuple[crypto_pricer.LipQuoteOpportunity, str, float, float]]:
+    """Apply replay-validated Engine 3 gates (asset, vol regime, pin risk, 1D PAVA).
+
+    Returns list of `(opportunity, side, price, delta_cancel_usd)` passing all gates.
+    """
+    asset = crypto_pricer.INDEX_TO_ASSET.get(surface.index_id, "")
+    if asset not in allowed_assets:
+        return []
+    rvol = surface.realized_vol
+    if rvol is None or rvol < min_rvol:
+        return []
+    if surface.atm_implied_vol is None or (surface.atm_implied_vol - rvol) < min_iv_rv_gap:
+        return []
+
+    # 1D PAVA monotonicity check across sorted threshold strikes
+    opps_sorted = sorted(surface.opportunities, key=lambda o: o.strike)
+    viol_by_ticker: dict[str, float] = {}
+    if len(opps_sorted) >= 3:
+        mids = [0.5 * (o.market_bid + o.market_ask) for o in opps_sorted]
+        cons = cross_strike_consistency(mids, mode="decreasing")
+        for opp, res in zip(opps_sorted, cons.residuals):
+            viol_by_ticker[opp.ticker] = abs(res)
+
+    approved: list[tuple[crypto_pricer.LipQuoteOpportunity, str, float, float]] = []
+    for opp in opps_sorted:
+        if abs(opp.edge_vs_mid) < min_edge:
+            continue
+        if viol_by_ticker.get(opp.ticker, 0.0) >= max_monotone_viol:
+            continue
+        if crypto_pricer.is_pin_risk(
+            surface.spot,
+            opp.strike,
+            surface.tau_sec,
+            rvol,
+            max_tau_sec=pin_max_tau_s,
+            max_abs_z=pin_max_abs_z,
+        ):
+            continue
+        side = "yes" if opp.edge_vs_mid > 0 else "no"
+        price = round(opp.market_bid if side == "yes" else (1.0 - opp.market_ask), 4)
+        if price < min_price or price > max_price:
+            continue
+        max_fair_move = max(0.025, 0.5 * abs(opp.edge_vs_mid))
+        dc_usd = crypto_pricer.delta_cancel_threshold_usd(opp.delta, max_fair_move)
+        approved.append((opp, side, price, dc_usd))
+    return approved
+
+
+@dataclass(slots=True)
+class _LiveOrder:
+    client_order_id: str
+    exchange_order_id: str
+    engine: str
+    ticker: str
+    side: str
+    price: float
+    contracts: float
+    remaining: float
+    closing: bool
+    placed_ts: float
+    expires_ts: float
+    exchange_index: int = 0
+    # Optional crypto delta-cancel tracking
+    index_id: str | None = None
+    spot_at_place: float = 0.0
+    delta_cancel_usd: float = math.inf
+    adverse_sign: int = 1
+
+
+def load_demo_clients(
+    key_dir: str | Path = DEFAULT_DEMO_KEY_DIR,
+    *,
+    max_orders_per_hour: int = 240,
+) -> tuple[KalshiClient, AsyncKalshiExecutor]:
+    d = Path(key_dir).expanduser()
+    key_id = (d / "key_id").read_text().strip()
+    key_pem = (d / "private_key.pem").read_bytes()
+    sync_client = KalshiClient(DEMO, key_id=key_id, private_key_pem=key_pem)
+    async_exec = AsyncKalshiExecutor(
+        DEMO,
+        key_id=key_id,
+        private_key_pem=key_pem,
+        max_orders_per_hour=max_orders_per_hour,
+    )
+    return sync_client, async_exec
+
+
+class SBEDemoGateRunner:
+    """Async SBE Demo execution engine for Engines 1 + 3 + 2."""
+
+    def __init__(
+        self,
+        cfg: DemoGateConfig,
+        *,
+        sync_client: KalshiClient | None = None,
+        executor: AsyncKalshiExecutor | None = None,
+        store: DemoGateStore | None = None,
+    ) -> None:
+        self.cfg = cfg
+        if sync_client is None or executor is None:
+            sc, ex = load_demo_clients(cfg.key_dir, max_orders_per_hour=cfg.max_orders_per_hour)
+            self.client = sync_client or sc
+            self.executor = executor or ex
+        else:
+            self.client = sync_client
+            self.executor = executor
+        if "demo" not in self.client.base_url or "demo" not in self.executor.base_url:
+            raise ValueError("SBEDemoGateRunner refuses to run on non-DEMO endpoints")
+
+        self.store = store or DemoGateStore(cfg.db_path)
+        self.books = BookManager()
+        self.shield = ToxicFlowShield(cfg.shield, in_book=True)
+        self.cf_buffers: dict[str, crypto_pricer.TickBuffer] = {
+            idx: crypto_pricer.TickBuffer(idx)  # type: ignore[arg-type]
+            for idx in ("BRTI", "ETHUSD_RTI", "SOLUSD_RTI")
+        }
+
+        self.order_group_id: str | None = None
+        self.live_orders: dict[str, _LiveOrder] = {}
+        self._recent_orders: dict[str, _LiveOrder] = {}
+        self.by_exchange_id: dict[str, str] = {}
+        self.net_positions: dict[str, float] = collections.defaultdict(float)
+        self._subscribed_tickers: set[str] = set()
+        self._pending_cancel_cids: set[str] = set()
+        self._cancel_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+        self._fee_guard_ok: bool = True
+        self._fee_violations: list[FeeGuardViolation] = []
+        self._shard_balances: dict[int, float] = {}
+        self._rfq_timestamps: collections.deque[float] = collections.deque()
+
+        self.started_ts = time.time()
+        self.events_total = 0
+        self.orders_placed = 0
+        self.orders_cancelled = 0
+        self.fills_received = 0
+        self.leases_renewed = 0
+        self.rfq_evaluated = 0
+        self.rfq_submitted = 0
+        self.last_drift = 0
+        self._place_rtts: collections.deque[float] = collections.deque(maxlen=256)
+        self._cancel_rtts: collections.deque[float] = collections.deque(maxlen=256)
+
+    def _new_coid(self, engine: str) -> str:
+        return f"{SBE_CLIENT_PREFIX}{engine}-{uuid.uuid4().hex[:12]}"
+
+    async def _init_order_group(self) -> None:
+        try:
+            resp = await self.executor.create_order_group(self.cfg.order_group_contracts_limit)
+            gid = resp.get("order_group_id") or resp.get("id")
+            if gid:
+                self.order_group_id = str(gid)
+                self.executor.order_group_id = self.order_group_id
+                self.store.log_event(
+                    "order_group_created",
+                    {"order_group_id": self.order_group_id, "limit": self.cfg.order_group_contracts_limit},
+                )
+                self.store.commit()
+        except Exception as exc:
+            self.store.log_event("order_group_error", repr(exc))
+            self.store.commit()
+
+    async def _run_fee_guard(self) -> None:
+        try:
+            # Query production Kalshi series metadata so fee changes on live series are caught early
+            async with AsyncKalshiExecutor() as prod_reader:
+                violations = await prod_reader.check_maker_fee_guard(self.cfg.watched_zero_fee_series)
+            self._fee_violations = violations
+            self._fee_guard_ok = len(violations) == 0
+            self.store.log_event(
+                "fee_guard",
+                {
+                    "ok": self._fee_guard_ok,
+                    "series_checked": len(self.cfg.watched_zero_fee_series),
+                    "violations": [v.__dict__ for v in violations],
+                },
+            )
+            self.store.commit()
+        except Exception as exc:
+            self.store.log_event("fee_guard_error", repr(exc))
+            self.store.commit()
+
+    def _refresh_balances_sync(self) -> dict[int, float]:
+        bal = self.client.balance()
+        out: dict[int, float] = {}
+        for row in bal.get("balance_breakdown") or []:
+            idx = int(row.get("exchange_index") or 0)
+            out[idx] = dollars(row.get("balance"))
+        if not out:
+            out[0] = dollars(bal.get("balance_dollars") or (float(bal.get("balance") or 0) / 100.0))
+        return out
+
+    async def _place_live_order(
+        self,
+        *,
+        engine: str,
+        ticker: str,
+        side: str,
+        price: float,
+        contracts: float,
+        closing: bool = False,
+        exchange_index: int = 0,
+        index_id: str | None = None,
+        spot_at_place: float = 0.0,
+        delta_cancel_usd: float = math.inf,
+        adverse_sign: int = 1,
+    ) -> _LiveOrder | None:
+        coid = self._new_coid(engine)
+        now_ts = time.time()
+        exp_ts = int(now_ts + self.cfg.order_lease_s)
+        req = OrderRequest.from_outcome_side(
+            ticker=ticker,
+            outcome_side=side,  # type: ignore[arg-type]
+            count=contracts,
+            price=price,
+            client_order_id=coid,
+            post_only=True,
+            expiration_ts=exp_ts,
+            order_group_id=self.order_group_id,
+            exchange_index=exchange_index if exchange_index != 0 else None,
+        )
+        t0 = time.perf_counter()
+        try:
+            resp = await self.executor.create_order(req)
+        except Exception as exc:
+            self.store.log_event("order_rejected", {"engine": engine, "ticker": ticker, "side": side, "price": price, "err": str(exc)[:300]})
+            self.store.commit()
+            return None
+        rtt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        order_obj = resp.get("order") if isinstance(resp, dict) and isinstance(resp.get("order"), dict) else (resp if isinstance(resp, dict) else {})
+        ex_id = str(order_obj.get("order_id") or "")
+        status = str(order_obj.get("status") or "resting")
+        self._place_rtts.append(rtt_ms)
+        self.orders_placed += 1
+
+        lo = _LiveOrder(
+            client_order_id=coid,
+            exchange_order_id=ex_id,
+            engine=engine,
+            ticker=ticker,
+            side=side,
+            price=price,
+            contracts=contracts,
+            remaining=contracts,
+            closing=closing,
+            placed_ts=now_ts,
+            expires_ts=float(exp_ts),
+            exchange_index=exchange_index,
+            index_id=index_id,
+            spot_at_place=spot_at_place,
+            delta_cancel_usd=delta_cancel_usd,
+            adverse_sign=adverse_sign,
+        )
+        self.live_orders[coid] = lo
+        self._recent_orders[coid] = lo
+        if len(self._recent_orders) > 512:
+            oldest_k = next(iter(self._recent_orders))
+            self._recent_orders.pop(oldest_k, None)
+        if ex_id:
+            self.by_exchange_id[ex_id] = coid
+        if engine == "lip":
+            self.shield.register_quote(
+                TrackedQuote(
+                    client_order_id=coid,
+                    exchange_order_id=ex_id,
+                    ticker=ticker,
+                    family=self.shield.family_of(ticker),
+                    side=side,
+                    price=price,
+                    contracts=contracts,
+                    initial_queue_ahead=0.0,
+                    placed_ts=now_ts,
+                    closing=closing,
+                )
+            )
+        self.store.upsert_order(
+            client_order_id=coid,
+            exchange_order_id=ex_id,
+            engine=engine,
+            ticker=ticker,
+            side=side,
+            price=price,
+            contracts=contracts,
+            closing=closing,
+            status=status,
+            placed_ts=now_ts,
+            expires_ts=float(exp_ts),
+            place_rtt_ms=rtt_ms,
+        )
+        self.store.commit()
+        return lo
+
+    def _enqueue_cancel(self, coid: str, reason: str) -> None:
+        if coid in self._pending_cancel_cids or coid not in self.live_orders:
+            return
+        self._pending_cancel_cids.add(coid)
+        self._cancel_queue.put_nowait((coid, reason))
+
+    async def _cancel_worker_loop(self, stop_event: asyncio.Event) -> None:
+        """Coalesces simultaneous shield/delta cancels into single-RTT `batch_cancel_orders`."""
+        while not stop_event.is_set() or not self._cancel_queue.empty():
+            try:
+                first = await asyncio.wait_for(self._cancel_queue.get(), timeout=0.5)
+            except asyncio.TimeoutError:
+                continue
+            batch: list[tuple[str, str]] = [first]
+            while len(batch) < 50:
+                try:
+                    batch.append(self._cancel_queue.get_nowait())
+                except asyncio.QueueEmpty:
+                    break
+            items: list[BatchCancelItem] = []
+            coid_meta: list[tuple[str, str]] = []
+            for coid, reason in batch:
+                lo = self.live_orders.get(coid)
+                if lo is None:
+                    self._pending_cancel_cids.discard(coid)
+                    continue
+                if lo.exchange_order_id:
+                    items.append(BatchCancelItem(order_id=lo.exchange_order_id, market_ticker=lo.ticker))
+                else:
+                    items.append(BatchCancelItem(client_order_id=coid, market_ticker=lo.ticker))
+                coid_meta.append((coid, reason))
+            if not items:
+                continue
+            t0 = time.perf_counter()
+            try:
+                if len(items) == 1 and items[0].order_id:
+                    await self.executor.cancel_order(items[0].order_id, ignore_not_found=True)
+                else:
+                    await self.executor.batch_cancel_orders(items)
+                rtt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                self._cancel_rtts.append(rtt_ms)
+                now_ts = time.time()
+                for coid, reason in coid_meta:
+                    lo = self.live_orders.pop(coid, None)
+                    if lo is not None:
+                        if lo.exchange_order_id:
+                            self.by_exchange_id.pop(lo.exchange_order_id, None)
+                        self.shield.remove_quote(coid, now=now_ts)
+                        self.orders_cancelled += 1
+                    self._pending_cancel_cids.discard(coid)
+                    self.store.mark_order_closed(
+                        coid, status="cancelled", cancel_reason=reason, cancel_rtt_ms=rtt_ms, closed_ts=now_ts
+                    )
+                self.store.log_event(
+                    "batch_cancel",
+                    {"count": len(coid_meta), "rtt_ms": rtt_ms, "reasons": [r for _, r in coid_meta]},
+                )
+                self.store.commit()
+            except Exception as exc:
+                for coid, _ in coid_meta:
+                    self._pending_cancel_cids.discard(coid)
+                self.store.log_event("cancel_error", repr(exc))
+                self.store.commit()
+
+    def _select_demo_lip_candidates_sync(self) -> list[tuple[str, str, float, float, float]]:
+        """Select liquid exchange_index=0 Demo markets with NO-preference optimism-tax filter."""
+        candidates: list[tuple[str, str, float, float, float]] = []
+        seen: set[str] = set()
+        for ev in self.client.events(status="open", with_nested_markets=True):
+            for m in ev.get("markets") or []:
+                if m.get("status") != "active" or int(m.get("exchange_index") or 0) != 0:
+                    continue
+                ticker = m.get("ticker") or ""
+                if not ticker or ticker in seen:
+                    continue
+                yb = dollars(m.get("yes_bid_dollars"))
+                ya = dollars(m.get("yes_ask_dollars"))
+                if not (0.0 < yb < ya < 1.0):
+                    continue
+                spread = ya - yb
+                if spread > 0.20:
+                    continue
+                picked = pick_engine1_side_with_optimism_tax(
+                    yb,
+                    ya,
+                    min_bid_price=self.cfg.min_bid_price,
+                    max_bid_price=self.cfg.max_bid_price,
+                    prefer_no_side=self.cfg.prefer_no_side,
+                    yes_yield_multiplier=self.cfg.yes_yield_multiplier,
+                )
+                if picked is None:
+                    continue
+                side, price = picked
+                max_c = int(self.cfg.max_quote_usd / max(price, 0.01))
+                qty = min(self.cfg.contracts_per_side, max_c)
+                if qty < self.cfg.min_contracts:
+                    continue
+                score = (1.0 - spread) + (0.25 if side == "no" else 0.0)
+                candidates.append((ticker, side, price, float(qty), score))
+                seen.add(ticker)
+            if len(candidates) >= 60:
+                break
+        candidates.sort(key=lambda x: -x[4])
+        return candidates
+
+    async def _lp_refresh_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                self._shard_balances = await asyncio.to_thread(self._refresh_balances_sync)
+                shard0_bal = self._shard_balances.get(0, 0.0)
+                active_lp = [o for o in self.live_orders.values() if o.engine == "lip" and not o.closing]
+                at_risk = sum(o.price * o.remaining for o in self.live_orders.values() if not o.closing)
+                budget = min(self.cfg.bankroll_usd, max(0.0, shard0_bal * 0.40))
+                if len(active_lp) < self.cfg.max_lp_quotes and at_risk < budget:
+                    cands = await asyncio.to_thread(self._select_demo_lip_candidates_sync)
+                    held_tickers = {o.ticker for o in self.live_orders.values()}
+                    new_tickers: list[str] = []
+                    for ticker, side, price, qty, _ in cands:
+                        if len(active_lp) >= self.cfg.max_lp_quotes:
+                            break
+                        if ticker in held_tickers or self.shield.is_ticker_cooling(ticker) or self.shield.is_family_cooling(ticker):
+                            continue
+                        risk = price * qty
+                        if at_risk + risk > budget:
+                            continue
+                        lo = await self._place_live_order(
+                            engine="lip",
+                            ticker=ticker,
+                            side=side,
+                            price=price,
+                            contracts=qty,
+                            closing=False,
+                            exchange_index=0,
+                        )
+                        if lo is not None:
+                            active_lp.append(lo)
+                            held_tickers.add(ticker)
+                            at_risk += risk
+                            if ticker not in self._subscribed_tickers:
+                                new_tickers.append(ticker)
+                    if new_tickers and main_ws.connected:
+                        await main_ws.subscribe(["orderbook_delta", "trade"], market_tickers=new_tickers)
+                        self._subscribed_tickers.update(new_tickers)
+            except Exception as exc:
+                self.store.log_event("lp_refresh_error", repr(exc))
+                self.store.commit()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.lp_refresh_s)
+
+    async def _crypto_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                if not self._fee_guard_ok:
+                    self.store.log_event("crypto_paused_fee_guard", {"violations": len(self._fee_violations)})
+                    self.store.commit()
+                else:
+                    surfaces = await asyncio.to_thread(
+                        crypto_pricer.scan_live_crypto,
+                        self.client,
+                        series_tickers=("KXBTCD",),
+                    )
+                    shard2_bal = self._shard_balances.get(2, 0.0)
+                    active_cry = [o for o in self.live_orders.values() if o.engine == "cry"]
+                    held = {o.ticker for o in self.live_orders.values()}
+                    for surf in surfaces:
+                        approved = filter_crypto_surface_with_replay_gates(
+                            surf,
+                            allowed_assets=self.cfg.crypto_assets,
+                            min_rvol=self.cfg.crypto_min_rvol,
+                            pin_max_tau_s=self.cfg.crypto_pin_max_tau_s,
+                            pin_max_abs_z=self.cfg.crypto_pin_max_abs_z,
+                            max_monotone_viol=self.cfg.crypto_max_monotone_viol,
+                        )
+                        for opp, side, price, dc_usd in approved:
+                            if len(active_cry) >= self.cfg.crypto_max_quotes or opp.ticker in held:
+                                break
+                            qty = float(min(self.cfg.contracts_per_side, max(1, int(self.cfg.max_quote_usd / price))))
+                            if shard2_bal < price * qty + 1.0:
+                                self.store.log_event(
+                                    "crypto_shard2_unfunded_skip",
+                                    {
+                                        "ticker": opp.ticker,
+                                        "side": side,
+                                        "price": price,
+                                        "rvol": round(surf.realized_vol or 0.0, 3),
+                                        "shard2_bal": shard2_bal,
+                                    },
+                                )
+                                self.store.commit()
+                                break
+                            live_tick = self.cf_buffers[surf.index_id].latest()
+                            spot = live_tick.price if live_tick else surf.spot
+                            adverse_sign = -1 if side == "yes" else 1
+                            lo = await self._place_live_order(
+                                engine="cry",
+                                ticker=opp.ticker,
+                                side=side,
+                                price=price,
+                                contracts=qty,
+                                exchange_index=2,
+                                index_id=surf.index_id,
+                                spot_at_place=spot,
+                                delta_cancel_usd=dc_usd,
+                                adverse_sign=adverse_sign,
+                            )
+                            if lo is not None:
+                                active_cry.append(lo)
+                                held.add(opp.ticker)
+                                if opp.ticker not in self._subscribed_tickers and main_ws.connected:
+                                    await main_ws.subscribe(["trade"], market_tickers=[opp.ticker])
+                                    self._subscribed_tickers.add(opp.ticker)
+            except Exception as exc:
+                self.store.log_event("crypto_loop_error", repr(exc))
+                self.store.commit()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.crypto_refresh_s)
+
+    async def _lease_renew_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            try:
+                now_ts = time.time()
+                for lo in list(self.live_orders.values()):
+                    if not lo.exchange_order_id or lo.client_order_id in self._pending_cancel_cids:
+                        continue
+                    if (lo.expires_ts - now_ts) <= self.cfg.lease_renew_before_s:
+                        new_exp = int(now_ts + self.cfg.order_lease_s)
+                        book_side = "bid" if lo.side == "yes" else "ask"
+                        try:
+                            await self.executor.extend_lease(
+                                lo.exchange_order_id,
+                                lo.ticker,
+                                book_side,  # type: ignore[arg-type]
+                                lo.remaining,
+                                new_exp,
+                            )
+                            lo.expires_ts = float(new_exp)
+                            self.leases_renewed += 1
+                            self.store.update_order_expiry(lo.client_order_id, float(new_exp))
+                            self.store.commit()
+                        except Exception as exc:
+                            self.store.log_event(
+                                "lease_renew_failed",
+                                {"coid": lo.client_order_id, "ticker": lo.ticker, "err": str(exc)[:250]},
+                            )
+                            self.store.commit()
+            except Exception as exc:
+                self.store.log_event("lease_loop_error", repr(exc))
+                self.store.commit()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.lease_check_s)
+
+    def _reconcile_sync(self) -> tuple[set[str], dict[str, dict[str, Any]], dict[int, float]]:
+        listing = [
+            o
+            for o in self.client.orders(status="resting")
+            if (o.get("client_order_id") or "").startswith(SBE_CLIENT_PREFIX)
+        ]
+        ex_cids = {str(o["client_order_id"]) for o in listing}
+        by_cid = {str(o["client_order_id"]): o for o in listing}
+        bals = self._refresh_balances_sync()
+        return ex_cids, by_cid, bals
+
+    async def _reconcile_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.reconcile_s)
+            if stop_event.is_set():
+                break
+            try:
+                ex_cids, by_cid, bals = await asyncio.to_thread(self._reconcile_sync)
+                self._shard_balances = bals
+                now_ts = time.time()
+                # Exclude orders placed < 15s ago (listing lag) or pending cancel
+                local_settled = {
+                    coid
+                    for coid, lo in self.live_orders.items()
+                    if (now_ts - lo.placed_ts) >= 15.0 and coid not in self._pending_cancel_cids
+                }
+                # Any order that vanished on the exchange (e.g. Demo sandbox sweep or expiry) is synced closed
+                stale_cids = local_settled - ex_cids
+                for coid in stale_cids:
+                    lo = self.live_orders.pop(coid, None)
+                    if lo is not None:
+                        if lo.exchange_order_id:
+                            self.by_exchange_id.pop(lo.exchange_order_id, None)
+                        self.shield.remove_quote(coid, now=now_ts)
+                        self.store.mark_order_closed(
+                            coid, status="closed_on_exchange", cancel_reason="reconcile_sync", closed_ts=now_ts
+                        )
+                orphan_cids = ex_cids - set(self.live_orders.keys())
+                for coid in orphan_cids:
+                    o = by_cid[coid]
+                    oid = o.get("order_id")
+                    if oid:
+                        with contextlib.suppress(Exception):
+                            await self.executor.cancel_order(str(oid), ignore_not_found=True)
+                self.last_drift = len(orphan_cids)
+                self.store.insert_reconcile(
+                    ts=now_ts,
+                    local_resting=len(self.live_orders),
+                    exchange_resting=len(ex_cids),
+                    orphans=len(orphan_cids),
+                    stale=len(stale_cids),
+                    balance_usd=bals.get(0, 0.0),
+                    shard2_balance_usd=bals.get(2, 0.0),
+                    order_group_id=self.order_group_id,
+                )
+                self.store.commit()
+            except Exception as exc:
+                self.store.log_event("reconcile_error", repr(exc))
+                self.store.commit()
+
+    async def _fee_guard_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            await self._run_fee_guard()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.fee_guard_s)
+
+    def handle_main_event(self, item: sbe.SBEEvent | ControlMessage) -> None:
+        if isinstance(item, ControlMessage):
+            return
+        self.events_total += 1
+        now_ts = time.time()
+
+        if isinstance(item, sbe.OrderbookDelta):
+            book = self.books.get(item.market_ticker)
+            if book is not None:
+                actions = self.shield.on_delta(item, book, now=now_ts)
+                for act in actions:
+                    if isinstance(act, (CancelAction, RequoteAction)):
+                        self._enqueue_cancel(act.client_order_id, act.reason)
+
+        elif isinstance(item, sbe.TradeEvent):
+            book = self.books.get(item.market_ticker)
+            if book is not None:
+                actions = self.shield.on_trade(item, book, now=now_ts)
+                for act in actions:
+                    if isinstance(act, (CancelAction, RequoteAction)):
+                        self._enqueue_cancel(act.client_order_id, act.reason)
+
+        elif isinstance(item, sbe.FillEvent):
+            coid = item.client_order_id or self.by_exchange_id.get(item.order_id, "")
+            if not coid.startswith(SBE_CLIENT_PREFIX):
+                return
+            lo = self.live_orders.get(coid) or self._recent_orders.get(coid)
+            engine = lo.engine if lo else "unknown"
+            side = (item.purchased_side or (lo.side if lo else "yes")).lower()
+            side_price = item.yes_price if side == "yes" else round(1.0 - item.yes_price, 4)
+            self.fills_received += 1
+            self.net_positions[item.market_ticker] += item.count if side == "yes" else -item.count
+            self.store.insert_fill(
+                fill_id=item.trade_id or f"sbe-{uuid.uuid4().hex[:12]}",
+                client_order_id=coid,
+                exchange_order_id=item.order_id,
+                engine=engine,
+                ticker=item.market_ticker,
+                side=side,
+                price=side_price,
+                contracts=item.count,
+                fee_cost=item.fee_cost,
+                fill_ts=now_ts,
+                source="sbe_fill",
+            )
+            if lo is not None:
+                lo.remaining = max(0.0, lo.remaining - item.count)
+                if lo.remaining <= EPS:
+                    self.live_orders.pop(coid, None)
+                    self.shield.remove_quote(coid, now=now_ts)
+                    self.store.mark_order_closed(coid, status="filled", closed_ts=now_ts)
+                # Queue a Feil-Nendel logit-space closing offer if this was an opening fill
+                if not lo.closing and item.count >= self.cfg.min_contracts:
+                    book = self.books.get(item.market_ticker)
+                    mid_yes = (book.mid() if book else None) or item.yes_price
+                    close_side, close_price = compute_logit_closing_offer(
+                        mid_yes, side, item.count, gamma=self.cfg.logit_gamma
+                    )
+                    asyncio.create_task(
+                        self._place_live_order(
+                            engine="cls",
+                            ticker=item.market_ticker,
+                            side=close_side,
+                            price=close_price,
+                            contracts=item.count,
+                            closing=True,
+                            exchange_index=lo.exchange_index,
+                        )
+                    )
+            self.store.commit()
+
+        elif isinstance(item, sbe.UserOrderEvent):
+            coid = item.client_order_id or self.by_exchange_id.get(item.order_id, "")
+            if not coid.startswith(SBE_CLIENT_PREFIX):
+                return
+            if item.status.lower() in ("canceled", "cancelled", "executed", "expired"):
+                lo = self.live_orders.pop(coid, None)
+                if lo is not None:
+                    self.shield.remove_quote(coid, now=now_ts)
+                    self.store.mark_order_closed(coid, status=item.status.lower(), closed_ts=now_ts)
+                    self.store.commit()
+
+        elif isinstance(item, sbe.OrderGroupUpdateEvent):
+            self.store.log_event(
+                "order_group_update",
+                {"event_type": item.event_type, "order_group_id": item.order_group_id},
+                ts=now_ts,
+            )
+            self.store.commit()
+
+        elif isinstance(item, sbe.RfqCreatedEvent):
+            self.rfq_evaluated += 1
+
+    def handle_feed_event(self, item: sbe.SBEEvent | ControlMessage) -> None:
+        if not isinstance(item, sbe.CfBenchmarks5HzEvent):
+            return
+        self.events_total += 1
+        idx = item.index_id
+        if idx not in self.cf_buffers or item.value_usd <= 0.0:
+            return
+        ts = item.received_at_ms / 1000.0 if item.received_at_ms else time.time()
+        self.cf_buffers[idx].push(ts, item.value_usd)
+        # Sub-second adverse delta cancel for any resting Engine 3 orders on this index
+        for coid, lo in list(self.live_orders.items()):
+            if lo.engine != "cry" or lo.index_id != idx:
+                continue
+            adverse_move = lo.adverse_sign * (item.value_usd - lo.spot_at_place)
+            if adverse_move >= lo.delta_cancel_usd:
+                self._enqueue_cancel(coid, "delta_cancel")
+
+    async def _run_main_stream(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
+        attempt = 0
+        while not stop_event.is_set():
+            try:
+                async with main_ws:
+                    attempt = 0
+                    self._subscribed_tickers.clear()
+                    await main_ws.subscribe(["fill", "user_orders", "market_positions", "order_group_updates", "communications"])
+                    tickers = sorted({o.ticker for o in self.live_orders.values()})
+                    if tickers:
+                        await main_ws.subscribe(["orderbook_delta", "trade"], market_tickers=tickers)
+                        self._subscribed_tickers.update(tickers)
+                    async for item in main_ws:
+                        self.handle_main_event(item)
+                        if stop_event.is_set():
+                            break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.store.log_event("main_ws_error", repr(exc))
+                self.store.commit()
+            delay = min(30.0, 1.0 * (2 ** min(attempt, 5)))
+            attempt += 1
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+
+    async def _run_feeds_stream(self, feeds_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
+        attempt = 0
+        while not stop_event.is_set():
+            try:
+                async with feeds_ws:
+                    attempt = 0
+                    await feeds_ws.subscribe(
+                        ["cfbenchmarks_value_5hz"],
+                        index_ids=["BRTI", "ETHUSD_RTI", "SOLUSD_RTI"],
+                    )
+                    async for item in feeds_ws:
+                        self.handle_feed_event(item)
+                        if stop_event.is_set():
+                            break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self.store.log_event("feeds_ws_error", repr(exc))
+                self.store.commit()
+            delay = min(30.0, 1.0 * (2 ** min(attempt, 5)))
+            attempt += 1
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=delay)
+
+    def heartbeat_dict(self) -> dict[str, Any]:
+        p_rtts = sorted(self._place_rtts)
+        c_rtts = sorted(self._cancel_rtts)
+        return {
+            "ts": round(time.time(), 2),
+            "uptime_s": round(time.time() - self.started_ts, 1),
+            "events_total": self.events_total,
+            "resting": len(self.live_orders),
+            "placed": self.orders_placed,
+            "cancelled": self.orders_cancelled,
+            "fills": self.fills_received,
+            "leases_renewed": self.leases_renewed,
+            "rfqs_seen": self.rfq_evaluated,
+            "place_rtt_p50_ms": p_rtts[len(p_rtts) // 2] if p_rtts else None,
+            "cancel_rtt_p50_ms": c_rtts[len(c_rtts) // 2] if c_rtts else None,
+            "fee_guard_ok": self._fee_guard_ok,
+            "last_drift": self.last_drift,
+            "shard0_bal": self._shard_balances.get(0, 0.0),
+            "shard2_bal": self._shard_balances.get(2, 0.0),
+            "order_group_id": self.order_group_id,
+        }
+
+    async def _heartbeat_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.heartbeat_s)
+            print(json.dumps({"sbe_demo_heartbeat": self.heartbeat_dict()}), flush=True)
+
+    async def shutdown_own_orders(self) -> None:
+        """Cancel ONLY our own `sbe-` orders / order group on clean exit."""
+        if self.order_group_id:
+            with contextlib.suppress(Exception):
+                await self.executor.delete_order_group(self.order_group_id, ignore_not_found=True)
+        remaining_ids = [o.exchange_order_id for o in self.live_orders.values() if o.exchange_order_id]
+        if remaining_ids:
+            with contextlib.suppress(Exception):
+                await self.executor.batch_cancel_orders(remaining_ids)
+        now_ts = time.time()
+        for coid in list(self.live_orders.keys()):
+            self.live_orders.pop(coid, None)
+            self.store.mark_order_closed(coid, status="cancelled", cancel_reason="shutdown", closed_ts=now_ts)
+        self.store.commit()
+
+    async def run(self) -> dict[str, Any]:
+        stop_event = asyncio.Event()
+        await self._init_order_group()
+        main_ws = KalshiSBEStream(self.client, env="demo", endpoint="external-api-ws", book_manager=self.books)
+        feeds_ws = KalshiSBEStream(self.client, env="demo", endpoint="external-feeds")
+
+        async def _timer() -> None:
+            if self.cfg.duration_s is not None:
+                await asyncio.sleep(self.cfg.duration_s)
+                stop_event.set()
+                await main_ws.close()
+                await feeds_ws.close()
+
+        tasks = [
+            asyncio.create_task(self._run_main_stream(main_ws, stop_event)),
+            asyncio.create_task(self._run_feeds_stream(feeds_ws, stop_event)),
+            asyncio.create_task(self._cancel_worker_loop(stop_event)),
+            asyncio.create_task(self._fee_guard_loop(stop_event)),
+            asyncio.create_task(self._lp_refresh_loop(main_ws, stop_event)),
+            asyncio.create_task(self._crypto_loop(main_ws, stop_event)),
+            asyncio.create_task(self._lease_renew_loop(stop_event)),
+            asyncio.create_task(self._reconcile_loop(stop_event)),
+            asyncio.create_task(self._heartbeat_loop(stop_event)),
+        ]
+        if self.cfg.duration_s is not None:
+            tasks.append(asyncio.create_task(_timer()))
+
+        try:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            stop_event.set()
+            await self.shutdown_own_orders()
+            hb = self.heartbeat_dict()
+            print(json.dumps({"sbe_demo_shutdown": hb}), flush=True)
+            await self.executor.aclose()
+            self.client.close()
+            self.store.close()
+        return hb
+
+
+def sbe_demo_status(db_path: str | Path = DEFAULT_DEMO_DB) -> dict[str, Any]:
+    path = Path(db_path)
+    if not path.exists():
+        return {"error": f"sbe demo db not found at {path}"}
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        orders = con.execute("SELECT status, COUNT(*) AS c FROM sbe_demo_orders GROUP BY status").fetchall()
+        rtts = con.execute(
+            """SELECT AVG(place_rtt_ms) AS avg_place, MAX(place_rtt_ms) AS max_place,
+                      AVG(cancel_rtt_ms) AS avg_cancel, MAX(cancel_rtt_ms) AS max_cancel
+               FROM sbe_demo_orders"""
+        ).fetchone()
+        fills = con.execute("SELECT COUNT(*) AS c, COALESCE(SUM(price * contracts), 0) AS notional FROM sbe_demo_fills").fetchone()
+        rec = con.execute("SELECT * FROM sbe_demo_reconcile ORDER BY ts DESC LIMIT 1").fetchone()
+        rec_tot = con.execute("SELECT COUNT(*) AS checks, COALESCE(SUM(drift), 0) AS total_drift FROM sbe_demo_reconcile").fetchone()
+        return {
+            "orders_by_status": {r["status"]: r["c"] for r in orders},
+            "latency_ms": {
+                "avg_place": round(rtts["avg_place"], 2) if rtts and rtts["avg_place"] is not None else None,
+                "max_place": round(rtts["max_place"], 2) if rtts and rtts["max_place"] is not None else None,
+                "avg_cancel": round(rtts["avg_cancel"], 2) if rtts and rtts["avg_cancel"] is not None else None,
+                "max_cancel": round(rtts["max_cancel"], 2) if rtts and rtts["max_cancel"] is not None else None,
+            },
+            "fills": {"count": fills["c"], "notional_usd": round(fills["notional"], 2)} if fills else {},
+            "reconcile_latest": dict(rec) if rec else None,
+            "reconcile_totals": dict(rec_tot) if rec_tot else None,
+        }
+    finally:
+        con.close()

@@ -173,6 +173,28 @@ def cmd_sbe_status(args, cfg) -> None:
     print(json.dumps(sbe_status(args.db), indent=2))
 
 
+def cmd_sbe_demo(args, cfg) -> None:
+    import asyncio
+    from .sbe_demo import DemoGateConfig, SBEDemoGateRunner
+
+    dcfg = DemoGateConfig(
+        db_path=args.db,
+        key_dir=args.key_dir,
+        bankroll_usd=args.bankroll,
+        max_quote_usd=args.max_quote,
+        max_lp_quotes=args.max_lp_quotes,
+        duration_s=args.seconds if args.seconds > 0 else None,
+    )
+    hb = asyncio.run(SBEDemoGateRunner(dcfg).run())
+    print(json.dumps(hb, indent=2))
+
+
+def cmd_sbe_demo_status(args, cfg) -> None:
+    from .sbe_demo import sbe_demo_status
+
+    print(json.dumps(sbe_demo_status(args.db), indent=2))
+
+
 def cmd_dashboard_server(args, cfg) -> None:
     from .web.server import run_server
 
@@ -238,6 +260,17 @@ def main() -> None:
     ss = sub.add_parser("sbe-status", help="summarize the SBE multi-engine shadow database")
     ss.add_argument("--db", default="data/sbe_shadow.sqlite")
     ss.set_defaults(fn=cmd_sbe_status)
+    sd = sub.add_parser("sbe-demo", help="run the SBE Demo Execution Gate (Kalshi DEMO fake money only)")
+    sd.add_argument("--db", default="data/sbe_demo.sqlite")
+    sd.add_argument("--key-dir", default="~/.config/pmbot/demo")
+    sd.add_argument("--bankroll", type=float, default=60.0)
+    sd.add_argument("--max-quote", type=float, default=4.0)
+    sd.add_argument("--max-lp-quotes", type=int, default=8)
+    sd.add_argument("--seconds", type=float, default=0.0, help="run for N seconds then cleanly cancel own orders; 0 = forever")
+    sd.set_defaults(fn=cmd_sbe_demo)
+    sds = sub.add_parser("sbe-demo-status", help="summarize the SBE Demo Execution Gate database")
+    sds.add_argument("--db", default="data/sbe_demo.sqlite")
+    sds.set_defaults(fn=cmd_sbe_demo_status)
     ds = sub.add_parser("dashboard-server", help="run the live read-only TradingView web dashboard")
     ds.add_argument("--host", default="127.0.0.1")
     ds.add_argument("--port", type=int, default=8787)

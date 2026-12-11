@@ -1,0 +1,293 @@
+from __future__ import annotations
+
+import asyncio
+import json
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+from pmbot.engines import crypto_pricer, rfq_pricer
+from pmbot.kalshi import sbe
+from pmbot.kalshi.async_exec import AsyncKalshiExecutor, DEMO, PROD
+from pmbot.kalshi.client import API_PREFIX, KalshiClient
+from pmbot.sbe_demo import (
+    DemoGateConfig,
+    DemoGateStore,
+    SBEDemoGateRunner,
+    compute_logit_closing_offer,
+    filter_crypto_surface_with_replay_gates,
+    pick_engine1_side_with_optimism_tax,
+    sbe_demo_status,
+    shade_rfq_for_winners_curse,
+)
+
+
+def _pem() -> bytes:
+    priv = Ed25519PrivateKey.generate()
+    return priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+
+
+def test_demo_gate_refuses_prod_client(tmp_path):
+    pem = _pem()
+    prod_client = KalshiClient(PROD, key_id="k", private_key_pem=pem)
+    demo_exec = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem)
+    try:
+        with pytest.raises(ValueError, match="non-DEMO"):
+            SBEDemoGateRunner(
+                DemoGateConfig(db_path=str(tmp_path / "d.sqlite")),
+                sync_client=prod_client,
+                executor=demo_exec,
+            )
+    finally:
+        prod_client.close()
+        asyncio.run(demo_exec.aclose())
+
+
+def test_optimism_tax_prefers_no_side():
+    # Mid 0.35 (typical single-name YES longshot): picks NO at 0.64 instead of YES at 0.34
+    assert pick_engine1_side_with_optimism_tax(0.34, 0.36) == ("no", 0.64)
+    # Mid 0.72 (strong favorite): allows YES if NO is near lower band or YES strongly dominates
+    assert pick_engine1_side_with_optimism_tax(0.70, 0.74) == ("yes", 0.70)
+    # Below floor on both sides -> None
+    assert pick_engine1_side_with_optimism_tax(0.05, 0.96) is None
+
+
+def test_logit_closing_offer_and_rfq_winners_curse_shading():
+    # Holding 100 YES at mid 0.50 -> sells YES (= buys NO) slightly shaded above 0.50
+    close_side, close_price = compute_logit_closing_offer(0.50, "yes", 100.0, gamma=0.006)
+    assert close_side == "no"
+    assert 0.55 <= close_price <= 0.70
+
+    # Near tail (mid 0.15), logit shading compresses cleanly vs boundary
+    tail_side, tail_price = compute_logit_closing_offer(0.15, "no", 100.0, gamma=0.006)
+    assert tail_side == "yes"
+    assert 0.15 <= tail_price <= 0.30
+
+    dec = rfq_pricer.RfqQuoteDecision(
+        rfq_id="r1",
+        should_quote=True,
+        yes_bid=0.45,
+        no_bid=0.50,
+        contracts=10,
+        bounds=rfq_pricer.FairValueBounds(2, 0.48, 0.50, 0.52, 0.46, 0.54),
+        correlation=rfq_pricer.CorrelationAssessment(True, False, ()),
+        ev_yes_conservative=0.02,
+        ev_no_conservative=0.02,
+        ev_yes_mid=0.03,
+        ev_no_mid=0.03,
+        max_contracts_yes=10,
+        max_contracts_no=10,
+        kelly_notional_yes=5.0,
+        kelly_notional_no=5.0,
+        rejection_reasons=(),
+    )
+    yb2, nb2, hc2 = shade_rfq_for_winners_curse(dec, leg_count=2, wc_per_extra_leg=0.005)
+    assert (yb2, nb2, hc2) == (0.45, 0.50, 0.0)
+    yb5, nb5, hc5 = shade_rfq_for_winners_curse(dec, leg_count=5, wc_per_extra_leg=0.005)
+    assert hc5 == pytest.approx(0.015)
+    assert yb5 == pytest.approx(0.43)
+    assert nb5 == pytest.approx(0.48)
+
+
+def test_crypto_replay_gates_enforce_asset_rvol_pin_and_monotonicity():
+    def _opp(ticker: str, strike: float, bid: float, ask: float, edge: float = 0.08) -> crypto_pricer.LipQuoteOpportunity:
+        return crypto_pricer.LipQuoteOpportunity(
+            ticker=ticker,
+            event_ticker="KXBTCD-TEST",
+            series_ticker="KXBTCD",
+            strike=strike,
+            fair_prob=0.5 * (bid + ask) + edge,
+            market_bid=bid,
+            market_ask=ask,
+            edge_vs_mid=edge,
+            delta=0.0005,
+            delta_cancel_usd=40.0,
+            maker_fee_rate=0.0,
+            lip_reward_day=0.0,
+            implied_vol=1.30,
+            yes_bid_size=50.0,
+            yes_ask_size=50.0,
+        )
+
+    # Good BTC surface: rv=0.95 >= 0.80, tau=3000s (outside pin zone), monotone ladder
+    surf_ok = crypto_pricer.EventVolSurface(
+        event_ticker="KXBTCD-TEST",
+        series_ticker="KXBTCD",
+        index_id="BRTI",
+        spot=50000.0,
+        tau_sec=3000.0,
+        realized_vol=0.95,
+        atm_implied_vol=1.30,
+        strike_vols={},
+        anomalies=[],
+        opportunities=[
+            _opp("T1", 49000.0, 0.82, 0.84),
+            _opp("T2", 50000.0, 0.50, 0.52),
+            _opp("T3", 51000.0, 0.18, 0.20),
+        ],
+    )
+    approved = filter_crypto_surface_with_replay_gates(surf_ok)
+    assert len(approved) == 3
+
+    # Low realized vol (< 0.80) -> completely blocked
+    surf_low_rv = crypto_pricer.EventVolSurface(
+        event_ticker="KXBTCD-TEST",
+        series_ticker="KXBTCD",
+        index_id="BRTI",
+        spot=50000.0,
+        tau_sec=3000.0,
+        realized_vol=0.65,
+        atm_implied_vol=1.10,
+        strike_vols={},
+        anomalies=[],
+        opportunities=surf_ok.opportunities,
+    )
+    assert filter_crypto_surface_with_replay_gates(surf_low_rv) == []
+
+    # Pin-risk zone (tau=900s, strike at spot -> |z|=0 <= 2.0) drops ATM T2 while keeping deep OTM/ITM
+    surf_pin = crypto_pricer.EventVolSurface(
+        event_ticker="KXBTCD-TEST",
+        series_ticker="KXBTCD",
+        index_id="BRTI",
+        spot=50000.0,
+        tau_sec=900.0,
+        realized_vol=0.95,
+        atm_implied_vol=1.30,
+        strike_vols={},
+        anomalies=[],
+        opportunities=[
+            _opp("T_FAR_LOW", 45000.0, 0.85, 0.87),
+            _opp("T_PIN_ATM", 50000.0, 0.50, 0.52),
+            _opp("T_FAR_HIGH", 55000.0, 0.16, 0.18),
+        ],
+    )
+    kept_tickers = [o.ticker for o, _, _, _ in filter_crypto_surface_with_replay_gates(surf_pin)]
+    assert "T_PIN_ATM" not in kept_tickers
+    assert "T_FAR_LOW" in kept_tickers and "T_FAR_HIGH" in kept_tickers
+
+    # Non-monotone strike inversion (T_MID=0.20 < T_HIGH=0.60 -> PAVA residual 0.20 >= 0.05) dropped
+    surf_inv = crypto_pricer.EventVolSurface(
+        event_ticker="KXBTCD-TEST",
+        series_ticker="KXBTCD",
+        index_id="BRTI",
+        spot=50000.0,
+        tau_sec=3000.0,
+        realized_vol=0.95,
+        atm_implied_vol=1.30,
+        strike_vols={},
+        anomalies=[],
+        opportunities=[
+            _opp("T1", 49000.0, 0.80, 0.82),
+            _opp("T2", 50000.0, 0.19, 0.21),
+            _opp("T3", 51000.0, 0.59, 0.61),
+        ],
+    )
+    inv_kept = [o.ticker for o, _, _, _ in filter_crypto_surface_with_replay_gates(surf_inv)]
+    assert inv_kept == ["T1"]
+
+
+def test_demo_gate_runner_order_group_fill_delta_cancel_and_safe_shutdown(tmp_path):
+    pem = _pem()
+    calls: list[tuple[str, str, dict | None]] = []
+    oid_seq = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode()) if request.content else None
+        calls.append((request.method, request.url.path, body))
+        if request.url.path.endswith("/order_groups/create"):
+            return httpx.Response(201, json={"order_group_id": "og-demo-1"})
+        if request.method == "POST" and request.url.path.endswith("/portfolio/events/orders"):
+            oid_seq["n"] += 1
+            return httpx.Response(201, json={"order": {"order_id": f"ex-{oid_seq['n']}", "status": "resting"}})
+        return httpx.Response(200, json={"orders": []})
+
+    async def scenario() -> dict:
+        sc = KalshiClient(DEMO, key_id="demo-k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = DemoGateConfig(db_path=str(tmp_path / "demo_gate.sqlite"))
+        runner = SBEDemoGateRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            await runner._init_order_group()
+            assert runner.order_group_id == "og-demo-1"
+
+            # Place 1 LIP order + 1 crypto order
+            lo1 = await runner._place_live_order(engine="lip", ticker="MKT-A", side="no", price=0.60, contracts=5)
+            lo2 = await runner._place_live_order(
+                engine="cry",
+                ticker="KXBTCD-T1",
+                side="yes",
+                price=0.75,
+                contracts=5,
+                exchange_index=2,
+                index_id="BRTI",
+                spot_at_place=50000.0,
+                delta_cancel_usd=25.0,
+                adverse_sign=-1,
+            )
+            assert lo1 is not None and lo1.client_order_id.startswith("sbe-lip-")
+            assert lo2 is not None and lo2.client_order_id.startswith("sbe-cry-")
+
+            # Adverse CF Benchmarks 5 Hz tick drops BTC by $30 -> triggers delta_cancel on lo2
+            runner.handle_feed_event(
+                sbe.CfBenchmarks5HzEvent(
+                    sid=1, seq=1, sending_ts_ms=0, request_id=None,
+                    source_ts_ms=0, received_at_ms=1000, value_usd=49970.0, index_id="BRTI", raw_data="",
+                )
+            )
+            stop = asyncio.Event()
+            worker = asyncio.create_task(runner._cancel_worker_loop(stop))
+            await asyncio.sleep(0.05)
+            stop.set()
+            await worker
+            assert lo2.client_order_id not in runner.live_orders
+            assert lo1.client_order_id in runner.live_orders
+
+            # UserOrderEvent(executed) arriving 1ms BEFORE FillEvent must still trigger logit closing offer!
+            runner.handle_main_event(
+                sbe.UserOrderEvent(
+                    sid=1, seq=2, sending_ts_ms=0, request_id=None, order_id=lo1.exchange_order_id,
+                    user_id="u1", exchange_index=0, status="executed", side="ask", outcome_side="no",
+                    yes_price=0.40, fill_count=5.0, remaining_count=0.0, initial_count=5.0,
+                    taker_fill_cost=0.0, maker_fill_cost=3.0, taker_fees=0.0, maker_fees=0.0,
+                    self_trade_prevention_type="taker_at_cross", last_update_reason="filled",
+                    created_ts_ms=0, last_updated_ts_ms=2000, expiration_ts_ms=None,
+                    subaccount=0, market_ticker="MKT-A", client_order_id=lo1.client_order_id,
+                    order_group_id="og-demo-1",
+                )
+            )
+            # Private SBE FillEvent on lo1 records fill and spawns logit closing offer
+            runner.handle_main_event(
+                sbe.FillEvent(
+                    sid=1, seq=3, sending_ts_ms=0, request_id=None, exchange_index=0,
+                    event_ts_ms=2001, yes_price=0.40, count=5.0, fee_cost=0.0, post_position=-5.0,
+                    is_taker=False, side="ask", purchased_side="no", action="buy", subaccount=0,
+                    trade_id="tr-1", order_id=lo1.exchange_order_id, market_ticker="MKT-A",
+                    client_order_id=lo1.client_order_id,
+                )
+            )
+            await asyncio.sleep(0.05)
+            assert runner.fills_received == 1
+            assert any(o.engine == "cls" and o.closing for o in runner.live_orders.values())
+
+            # Shutdown deletes ONLY our order group + cancels our orders (NEVER account-wide cancel_all!)
+            await runner.shutdown_own_orders()
+            assert len(runner.live_orders) == 0
+            return sbe_demo_status(cfg.db_path)
+        finally:
+            await ex.aclose()
+            sc.close()
+            runner.store.close()
+
+    summary = asyncio.run(scenario())
+    # Verify account-wide DELETE /portfolio/events/orders was NEVER called
+    assert not any(m == "DELETE" and p == f"{API_PREFIX}/portfolio/events/orders" for m, p, _ in calls)
+    assert any(m == "DELETE" and p.endswith("/order_groups/og-demo-1") for m, p, _ in calls)
+    assert summary["fills"]["count"] == 1
+    assert summary["orders_by_status"].get("filled", 0) == 1
+    assert summary["orders_by_status"].get("cancelled", 0) >= 2

@@ -20,7 +20,7 @@ Every logged item must state **(a) Source**, **(b) Verified Finding**, **(c) Con
 - **Single-Subaccount Keys Now Support `batch-create` & `batch-cancel` (Nov–Dec 2026 Changelog):**
   - *Finding:* Kalshi relaxed subaccount API key restrictions so keys locked to a single subaccount can execute `batch-create` and `batch-cancel` directly, with the backend inferring the subaccount context.
   - *Impact on `pmbot`:* Our `AsyncKalshiExecutor` (`src/pmbot/kalshi/async_exec.py`) already implements `batch_create_orders` and `batch_cancel_orders`. For the **SBE Demo Execution Gate** and future locked-subaccount live launch, we can fire **single-RTT `batch_cancel_orders`** on `family_contagion` and crypto `delta_cancel` waves instead of serial cancels (`1 × RTT` vs `N × RTT`).
-  - *Status:* `queued` (wire directly into SBE Demo Execution Gate).
+  - *Status:* `testing-demo` (wired into `pmbot-sbe-demo` cancel coalescing worker in `src/pmbot/sbe_demo.py`).
 - **Pyth SBE External Feed (Template 34) Available Alongside CF Benchmarks:**
   - *Finding:* Kalshi's `kalshi.predictions.sbe.v1` external feeds include both **CF Benchmarks** and **Pyth**. Our codec (`src/pmbot/kalshi/sbe.py`) already decodes template `34` (`_decode_pyth_value`), yet `sbe_shadow.py` does not currently subscribe to or consume Pyth ticks.
   - *Impact on `pmbot`:* Probe active Pyth channels on the SBE feeds socket to see whether Pyth leads/cross-validates CF Benchmarks for Engine 3 (BTC/ETH/SOL) or unlocks non-crypto underlying feeds (equities/FX/commodities) at millisecond latency.
@@ -32,7 +32,7 @@ Every logged item must state **(a) Source**, **(b) Verified Finding**, **(c) Con
 - **Execution Safety & Protocol Expansion (`CancelOrderOnPause`, FIX/SBE CoD, Margin/Perpetuals):**
   - *Finding:* Kalshi supports `CancelOrderOnPause` (`21006` in FIX), Cancel-on-Disconnect (CoD) on institutional sessions, private SBE `fills`/`orders`/`positions` streams (already decoded in `sbe.py` templates `6–9`), and a separate Margin/Perpetuals SBE protocol (`kalshi.margin.sbe.v1`).
   - *Impact on `pmbot`:* Subscribe to private SBE `fills`/`orders` in the SBE Demo Execution Gate so fill/cancel reconciliation happens in milliseconds rather than waiting for REST polls (eliminating cancel-vs-fill races). Keep Margin/Perpetuals on the radar for later phases.
-  - *Status:* `queued` (private SBE `fills`/`orders` in Demo Execution Gate).
+  - *Status:* `testing-demo` (live-verified exact SBE private channels `fill`, `user_orders`, `market_positions`, `order_group_updates` on `external-api-ws`; wired into `pmbot-sbe-demo` with 60s REST parity audit).
 
 ### 2. Academic & Quantitative Microstructure Literature
 - **Bartlett & O'Hara (Stanford / NBER, Apr 2026) — *"Adverse Selection in Prediction Markets: Evidence from Kalshi"* (41.6M trades):**
