@@ -30,6 +30,7 @@ import collections
 import contextlib
 import json
 import math
+import signal
 import sqlite3
 import time
 import uuid
@@ -38,7 +39,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from . import lp
-from .engines import crypto_pricer, rfq_pricer
+from .engines import crypto_pricer, rfq_pricer, weather_anchor
 from .kalshi import sbe
 from .kalshi.async_exec import (
     AsyncKalshiExecutor,
@@ -149,6 +150,10 @@ class DemoGateConfig:
     max_orders_per_hour: int = 240
     ws_idle_timeout_s: float = 90.0
     skip_held_markets: bool = True
+    # Engine 1 pre-entry quietness filter (competing-risks fill-timing replay)
+    max_volume_24h: float = 2000.0
+    max_day_move: float = 0.08
+    min_entry_quiet_s: float = 300.0
     # Engine 3 replay-validated gates
     crypto_assets: tuple[str, ...] = ("BTC",)
     crypto_min_rvol: float = 0.80
@@ -156,12 +161,20 @@ class DemoGateConfig:
     crypto_pin_max_abs_z: float = 2.0
     crypto_max_monotone_viol: float = 0.05
     crypto_max_quotes: int = 4
+    # Engine 4 late-day ASOS weather maker execution (736/736 = 100.0% shadow cohort)
+    weather_series: tuple[str, ...] = ("KXHIGHNY", "KXHIGHCHI", "KXHIGHMIA", "KXHIGHAUS")
+    weather_max_remaining_hours: float = 6.0
+    weather_min_ev: float = 0.01
+    weather_min_bid: float = 0.80
+    weather_max_bid: float = 0.98
+    weather_max_quotes: int = 4
     # Engine 2 RFQ winner's-curse shading
     rfq_wc_per_extra_leg: float = 0.005
     rfq_max_live_quotes_per_hour: int = 20
     # Loop intervals
     lp_refresh_s: float = 120.0
     crypto_refresh_s: float = 60.0
+    weather_refresh_s: float = 300.0
     reconcile_s: float = 60.0
     lease_check_s: float = 60.0
     fee_guard_s: float = 21600.0
@@ -552,6 +565,76 @@ def filter_crypto_surface_with_replay_gates(
     return approved
 
 
+def is_market_quiet_for_entry(
+    market: dict[str, Any],
+    *,
+    max_volume_24h: float = 2000.0,
+    max_day_move: float = 0.08,
+    last_trade_ts: float | None = None,
+    now_ts: float | None = None,
+    min_quiet_s: float = 300.0,
+) -> bool:
+    """Competing-risks pre-entry quietness guard for Engine 1 opening quotes.
+
+    Rejects markets with heavy 24h turnover, large intraday repricing, or a recent
+    WebSocket trade within `min_quiet_s` (mitigating toxic fast `<30m` fills).
+    """
+    vol_raw = market.get("volume_24h_fp") if market.get("volume_24h_fp") is not None else market.get("volume_24h")
+    if vol_raw is not None:
+        if count(vol_raw) > max_volume_24h:
+            return False
+    yb = dollars(market.get("yes_bid_dollars"))
+    ya = dollars(market.get("yes_ask_dollars"))
+    prev_px = dollars(market.get("previous_price_dollars"))
+    if prev_px <= 0.0:
+        prev_px = dollars(market.get("previous_yes_bid_dollars"))
+    if 0.0 < yb < ya < 1.0 and 0.0 < prev_px < 1.0:
+        mid = 0.5 * (yb + ya)
+        if abs(mid - prev_px) > max_day_move + 1e-9:
+            return False
+    if last_trade_ts is not None and min_quiet_s > 0.0:
+        now = time.time() if now_ts is None else now_ts
+        if (now - last_trade_ts) < min_quiet_s:
+            return False
+    return True
+
+
+def select_weather_execution_candidates(
+    reports: Sequence[weather_anchor.WeatherEventReport],
+    *,
+    max_remaining_hours: float = 6.0,
+    min_ev: float = 0.01,
+    min_bid: float = 0.80,
+    max_bid: float = 0.98,
+) -> list[tuple[weather_anchor.WeatherSignal, str, float, float]]:
+    """Select late-day Engine 4 ASOS favorite_maker orders (hard bounds first, then EV)."""
+    ranked: list[tuple[int, float, weather_anchor.WeatherSignal, str, float]] = []
+    for rep in reports:
+        if rep.remaining_hours <= 0.0 or rep.remaining_hours > max_remaining_hours:
+            continue
+        for sig in rep.signals:
+            side = sig.favorite_side
+            bid = sig.favorite_maker_bid
+            if side not in ("yes", "no") or bid is None:
+                continue
+            price = round(float(bid), 4)
+            if price < min_bid or price > max_bid:
+                continue
+            if sig.favorite_ev_per_contract < min_ev:
+                continue
+            # Ensure post-only (never cross opposing best ask)
+            if side == "yes" and sig.market_ask > 0.0 and price >= sig.market_ask - 1e-9:
+                price = round(sig.market_ask - 0.01, 4)
+            elif side == "no" and sig.market_bid > 0.0 and price >= (1.0 - sig.market_bid) - 1e-9:
+                price = round(1.0 - sig.market_bid - 0.01, 4)
+            if price < min_bid or price > max_bid:
+                continue
+            priority = 2 if sig.hard_bound_state in ("dead", "locked") else 1
+            ranked.append((priority, sig.favorite_ev_per_contract, sig, side, price))
+    ranked.sort(key=lambda x: (-x[0], -x[1]))
+    return [(sig, side, price, ev) for _, ev, sig, side, price in ranked]
+
+
 @dataclass(slots=True)
 class _LiveOrder:
     client_order_id: str
@@ -640,6 +723,7 @@ class SBEDemoGateRunner:
         self._shard_balances: dict[int, float] = {}
         self._rfq_timestamps: collections.deque[float] = collections.deque()
         self._last_fill_sync_ts: float = 0.0
+        self._last_trade_ts: dict[str, float] = {}
         self._main_ws: KalshiSBEStream | None = None
         self._feeds_ws: KalshiSBEStream | None = None
 
@@ -652,6 +736,8 @@ class SBEDemoGateRunner:
         self.leases_renewed = 0
         self.rfq_evaluated = 0
         self.rfq_submitted = 0
+        self.weather_signals_evaluated = 0
+        self.weather_orders_placed = 0
         self.last_drift = 0
         self._place_rtts: collections.deque[float] = collections.deque(maxlen=256)
         self._cancel_rtts: collections.deque[float] = collections.deque(maxlen=256)
@@ -912,6 +998,14 @@ class SBEDemoGateRunner:
                 spread = ya - yb
                 if spread > 0.20:
                     continue
+                if not is_market_quiet_for_entry(
+                    m,
+                    max_volume_24h=self.cfg.max_volume_24h,
+                    max_day_move=self.cfg.max_day_move,
+                    last_trade_ts=self._last_trade_ts.get(ticker),
+                    min_quiet_s=self.cfg.min_entry_quiet_s,
+                ):
+                    continue
                 picked = pick_engine1_side_with_optimism_tax(
                     yb,
                     ya,
@@ -1053,6 +1147,73 @@ class SBEDemoGateRunner:
                 self.store.commit()
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.crypto_refresh_s)
+
+    async def _weather_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
+        """Engine 4 late-day ASOS weather maker execution on Kalshi Demo (shard 0)."""
+        while not stop_event.is_set():
+            try:
+                if not self._fee_guard_ok:
+                    self.store.log_event("weather_paused_fee_guard", {"violations": len(self._fee_violations)})
+                    self.store.commit()
+                else:
+                    reports = await asyncio.to_thread(
+                        weather_anchor.scan_live_weather,
+                        self.client,
+                        series_tickers=self.cfg.weather_series,
+                        include_lip=False,
+                    )
+                    cands = select_weather_execution_candidates(
+                        reports,
+                        max_remaining_hours=self.cfg.weather_max_remaining_hours,
+                        min_ev=self.cfg.weather_min_ev,
+                        min_bid=self.cfg.weather_min_bid,
+                        max_bid=self.cfg.weather_max_bid,
+                    )
+                    self.weather_signals_evaluated += len(cands)
+                    shard0_bal = self._shard_balances.get(0, 0.0)
+                    resting_risk = sum(o.price * o.remaining for o in self.live_orders.values() if not o.closing)
+                    inv_cost = self._total_open_inventory_cost()
+                    cash_headroom = max(0.0, shard0_bal - resting_risk - self.cfg.min_free_cash_usd)
+                    budget_headroom = max(0.0, self.cfg.bankroll_usd - (resting_risk + inv_cost))
+                    deployable = min(cash_headroom, budget_headroom)
+                    active_wth = [o for o in self.live_orders.values() if o.engine == "wth" and not o.closing]
+                    held_tickers = {o.ticker for o in self.live_orders.values()}
+                    if self.cfg.skip_held_markets:
+                        held_tickers |= {t for t, qty in self.net_positions.items() if abs(qty) >= 0.5}
+                    spent = 0.0
+                    new_tickers: list[str] = []
+                    for sig, side, price, ev in cands:
+                        if len(active_wth) >= self.cfg.weather_max_quotes:
+                            break
+                        if sig.ticker in held_tickers:
+                            continue
+                        qty = float(min(self.cfg.contracts_per_side, int(self.cfg.max_quote_usd / max(price, 0.01))))
+                        if qty < self.cfg.min_contracts or (spent + price * qty) > deployable:
+                            continue
+                        lo = await self._place_live_order(
+                            engine="wth",
+                            ticker=sig.ticker,
+                            side=side,
+                            price=price,
+                            contracts=qty,
+                            closing=False,
+                            exchange_index=0,
+                        )
+                        if lo is not None:
+                            active_wth.append(lo)
+                            held_tickers.add(sig.ticker)
+                            spent += price * qty
+                            self.weather_orders_placed += 1
+                            if sig.ticker not in self._subscribed_tickers:
+                                new_tickers.append(sig.ticker)
+                    if new_tickers and main_ws.connected:
+                        await main_ws.subscribe(["orderbook_delta", "trade"], market_tickers=new_tickers)
+                        self._subscribed_tickers.update(new_tickers)
+            except Exception as exc:
+                self.store.log_event("weather_loop_error", repr(exc))
+                self.store.commit()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.weather_refresh_s)
 
     async def _lease_renew_loop(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
@@ -1316,10 +1477,17 @@ class SBEDemoGateRunner:
                 await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.fee_guard_s)
 
     def handle_main_event(self, item: sbe.SBEEvent | ControlMessage) -> None:
+        now_ts = time.time()
         if isinstance(item, ControlMessage):
+            if item.type in ("error", "unsubscribed"):
+                self.store.log_event(
+                    f"main_ws_{item.type}",
+                    {"sid": item.sid, "id": item.id, "msg": item.msg},
+                    ts=now_ts,
+                )
+                self.store.commit()
             return
         self.events_total += 1
-        now_ts = time.time()
 
         if isinstance(item, sbe.OrderbookDelta):
             book = self.books.get(item.market_ticker)
@@ -1330,6 +1498,7 @@ class SBEDemoGateRunner:
                         self._enqueue_cancel(act.client_order_id, act.reason)
 
         elif isinstance(item, sbe.TradeEvent):
+            self._last_trade_ts[item.market_ticker] = now_ts
             book = self.books.get(item.market_ticker)
             if book is not None:
                 actions = self.shield.on_trade(item, book, now=now_ts)
@@ -1411,14 +1580,6 @@ class SBEDemoGateRunner:
 
         elif isinstance(item, sbe.RfqCreatedEvent):
             self.rfq_evaluated += 1
-
-        elif isinstance(item, ControlMessage) and item.type in ("error", "unsubscribed"):
-            self.store.log_event(
-                f"main_ws_{item.type}",
-                {"sid": item.sid, "id": item.id, "msg": item.msg},
-                ts=now_ts,
-            )
-            self.store.commit()
 
     def handle_feed_event(self, item: sbe.SBEEvent | ControlMessage) -> None:
         if isinstance(item, ControlMessage):
@@ -1511,6 +1672,8 @@ class SBEDemoGateRunner:
             "open_inventory_usd": round(self._total_open_inventory_cost(), 2),
             "leases_renewed": self.leases_renewed,
             "rfqs_seen": self.rfq_evaluated,
+            "weather_signals": self.weather_signals_evaluated,
+            "weather_placed": self.weather_orders_placed,
             "main_idle_reconnects": self._main_ws.idle_reconnects if self._main_ws else 0,
             "feeds_idle_reconnects": self._feeds_ws.idle_reconnects if self._feeds_ws else 0,
             "main_unsolicited_resubs": self._main_ws.unsolicited_resubscribes if self._main_ws else 0,
@@ -1566,12 +1729,26 @@ class SBEDemoGateRunner:
         self._main_ws = main_ws
         self._feeds_ws = feeds_ws
 
+        loop = asyncio.get_running_loop()
+        installed_sigs: list[signal.Signals] = []
+
+        def _request_graceful_stop() -> None:
+            if not stop_event.is_set():
+                stop_event.set()
+                asyncio.create_task(main_ws.close())
+                asyncio.create_task(feeds_ws.close())
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, _request_graceful_stop)
+                installed_sigs.append(sig)
+            except (NotImplementedError, RuntimeError):
+                pass
+
         async def _timer() -> None:
             if self.cfg.duration_s is not None:
                 await asyncio.sleep(self.cfg.duration_s)
-                stop_event.set()
-                await main_ws.close()
-                await feeds_ws.close()
+                _request_graceful_stop()
 
         tasks = [
             asyncio.create_task(self._run_main_stream(main_ws, stop_event)),
@@ -1580,6 +1757,7 @@ class SBEDemoGateRunner:
             asyncio.create_task(self._fee_guard_loop(stop_event)),
             asyncio.create_task(self._lp_refresh_loop(main_ws, stop_event)),
             asyncio.create_task(self._crypto_loop(main_ws, stop_event)),
+            asyncio.create_task(self._weather_loop(main_ws, stop_event)),
             asyncio.create_task(self._lease_renew_loop(stop_event)),
             asyncio.create_task(self._reconcile_loop(stop_event)),
             asyncio.create_task(self._heartbeat_loop(stop_event)),
@@ -1591,6 +1769,9 @@ class SBEDemoGateRunner:
             await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             stop_event.set()
+            for sig in installed_sigs:
+                with contextlib.suppress(Exception):
+                    loop.remove_signal_handler(sig)
             await self.shutdown_own_orders()
             hb = self.heartbeat_dict()
             print(json.dumps({"sbe_demo_shutdown": hb}), flush=True)

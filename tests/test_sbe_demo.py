@@ -8,7 +8,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from pmbot.engines import crypto_pricer, rfq_pricer
+from pmbot.engines import crypto_pricer, rfq_pricer, weather_anchor
 from pmbot.kalshi import sbe
 from pmbot.kalshi.async_exec import AsyncKalshiExecutor, DEMO, PROD
 from pmbot.kalshi.client import API_PREFIX, KalshiClient
@@ -18,8 +18,10 @@ from pmbot.sbe_demo import (
     SBEDemoGateRunner,
     compute_logit_closing_offer,
     filter_crypto_surface_with_replay_gates,
+    is_market_quiet_for_entry,
     pick_engine1_side_with_optimism_tax,
     sbe_demo_status,
+    select_weather_execution_candidates,
     shade_rfq_for_winners_curse,
 )
 
@@ -493,4 +495,81 @@ def test_demo_gate_unwind_open_inventory_places_post_only_logit_closing_offers(t
             runner.store.close()
 
     asyncio.run(run())
+
+
+def test_pre_entry_quietness_filter_and_weather_execution_selector():
+    # Quiet market passes
+    quiet_mkt = {
+        "volume_24h_fp": "450.00",
+        "yes_bid_dollars": "0.3400",
+        "yes_ask_dollars": "0.3600",
+        "previous_price_dollars": "0.3300",
+    }
+    assert is_market_quiet_for_entry(quiet_mkt, last_trade_ts=1000.0, now_ts=1500.0, min_quiet_s=300.0) is True
+    # Recent WS trade within 300s -> blocked
+    assert is_market_quiet_for_entry(quiet_mkt, last_trade_ts=1350.0, now_ts=1500.0, min_quiet_s=300.0) is False
+    # Heavy 24h turnover -> blocked
+    noisy_vol = dict(quiet_mkt, volume_24h_fp="2500.00")
+    assert is_market_quiet_for_entry(noisy_vol) is False
+    # Large intraday move (> 8c) -> blocked
+    moved = dict(quiet_mkt, previous_price_dollars="0.2000")
+    assert is_market_quiet_for_entry(moved) is False
+
+    import datetime as dt
+
+    def _wsig(ticker: str, state: str, side: str, bid: float, ev: float, yb: float = 0.01, ya: float = 0.03):
+        return weather_anchor.WeatherSignal(
+            ticker=ticker,
+            event_ticker="KXHIGHNY-26DEC11",
+            series_ticker="KXHIGHNY",
+            icao="KNYC",
+            strike_type="less",
+            floor_strike=None,
+            cap_strike=47.0,
+            fair_prob=0.0 if side == "no" else 0.99,
+            market_bid=yb,
+            market_ask=ya,
+            edge_vs_mid=-0.02,
+            hard_bound_state=state,  # type: ignore[arg-type]
+            is_stale_quote=True,
+            favorite_side=side,  # type: ignore[arg-type]
+            favorite_maker_bid=bid,
+            favorite_ev_per_contract=ev,
+            lip_reward_day=0.0,
+        )
+
+    rep_late = weather_anchor.WeatherEventReport(
+        event_ticker="KXHIGHNY-26DEC11",
+        series_ticker="KXHIGHNY",
+        icao="KNYC",
+        target_date=dt.date(2026, 12, 11),
+        observed_max_f=50.0,
+        observed_min_f=38.0,
+        forecast_rem_max_f=49.0,
+        forecast_rem_min_f=42.0,
+        remaining_hours=2.5,
+        sigma_f=1.2,
+        signals=[
+            _wsig("WTH-OPEN", "open", "no", 0.90, 0.030),
+            _wsig("WTH-DEAD", "dead", "no", 0.98, 0.020),
+            _wsig("WTH-LOWEV", "dead", "no", 0.98, 0.003),
+        ],
+    )
+    rep_early = weather_anchor.WeatherEventReport(
+        event_ticker="KXHIGHNY-26DEC12",
+        series_ticker="KXHIGHNY",
+        icao="KNYC",
+        target_date=dt.date(2026, 12, 12),
+        observed_max_f=None,
+        observed_min_f=None,
+        forecast_rem_max_f=50.0,
+        forecast_rem_min_f=38.0,
+        remaining_hours=24.0,
+        sigma_f=2.5,
+        signals=[_wsig("WTH-TOMORROW", "open", "no", 0.95, 0.040)],
+    )
+    selected = select_weather_execution_candidates([rep_early, rep_late])
+    # Early-day tomorrow market and low-EV signal excluded; hard-bound DEAD ranked ahead of OPEN
+    assert [s.ticker for s, _, _, _ in selected] == ["WTH-DEAD", "WTH-OPEN"]
+    assert selected[0][1:] == ("no", 0.98, 0.020)
 
