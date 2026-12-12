@@ -152,3 +152,26 @@ Every logged item must state **(a) Source**, **(b) Verified Finding**, **(c) Con
 ### 4. Cross-Venue Maker-Fee & Market Structure Check
 - **Kalshi vs Polymarket / ForecastEx fee landscape:** Verified Kalshi retains `0%` maker fees across standard/crypto/weather series while applying `quadratic_with_maker_fees` to select high-volume macro/sports series (CPI/GDP/Fed/NFL/NBA). Confirms our fail-closed `/series/fee_changes` + `/series/{ticker}` guard (`check_maker_fee_guard`) in `async_exec.py` and `sbe_demo.py` is the exact right defense against silent fee-schedule flips. **Status:** `validated`.
 
+---
+
+## 2026-12-12 (Day 5 — Kalshi `market_inactive` & Unaccepted-RFQ Token Costs, CFTC Incentive Oversight, & Empirical Dec 11 ECMWF+GEFS Calibration Audit)
+
+### 1. Kalshi API & Execution Mechanics (`market_inactive`, RFQ Token Costs, Margin SBE)
+- **Standardized `market_inactive` declines & unaccepted-RFQ rate-limit penalties:** Kalshi API updates standardize inactive-market rejections under `market_inactive` (alongside legacy `market_closed`), introduce FIX RFQ batch tagging (`RFQBatchId` Tag `21040`, `ShardFactor` 1–100), and penalize accounts that spam unaccepted RFQs via dynamic rate-limit token costs. Kalshi also offers `kalshi.margin.sbe.v1` for margin/perps alongside `kalshi.predictions.sbe.v1`.
+  - **Action (`validated` & `implemented`):** Our closed-market guard in `src/pmbot/sbe_demo.py` (`status not in ("active", "open")`) already filters both `closed` and `inactive` markets cleanly, and our phased Day-1 live config (`src/pmbot/sbe_live.py`, `enable_rfq=False`) keeps RFQ quoting disabled until real counterparty acceptance rates are measured without burning write-rate tokens.
+
+### 2. Prediction-Market Ecosystem & CFTC Oversight
+- **CFTC incentive scrutiny & retail brokerage distribution:** In August 2026, CFTC's Division of Market Oversight warned DCMs against aggressive tiered volume incentives (wash-trading risk) and tightened Rule 40.11 event-contract guardrails, while Kalshi + brokerage integrations (Robinhood, ForecastEx) continue funneling heavy retail flow into CFTC-regulated event contracts.
+  - **Relevance (`validated`):** Heavy retail order flow on Kalshi sustains the Bartlett–O'Hara YES-longshot optimism tax that makes our NO-side LIP (`+19.44%` MTM on aged NO fills) and late-day ASOS Weather (`808/808` = `100.0%`) edges structural rather than transient.
+
+### 3. Academic Literature & Practitioner Weather Ensemble Calibration (Empirically Verified on Dec 11!)
+- **Latent-belief HJB binary market making & weather calibration (arXiv 2026; `kalshi-weather-bot` builders):** Recent 2026 stochastic-control literature models binary inventory + settlement risk in latent belief / logit space (matching our Feil–Nendel logit closing offers), while both empirical Kalshi weather studies and open-source builders warn that **raw uncalibrated NWP ensembles suffer per-station grid-box vs ASOS bias and under-dispersion** — requiring per-station empirical bias + spread inflation before competing with market prices early in the day.
+- **Empirical Dec 11 Calibration Audit (`n = 72` settled Kalshi `KXHIGH*` brackets, pre-15:00 UTC early-day forecasts from `sbe_weather_ensembles`):**
+  - `ecmwf_ifs025` (51 members): Brier `0.2209` | `>=90%` stated conf: `41/51` (`80.4%`)
+  - `gfs025` (31 members): Brier `0.2231` | `>=90%` stated conf: `40/49` (`81.6%`)
+  - **`consensus_82` (ECMWF+GEFS combined):** Brier **`0.2060`** (beats BOTH single models!) | `>=90%` conf: `41/49` (`83.7%`)
+  - **`both_agree_90` (strict dual-model agreement):** `>=90%` conf: `36/42` (**`85.7%`** — still ~10 pts overconfident vs `90–95¢` bids!)
+  - Contrast with **ASOS-anchored late-day Engine 4 (`remaining_hours <= 6h`)**: **`808/808` (`100.0%`, `+2.39%` ROI)** Dec 3–11 + our first live Demo fill (`KXHIGHCHI-26DEC11-T41 no@0.95 ×2`) settled **`NO` (`+5.26%` win)**!
+  - **Action (`implemented`):** Built `StationCalibration`, `calibrate_station_ensemble()`, and `fit_station_calibration()` in `src/pmbot/engines/weather_anchor.py` (unit-tested in `tests/test_sbe_live.py`) and locked live Engine 4 execution strictly to late-day ASOS (`<= 6h`) until 14+ days of multi-model history per station accrue to calibrate early-day forecasts.
+
+

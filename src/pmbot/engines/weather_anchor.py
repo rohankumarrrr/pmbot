@@ -1041,3 +1041,69 @@ def ensemble_bracket_prob(
             raise ValueError(f"unsupported strike_type: {strike_type!r}")
         total += p
     return max(0.0, min(1.0, total / len(members_f)))
+
+
+@dataclass(frozen=True, slots=True)
+class StationCalibration:
+    """Empirical per-station bias and ensemble spread inflation fit vs NWS CLI actuals."""
+
+    icao: str
+    samples: int
+    bias_f: float
+    spread_scale: float
+    mae_f: float
+
+
+def calibrate_station_ensemble(
+    members_f: Sequence[float],
+    *,
+    bias_f: float = 0.0,
+    spread_scale: float = 1.0,
+) -> tuple[float, ...]:
+    """Debias and inflate/deflate an NWP ensemble around its mean for a specific station."""
+    if not members_f:
+        return ()
+    vals = [float(x) for x in members_f]
+    mean_v = sum(vals) / len(vals)
+    scale = max(0.25, float(spread_scale))
+    adj_mean = mean_v - float(bias_f)
+    return tuple(round(adj_mean + scale * (x - mean_v), 3) for x in vals)
+
+
+def fit_station_calibration(
+    icao: str,
+    observations: Sequence[tuple[float, Sequence[float]]],
+    *,
+    min_spread_scale: float = 1.0,
+    max_spread_scale: float = 3.0,
+) -> StationCalibration:
+    """Fit additive station bias (`mean(ens_mean - actual)`) and spread inflation from `(actual_f, members_f)` pairs."""
+    if not observations:
+        return StationCalibration(icao=icao, samples=0, bias_f=0.0, spread_scale=1.0, mae_f=0.0)
+    errors: list[float] = []
+    ens_vars: list[float] = []
+    for actual_f, members in observations:
+        if not members:
+            continue
+        vals = [float(m) for m in members]
+        mu = sum(vals) / len(vals)
+        errors.append(mu - float(actual_f))
+        if len(vals) > 1:
+            ens_vars.append(sum((v - mu) ** 2 for v in vals) / (len(vals) - 1))
+    if not errors:
+        return StationCalibration(icao=icao, samples=0, bias_f=0.0, spread_scale=1.0, mae_f=0.0)
+    n = len(errors)
+    bias = sum(errors) / n
+    residuals = [e - bias for e in errors]
+    mae = sum(abs(e) for e in errors) / n
+    res_var = sum(r * r for r in residuals) / max(1, n - 1) if n > 1 else (residuals[0] ** 2)
+    mean_ens_var = (sum(ens_vars) / len(ens_vars)) if ens_vars else 0.0
+    raw_scale = math.sqrt(res_var / mean_ens_var) if mean_ens_var > 1e-6 else 1.0
+    spread_scale = max(min_spread_scale, min(max_spread_scale, raw_scale))
+    return StationCalibration(
+        icao=icao,
+        samples=n,
+        bias_f=round(bias, 3),
+        spread_scale=round(spread_scale, 3),
+        mae_f=round(mae, 3),
+    )

@@ -156,3 +156,54 @@ def test_sbe_live_runner_per_shard_order_groups_and_halt_wipe(tmp_path):
             await runner.aclose()
 
     asyncio.run(scenario())
+
+
+def test_sbe_live_execution_runner_blocks_orders_when_halted_and_calibrates_weather(tmp_path):
+    from pmbot.engines.weather_anchor import calibrate_station_ensemble, fit_station_calibration
+
+    # Weather station bias (+2.0F warm model bias) + underdispersed spread calibration
+    obs = [
+        (50.0, [51.5, 52.0, 52.5]),
+        (55.0, [54.5, 55.0, 55.5]),
+        (48.0, [51.5, 52.0, 52.5]),
+        (52.0, [54.5, 55.0, 55.5]),
+    ]
+    cal = fit_station_calibration("KNYC", obs)
+    assert cal.samples == 4
+    assert cal.bias_f == pytest.approx(2.25, abs=0.01)
+    assert cal.spread_scale > 1.5
+    calibrated = calibrate_station_ensemble([51.5, 52.0, 52.5], bias_f=cal.bias_f, spread_scale=cal.spread_scale)
+    assert sum(calibrated) / len(calibrated) == pytest.approx(52.0 - cal.bias_f, abs=0.01)
+    assert (max(calibrated) - min(calibrated)) > (52.5 - 51.5)
+
+    # Halted SBELiveRunner refuses opening orders on its inner execution runner
+    pem = _pem()
+    placed: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/portfolio/events/orders"):
+            placed.append(json.loads(request.content.decode()))
+            return httpx.Response(201, json={"order": {"order_id": "ex-1", "status": "resting"}})
+        return httpx.Response(200, json={"orders": []})
+
+    async def run() -> None:
+        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "halt_block.sqlite"), bankroll_usd=500.0)
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            live.risk.halt("test_drawdown_halt")
+            inner = live.build_execution_runner()
+            assert inner.cfg.client_prefix == "sbel-"
+            # Opening order is refused while halted
+            res_open = await inner._place_live_order(engine="lip", ticker="MKT-X", side="no", price=0.60, contracts=5, closing=False)
+            assert res_open is None
+            assert placed == []
+            # Closing unwind order is still permitted
+            res_close = await inner._place_live_order(engine="cls", ticker="MKT-X", side="yes", price=0.40, contracts=5, closing=True)
+            assert res_close is not None and res_close.client_order_id.startswith("sbel-cls-")
+            assert len(placed) == 1
+        finally:
+            await live.aclose()
+
+    asyncio.run(run())

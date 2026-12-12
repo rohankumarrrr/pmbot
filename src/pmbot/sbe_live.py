@@ -472,6 +472,68 @@ class SBELiveRunner:
         self.client.close()
         self.risk.close()
 
+    def build_execution_runner(self) -> SBEDemoGateRunner:
+        """Build the underlying multi-engine SBE runner bound to `LiveRiskGuard` and `sbel-` prefix."""
+        dcfg = DemoGateConfig(
+            db_path=self.cfg.db_path,
+            key_dir=self.cfg.key_dir,
+            bankroll_usd=round(self.cfg.bankroll_usd * self.cfg.capital_fraction, 2),
+            min_free_cash_usd=self.cfg.min_free_cash_usd,
+            max_quote_usd=self.cfg.max_quote_usd,
+            max_lp_quotes=self.cfg.max_lp_quotes,
+            max_closing_offers=self.cfg.max_closing_offers,
+            contracts_per_side=self.cfg.contracts_per_side,
+            min_contracts=self.cfg.min_contracts,
+            prefer_no_side=self.cfg.prefer_no_side,
+            yes_yield_multiplier=self.cfg.yes_yield_multiplier,
+            max_volume_24h=self.cfg.max_volume_24h,
+            max_day_move=self.cfg.max_day_move,
+            min_entry_quiet_s=self.cfg.min_entry_quiet_s,
+            order_group_contracts_limit=self.cfg.shard0_group_contracts_limit,
+            crypto_assets=self.cfg.crypto_assets,
+            crypto_min_rvol=self.cfg.crypto_min_rvol,
+            crypto_pin_max_tau_s=self.cfg.crypto_pin_max_tau_s,
+            crypto_pin_max_abs_z=self.cfg.crypto_pin_max_abs_z,
+            crypto_max_monotone_viol=self.cfg.crypto_max_monotone_viol,
+            crypto_max_quotes=self.cfg.crypto_max_quotes,
+            weather_series=self.cfg.weather_series,
+            weather_max_remaining_hours=self.cfg.weather_max_remaining_hours,
+            weather_min_ev=self.cfg.weather_min_ev,
+            weather_min_bid=self.cfg.weather_min_bid,
+            weather_max_bid=self.cfg.weather_max_bid,
+            weather_max_quotes=self.cfg.weather_max_quotes,
+            duration_s=self.cfg.duration_s,
+            client_prefix=SBE_LIVE_CLIENT_PREFIX,
+            enable_lip=self.cfg.enable_lip,
+            enable_crypto=self.cfg.enable_crypto,
+            enable_weather=self.cfg.enable_weather,
+            watched_zero_fee_series=self.cfg.watched_zero_fee_series,
+        )
+        return SBEDemoGateRunner(
+            dcfg,
+            sync_client=self.client,
+            executor=self.executor,
+            allow_prod=(self.cfg.env == "prod"),
+            risk_guard=self.risk,
+            shard_order_groups=self.shard_order_groups,
+        )
+
+    async def run(self) -> dict[str, Any]:
+        """Run the full Gate 2 multi-engine SBE execution loop with durable risk circuit breakers."""
+        if self.risk.halted_reason:
+            await self.aclose()
+            return {"halted_reason": self.risk.halted_reason, "started": False}
+        await self.init_shard_order_groups()
+        inner = self.build_execution_runner()
+        try:
+            hb = await inner.run()
+            hb["env"] = self.cfg.env
+            hb["halted_reason"] = self.risk.halted_reason
+            hb["peak_equity_usd"] = self.risk.peak_equity_usd
+            return hb
+        finally:
+            self.risk.close()
+
 
 def sbe_live_status(db_path: str | Path = DEFAULT_LIVE_DB) -> dict[str, Any]:
     path = Path(db_path)

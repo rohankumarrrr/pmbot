@@ -195,6 +195,25 @@ def cmd_sbe_demo_status(args, cfg) -> None:
     print(json.dumps(sbe_demo_status(args.db), indent=2))
 
 
+def cmd_sbe_live(args, cfg) -> None:
+    import asyncio
+    from .sbe_live import LiveSBEConfig, SBELiveRunner
+
+    lcfg = LiveSBEConfig(
+        env=args.env,
+        confirm_live=args.i_understand_real_money,
+        db_path=args.db,
+        key_dir=args.key_dir,
+        bankroll_usd=args.bankroll,
+        enable_lip=not args.no_lip,
+        enable_crypto=not args.no_crypto,
+        enable_weather=not args.no_weather,
+        duration_s=args.seconds if args.seconds > 0 else None,
+    )
+    hb = asyncio.run(SBELiveRunner(lcfg).run())
+    print(json.dumps(hb, indent=2))
+
+
 def cmd_sbe_live_preflight(args, cfg) -> None:
     import asyncio
     from .sbe_live import LiveSBEConfig, SBELiveRunner
@@ -310,6 +329,17 @@ def main() -> None:
     sds = sub.add_parser("sbe-demo-status", help="summarize the SBE Demo Execution Gate database")
     sds.add_argument("--db", default="data/sbe_demo.sqlite")
     sds.set_defaults(fn=cmd_sbe_demo_status)
+    sl = sub.add_parser("sbe-live", help="run the Gate 2 SBE multi-engine live runner (requires --i-understand-real-money for prod)")
+    sl.add_argument("--env", choices=["demo", "prod"], default="demo")
+    sl.add_argument("--i-understand-real-money", action="store_true")
+    sl.add_argument("--db", default="data/sbe_live.sqlite")
+    sl.add_argument("--key-dir", default="~/.config/pmbot/demo")
+    sl.add_argument("--bankroll", type=float, default=500.0)
+    sl.add_argument("--no-lip", action="store_true")
+    sl.add_argument("--no-crypto", action="store_true")
+    sl.add_argument("--no-weather", action="store_true")
+    sl.add_argument("--seconds", type=float, default=0.0, help="run for N seconds then cleanly cancel own orders; 0 = forever")
+    sl.set_defaults(fn=cmd_sbe_live)
     slp = sub.add_parser("sbe-live-preflight", help="run non-trading Gate 2 preflight check (risk state, fee guard, shard balances)")
     slp.add_argument("--env", choices=["demo", "prod"], default="demo")
     slp.add_argument("--i-understand-real-money", action="store_true")

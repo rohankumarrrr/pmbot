@@ -180,6 +180,10 @@ class DemoGateConfig:
     fee_guard_s: float = 21600.0
     heartbeat_s: float = 60.0
     duration_s: float | None = None
+    client_prefix: str = SBE_CLIENT_PREFIX
+    enable_lip: bool = True
+    enable_crypto: bool = True
+    enable_weather: bool = True
     watched_zero_fee_series: tuple[str, ...] = (
         "KXBTCD",
         "KXBTC",
@@ -684,8 +688,14 @@ class SBEDemoGateRunner:
         sync_client: KalshiClient | None = None,
         executor: AsyncKalshiExecutor | None = None,
         store: DemoGateStore | None = None,
+        allow_prod: bool = False,
+        risk_guard: Any | None = None,
+        shard_order_groups: dict[int, str] | None = None,
     ) -> None:
         self.cfg = cfg
+        self._allow_prod = bool(allow_prod)
+        self.risk_guard = risk_guard
+        self._shard_order_groups: dict[int, str] = dict(shard_order_groups or {})
         if sync_client is None or executor is None:
             sc, ex = load_demo_clients(cfg.key_dir, max_orders_per_hour=cfg.max_orders_per_hour)
             self.client = sync_client or sc
@@ -693,7 +703,7 @@ class SBEDemoGateRunner:
         else:
             self.client = sync_client
             self.executor = executor
-        if "demo" not in self.client.base_url or "demo" not in self.executor.base_url:
+        if not self._allow_prod and ("demo" not in self.client.base_url or "demo" not in self.executor.base_url):
             raise ValueError("SBEDemoGateRunner refuses to run on non-DEMO endpoints")
 
         self.store = store or DemoGateStore(cfg.db_path)
@@ -760,14 +770,19 @@ class SBEDemoGateRunner:
                 self.open_inventory_cost[ticker] = self.open_inventory_cost.get(ticker, 0.0) * (abs(nxt) / abs(prev))
 
     def _new_coid(self, engine: str) -> str:
-        return f"{SBE_CLIENT_PREFIX}{engine}-{uuid.uuid4().hex[:12]}"
+        return f"{self.cfg.client_prefix}{engine}-{uuid.uuid4().hex[:12]}"
 
     async def _init_order_group(self) -> None:
+        if self._shard_order_groups:
+            self.order_group_id = self._shard_order_groups.get(0) or next(iter(self._shard_order_groups.values()))
+            self.executor.order_group_id = self.order_group_id
+            return
         try:
             resp = await self.executor.create_order_group(self.cfg.order_group_contracts_limit)
             gid = resp.get("order_group_id") or resp.get("id")
             if gid:
                 self.order_group_id = str(gid)
+                self._shard_order_groups[0] = self.order_group_id
                 self.executor.order_group_id = self.order_group_id
                 self.store.log_event(
                     "order_group_created",
@@ -823,9 +838,12 @@ class SBEDemoGateRunner:
         delta_cancel_usd: float = math.inf,
         adverse_sign: int = 1,
     ) -> _LiveOrder | None:
+        if not closing and self.risk_guard is not None and self.risk_guard.halted_reason:
+            return None
         coid = self._new_coid(engine)
         now_ts = time.time()
         exp_ts = int(now_ts + self.cfg.order_lease_s)
+        og_id = self._shard_order_groups.get(exchange_index, self.order_group_id)
         req = OrderRequest.from_outcome_side(
             ticker=ticker,
             outcome_side=side,  # type: ignore[arg-type]
@@ -834,7 +852,7 @@ class SBEDemoGateRunner:
             client_order_id=coid,
             post_only=True,
             expiration_ts=exp_ts,
-            order_group_id=self.order_group_id,
+            order_group_id=og_id,
             exchange_index=exchange_index if exchange_index != 0 else None,
         )
         t0 = time.perf_counter()
@@ -1256,7 +1274,7 @@ class SBEDemoGateRunner:
         listing = [
             o
             for o in self.client.orders(status="resting")
-            if (o.get("client_order_id") or "").startswith(SBE_CLIENT_PREFIX)
+            if (o.get("client_order_id") or "").startswith(self.cfg.client_prefix)
         ]
         ex_cids = {str(o["client_order_id"]) for o in listing}
         by_cid = {str(o["client_order_id"]): o for o in listing}
@@ -1466,6 +1484,20 @@ class SBEDemoGateRunner:
             order_group_id=self.order_group_id,
         )
         self.store.commit()
+        if self.risk_guard is not None:
+            reason = self.risk_guard.evaluate_equity(
+                shard0_cash_usd=bals.get(0, 0.0),
+                shard2_cash_usd=bals.get(2, 0.0),
+                positions_marked_usd=self._total_open_inventory_cost(),
+                now_ts=now_ts,
+            )
+            if not reason:
+                reason = self.risk_guard.record_reconcile_drift(self.last_drift, ts=now_ts)
+            if reason:
+                self.store.log_event("risk_halt", {"reason": reason}, ts=now_ts)
+                self.store.commit()
+                await self.shutdown_own_orders()
+                return
         await self._unwind_open_inventory(ex_positions)
 
     async def _reconcile_loop(self, stop_event: asyncio.Event) -> None:
@@ -1518,7 +1550,7 @@ class SBEDemoGateRunner:
 
         elif isinstance(item, sbe.FillEvent):
             coid = item.client_order_id or self.by_exchange_id.get(item.order_id, "")
-            if not coid.startswith(SBE_CLIENT_PREFIX):
+            if not coid.startswith(self.cfg.client_prefix):
                 return
             lo = self.live_orders.get(coid) or self._recent_orders.get(coid)
             engine = lo.engine if lo else "unknown"
@@ -1572,7 +1604,7 @@ class SBEDemoGateRunner:
 
         elif isinstance(item, sbe.UserOrderEvent):
             coid = item.client_order_id or self.by_exchange_id.get(item.order_id, "")
-            if not coid.startswith(SBE_CLIENT_PREFIX):
+            if not coid.startswith(self.cfg.client_prefix):
                 return
             if item.status.lower() in ("canceled", "cancelled", "executed", "expired"):
                 lo = self.live_orders.pop(coid, None)
@@ -1705,10 +1737,15 @@ class SBEDemoGateRunner:
             print(json.dumps({"sbe_demo_heartbeat": self.heartbeat_dict()}), flush=True)
 
     async def shutdown_own_orders(self) -> None:
-        """Cancel ONLY our own `sbe-` orders / order group on clean exit."""
+        """Cancel ONLY our own prefixed orders / owned order groups on clean exit."""
+        gids = set(self._shard_order_groups.values())
         if self.order_group_id:
+            gids.add(self.order_group_id)
+        for gid in gids:
             with contextlib.suppress(Exception):
-                await self.executor.delete_order_group(self.order_group_id, ignore_not_found=True)
+                await self.executor.delete_order_group(gid, ignore_not_found=True)
+        self._shard_order_groups.clear()
+        self.order_group_id = None
         remaining_ids = [o.exchange_order_id for o in self.live_orders.values() if o.exchange_order_id]
         if remaining_ids:
             with contextlib.suppress(Exception):
@@ -1724,16 +1761,17 @@ class SBEDemoGateRunner:
         await self._init_order_group()
         with contextlib.suppress(Exception):
             await self._reconcile_once()
+        ws_env = "prod" if self._allow_prod else "demo"
         main_ws = KalshiSBEStream(
             self.client,
-            env="demo",
+            env=ws_env,
             endpoint="external-api-ws",
             book_manager=self.books,
             idle_timeout_s=self.cfg.ws_idle_timeout_s,
         )
         feeds_ws = KalshiSBEStream(
             self.client,
-            env="demo",
+            env=ws_env,
             endpoint="external-feeds",
             idle_timeout_s=self.cfg.ws_idle_timeout_s,
         )
@@ -1766,13 +1804,16 @@ class SBEDemoGateRunner:
             asyncio.create_task(self._run_feeds_stream(feeds_ws, stop_event)),
             asyncio.create_task(self._cancel_worker_loop(stop_event)),
             asyncio.create_task(self._fee_guard_loop(stop_event)),
-            asyncio.create_task(self._lp_refresh_loop(main_ws, stop_event)),
-            asyncio.create_task(self._crypto_loop(main_ws, stop_event)),
-            asyncio.create_task(self._weather_loop(main_ws, stop_event)),
             asyncio.create_task(self._lease_renew_loop(stop_event)),
             asyncio.create_task(self._reconcile_loop(stop_event)),
             asyncio.create_task(self._heartbeat_loop(stop_event)),
         ]
+        if self.cfg.enable_lip:
+            tasks.append(asyncio.create_task(self._lp_refresh_loop(main_ws, stop_event)))
+        if self.cfg.enable_crypto:
+            tasks.append(asyncio.create_task(self._crypto_loop(main_ws, stop_event)))
+        if self.cfg.enable_weather:
+            tasks.append(asyncio.create_task(self._weather_loop(main_ws, stop_event)))
         if self.cfg.duration_s is not None:
             tasks.append(asyncio.create_task(_timer()))
 
