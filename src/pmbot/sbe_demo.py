@@ -610,8 +610,14 @@ def select_weather_execution_candidates(
     min_ev: float = 0.01,
     min_bid: float = 0.80,
     max_bid: float = 0.98,
+    max_market_disagreement: float = 0.25,
 ) -> list[tuple[weather_anchor.WeatherSignal, str, float, float]]:
-    """Select late-day Engine 4 ASOS favorite_maker orders (hard bounds first, then EV)."""
+    """Select late-day Engine 4 ASOS favorite_maker orders (hard bounds first, then EV).
+
+    Includes a sensor-glitch sanity guard: refuses to quote if a two-sided live market
+    mid disagrees violently with `fair_prob` (`> max_market_disagreement`), preventing
+    real-money exposure to ASOS sensor spikes or contested NWS CLI revisions.
+    """
     ranked: list[tuple[int, float, weather_anchor.WeatherSignal, str, float]] = []
     for rep in reports:
         if rep.remaining_hours <= 0.0 or rep.remaining_hours > max_remaining_hours:
@@ -621,6 +627,10 @@ def select_weather_execution_candidates(
             bid = sig.favorite_maker_bid
             if side not in ("yes", "no") or bid is None:
                 continue
+            if 0.0 < sig.market_bid < sig.market_ask < 1.0:
+                mkt_mid = 0.5 * (sig.market_bid + sig.market_ask)
+                if abs(sig.fair_prob - mkt_mid) > max_market_disagreement + 1e-9:
+                    continue
             price = round(float(bid), 4)
             if price < min_bid or price > max_bid:
                 continue

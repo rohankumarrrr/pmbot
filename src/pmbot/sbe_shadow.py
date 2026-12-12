@@ -1477,6 +1477,8 @@ class SBEShadowEngine:
                 reports = await asyncio.to_thread(weather_anchor.scan_live_weather, self.client)
                 now_ts = time.time()
                 for rep in reports:
+                    if rep.remaining_hours <= 0.0:
+                        continue
                     for sig in rep.signals:
                         if (
                             sig.hard_bound_state in ("dead", "locked")
