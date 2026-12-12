@@ -470,14 +470,16 @@ def test_demo_gate_unwind_open_inventory_places_post_only_logit_closing_offers(t
         cfg = DemoGateConfig(db_path=str(db_path), contracts_per_side=10, min_contracts=2, max_closing_offers=6)
         runner = SBEDemoGateRunner(cfg, sync_client=sc, executor=ex)
         try:
-            # Locally holding -20 NO on MKT-OPEN-NO and +15 YES on MKT-SETTLED
+            # Locally holding -20 NO on MKT-OPEN-NO, +15 YES on MKT-SETTLED, and -4 NO on hold-to-settlement Weather
             runner._record_fill_inventory("MKT-OPEN-NO", "no", 0.50, 20.0)
             runner._record_fill_inventory("MKT-SETTLED", "yes", 0.40, 15.0)
-            # Exchange confirms -7 NO remaining on MKT-OPEN-NO and 0 on MKT-SETTLED
-            await runner._unwind_open_inventory({"MKT-OPEN-NO": -7.0})
-            # Settled position is cleared
+            runner._record_fill_inventory("KXHIGHCHI-26DEC11-T41", "no", 0.95, 4.0)
+            # Exchange confirms -7 NO remaining on MKT-OPEN-NO, -4 NO on weather, and 0 on MKT-SETTLED
+            await runner._unwind_open_inventory({"MKT-OPEN-NO": -7.0, "KXHIGHCHI-26DEC11-T41": -4.0})
+            # Settled position is cleared; weather hold-to-settlement is NOT unwound
             assert runner.net_positions["MKT-SETTLED"] == 0.0
             assert "MKT-SETTLED" not in runner.open_inventory_cost
+            assert runner.net_positions["KXHIGHCHI-26DEC11-T41"] == pytest.approx(-4.0)
             # Closing offer placed on YES (V2 book side="bid" to offset NO), post_only=True, capped at min(20, 7, 10) == 7
             assert len(placed_payloads) == 1
             p = placed_payloads[0]

@@ -195,6 +195,45 @@ def cmd_sbe_demo_status(args, cfg) -> None:
     print(json.dumps(sbe_demo_status(args.db), indent=2))
 
 
+def cmd_sbe_live_preflight(args, cfg) -> None:
+    import asyncio
+    from .sbe_live import LiveSBEConfig, SBELiveRunner
+
+    lcfg = LiveSBEConfig(
+        env=args.env,
+        confirm_live=args.i_understand_real_money,
+        db_path=args.db,
+        key_dir=args.key_dir,
+        bankroll_usd=args.bankroll,
+    )
+
+    async def _run() -> dict:
+        runner = SBELiveRunner(lcfg)
+        try:
+            return await runner.run_preflight()
+        finally:
+            await runner.aclose()
+
+    print(json.dumps(asyncio.run(_run()), indent=2))
+
+
+def cmd_sbe_live_status(args, cfg) -> None:
+    from .sbe_live import sbe_live_status
+
+    print(json.dumps(sbe_live_status(args.db), indent=2))
+
+
+def cmd_sbe_live_resume(args, cfg) -> None:
+    from .sbe_live import LiveRiskGuard
+
+    guard = LiveRiskGuard(args.db, initial_bankroll_usd=args.bankroll)
+    try:
+        guard.resume(why=args.why or "cli_resume")
+        print(json.dumps(guard.status(), indent=2))
+    finally:
+        guard.close()
+
+
 def cmd_dashboard_server(args, cfg) -> None:
     from .web.server import run_server
 
@@ -271,6 +310,21 @@ def main() -> None:
     sds = sub.add_parser("sbe-demo-status", help="summarize the SBE Demo Execution Gate database")
     sds.add_argument("--db", default="data/sbe_demo.sqlite")
     sds.set_defaults(fn=cmd_sbe_demo_status)
+    slp = sub.add_parser("sbe-live-preflight", help="run non-trading Gate 2 preflight check (risk state, fee guard, shard balances)")
+    slp.add_argument("--env", choices=["demo", "prod"], default="demo")
+    slp.add_argument("--i-understand-real-money", action="store_true")
+    slp.add_argument("--db", default="data/sbe_live.sqlite")
+    slp.add_argument("--key-dir", default="~/.config/pmbot/demo")
+    slp.add_argument("--bankroll", type=float, default=500.0)
+    slp.set_defaults(fn=cmd_sbe_live_preflight)
+    sls = sub.add_parser("sbe-live-status", help="summarize the SBE Live risk guard & equity database")
+    sls.add_argument("--db", default="data/sbe_live.sqlite")
+    sls.set_defaults(fn=cmd_sbe_live_status)
+    slr = sub.add_parser("sbe-live-resume", help="explicitly clear a durable SBE Live risk halt")
+    slr.add_argument("--db", default="data/sbe_live.sqlite")
+    slr.add_argument("--bankroll", type=float, default=500.0)
+    slr.add_argument("--why", default="operator_resume")
+    slr.set_defaults(fn=cmd_sbe_live_resume)
     ds = sub.add_parser("dashboard-server", help="run the live read-only TradingView web dashboard")
     ds.add_argument("--host", default="127.0.0.1")
     ds.add_argument("--port", type=int, default=8787)

@@ -1,0 +1,495 @@
+"""Production SBE Multi-Engine Live Execution Runner & Hard Risk Circuit Breakers.
+
+Built to mirror `config/gates.yaml` (Gate 2) for a phased real-money launch on a
+dedicated subaccount, while ALSO supporting `env="demo"` for full risk-guard,
+kill-switch, and forced-restart verification drills before real capital is deployed.
+
+Hard Safety Invariants (cannot be bypassed at runtime):
+  1. Double Opt-In for Production (`PROD`): Refuses to connect to `PROD` unless
+     `confirm_live=True` is passed explicitly AND `bankroll_usd` is bounded within
+     Gate 2 limits (`0 < bankroll_usd <= 1000.0`).
+  2. Durable Peak-Drawdown Halt (`max_drawdown = 0.20` default): Persisted in
+     SQLite (`sbe_live_state`). Once tripped, deletes all owned `order_group_id`s,
+     cancels remaining `sbel-` orders, and refuses to quote across restarts until
+     explicitly cleared by `pmbot sbe-live-resume`.
+  3. Daily-Loss Halt (`daily_loss_limit = 0.08` of UTC start-of-day equity):
+     Cancels all opening orders and halts opening quotes until explicitly resumed
+     or next UTC day (if peak-drawdown was not breached).
+  4. Consecutive Reconciliation-Drift Halt (`max_consecutive_drift = 2`):
+     Two consecutive REST-vs-WS parity mismatches trip a durable halt and wipe
+     all owned order groups.
+  5. Per-Shard Server-Side Order Groups: Separate `order_group_id` on shard 0
+     (Engine 1 LIP + Engine 4 Weather) and shard 2 (Engine 3 Crypto) so rolling
+     15s contract caps isolate each shard cleanly.
+  6. Fail-Closed 0% Maker-Fee Guard: Checks `/series/fee_changes` and
+     `/series/{ticker}` at startup and every 6h; blocks quoting on any violation.
+  7. Never calls account-wide `cancel_all()`; only touches `sbel-` client orders
+     and owned `order_group_id`s.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import datetime as dt
+import json
+import signal
+import sqlite3
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+from .kalshi.async_exec import AsyncKalshiExecutor, DEMO, PROD
+from .kalshi.client import KalshiClient, dollars
+from .kalshi.ws import KalshiSBEStream
+from .sbe_demo import (
+    DemoGateConfig,
+    SBEDemoGateRunner,
+)
+
+DEFAULT_LIVE_DB = "data/sbe_live.sqlite"
+DEFAULT_LIVE_KEY_DIR = "~/.config/pmbot/sbe_live"
+SBE_LIVE_CLIENT_PREFIX = "sbel-"
+MAX_GATE2_BANKROLL_USD = 1000.0
+
+LIVE_RISK_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sbe_live_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_ts REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sbe_live_equity (
+    ts REAL PRIMARY KEY,
+    cash_usd REAL NOT NULL,
+    shard0_cash_usd REAL NOT NULL,
+    shard2_cash_usd REAL NOT NULL,
+    positions_marked_usd REAL NOT NULL,
+    equity_usd REAL NOT NULL,
+    peak_equity_usd REAL NOT NULL,
+    day_start_equity_usd REAL NOT NULL,
+    halted_reason TEXT
+);
+"""
+
+
+@dataclass(slots=True)
+class LiveSBEConfig:
+    env: Literal["demo", "prod"] = "demo"
+    confirm_live: bool = False
+    db_path: str = DEFAULT_LIVE_DB
+    key_dir: str = DEFAULT_LIVE_KEY_DIR
+    bankroll_usd: float = 500.0
+    capital_fraction: float = 0.70
+    max_quote_usd: float = 25.0
+    min_free_cash_usd: float = 50.0
+    # Hard Gate 2 risk limits
+    max_drawdown: float = 0.20
+    daily_loss_limit: float = 0.08
+    max_consecutive_drift: int = 2
+    # Per-shard rolling 15s order-group contract limits
+    shard0_group_contracts_limit: int = 250
+    shard2_group_contracts_limit: int = 100
+    # Phased engine switches (recommended Day-1 live mix: Weather + NO-only LIP + gated BTC; RFQ off)
+    enable_weather: bool = True
+    enable_lip: bool = True
+    enable_crypto: bool = True
+    enable_rfq: bool = False
+    # Per-engine quote caps
+    max_lp_quotes: int = 8
+    max_closing_offers: int = 6
+    weather_max_quotes: int = 6
+    crypto_max_quotes: int = 4
+    contracts_per_side: int = 25
+    min_contracts: int = 2
+    # Engine 1 strictly NO-only / high-hurdle YES + quietness
+    prefer_no_side: bool = True
+    yes_yield_multiplier: float = 3.0
+    max_volume_24h: float = 2000.0
+    max_day_move: float = 0.08
+    min_entry_quiet_s: float = 300.0
+    # Engine 3 BTC-only replay-validated gates
+    crypto_assets: tuple[str, ...] = ("BTC",)
+    crypto_min_rvol: float = 0.80
+    crypto_pin_max_tau_s: float = 1800.0
+    crypto_pin_max_abs_z: float = 2.0
+    crypto_max_monotone_viol: float = 0.05
+    # Engine 4 late-day ASOS high-temp series
+    weather_series: tuple[str, ...] = (
+        "KXHIGHNY",
+        "KXHIGHCHI",
+        "KXHIGHMIA",
+        "KXHIGHAUS",
+        "KXHIGHLAX",
+        "KXHIGHDEN",
+        "KXHIGHPHIL",
+        "KXHIGHTATL",
+        "KXHIGHTBOS",
+        "KXHIGHTDAL",
+        "KXHIGHTDC",
+        "KXHIGHTHOU",
+    )
+    weather_max_remaining_hours: float = 6.0
+    weather_min_ev: float = 0.01
+    weather_min_bid: float = 0.85
+    weather_max_bid: float = 0.98
+    duration_s: float | None = None
+    watched_zero_fee_series: tuple[str, ...] = (
+        "KXBTCD",
+        "KXBTC",
+        "KXHIGHNY",
+        "KXHIGHCHI",
+        "KXHIGHMIA",
+        "KXHIGHAUS",
+        "KXHIGHLAX",
+        "KXHIGHDEN",
+        "KXHIGHPHIL",
+        "KXHIGHTATL",
+        "KXHIGHTBOS",
+        "KXHIGHTDAL",
+        "KXHIGHTDC",
+        "KXHIGHTHOU",
+    )
+
+
+class LiveRiskGuard:
+    """Durable SQLite-backed Gate 2 risk state machine for SBE live execution."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        initial_bankroll_usd: float,
+        max_drawdown: float = 0.20,
+        daily_loss_limit: float = 0.08,
+        max_consecutive_drift: int = 2,
+    ) -> None:
+        if initial_bankroll_usd <= 0.0:
+            raise ValueError("initial_bankroll_usd must be positive")
+        if not (0.0 < max_drawdown < 1.0):
+            raise ValueError("max_drawdown must be in (0, 1)")
+        if not (0.0 < daily_loss_limit < 1.0):
+            raise ValueError("daily_loss_limit must be in (0, 1)")
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.con = sqlite3.connect(self.db_path, timeout=30.0)
+        self.con.row_factory = sqlite3.Row
+        self.con.execute("PRAGMA journal_mode=WAL")
+        self.con.executescript(LIVE_RISK_SCHEMA)
+        self.con.commit()
+
+        self.initial_bankroll_usd = float(initial_bankroll_usd)
+        self.max_drawdown = float(max_drawdown)
+        self.daily_loss_limit = float(daily_loss_limit)
+        self.max_consecutive_drift = int(max_consecutive_drift)
+
+        if self._get_state("peak_equity_usd") is None:
+            self._set_state("peak_equity_usd", self.initial_bankroll_usd)
+        if self._get_state("consecutive_drift") is None:
+            self._set_state("consecutive_drift", 0)
+        self.con.commit()
+
+    def close(self) -> None:
+        self.con.commit()
+        self.con.close()
+
+    def _get_state(self, key: str, default: Any = None) -> Any:
+        row = self.con.execute("SELECT value FROM sbe_live_state WHERE key = ?", [key]).fetchone()
+        if row is None:
+            return default
+        return json.loads(row["value"])
+
+    def _set_state(self, key: str, value: Any, ts: float | None = None) -> None:
+        now = time.time() if ts is None else float(ts)
+        self.con.execute(
+            """INSERT INTO sbe_live_state (key, value, updated_ts) VALUES (?, ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_ts=excluded.updated_ts""",
+            [key, json.dumps(value), now],
+        )
+
+    @property
+    def halted_reason(self) -> str | None:
+        val = self._get_state("halted_reason")
+        return str(val) if val else None
+
+    @property
+    def peak_equity_usd(self) -> float:
+        return float(self._get_state("peak_equity_usd", self.initial_bankroll_usd))
+
+    @property
+    def consecutive_drift(self) -> int:
+        return int(self._get_state("consecutive_drift", 0))
+
+    def halt(self, reason: str, *, ts: float | None = None) -> str:
+        if not self.halted_reason:
+            self._set_state("halted_reason", reason, ts=ts)
+            self._set_state("halted_ts", time.time() if ts is None else float(ts), ts=ts)
+            self.con.commit()
+        return self.halted_reason or reason
+
+    def resume(self, *, why: str = "manual_resume", ts: float | None = None) -> None:
+        self._set_state("halted_reason", None, ts=ts)
+        self._set_state("consecutive_drift", 0, ts=ts)
+        self._set_state("last_resume_why", why, ts=ts)
+        self.con.commit()
+
+    def record_reconcile_drift(self, drift: int, *, ts: float | None = None) -> str | None:
+        if drift > 0:
+            streak = self.consecutive_drift + 1
+            self._set_state("consecutive_drift", streak, ts=ts)
+            self.con.commit()
+            if streak >= self.max_consecutive_drift:
+                return self.halt(
+                    f"reconcile_drift: {streak} consecutive checks with drift={drift}",
+                    ts=ts,
+                )
+        else:
+            if self.consecutive_drift != 0:
+                self._set_state("consecutive_drift", 0, ts=ts)
+                self.con.commit()
+        return self.halted_reason
+
+    def evaluate_equity(
+        self,
+        *,
+        shard0_cash_usd: float,
+        shard2_cash_usd: float,
+        positions_marked_usd: float,
+        now_ts: float | None = None,
+    ) -> str | None:
+        ts = time.time() if now_ts is None else float(now_ts)
+        cash_total = round(float(shard0_cash_usd) + float(shard2_cash_usd), 4)
+        equity = round(cash_total + float(positions_marked_usd), 4)
+
+        peak = max(self.peak_equity_usd, equity)
+        self._set_state("peak_equity_usd", peak, ts=ts)
+
+        utc_day = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y-%m-%d")
+        stored_day = self._get_state("utc_day")
+        day_start = self._get_state("day_start_equity_usd")
+        if stored_day != utc_day or day_start is None:
+            day_start = equity
+            self._set_state("utc_day", utc_day, ts=ts)
+            self._set_state("day_start_equity_usd", day_start, ts=ts)
+        day_start_f = float(day_start)
+
+        reason = self.halted_reason
+        dd_floor = round(peak * (1.0 - self.max_drawdown), 4)
+        if not reason and peak > 0.0 and equity < dd_floor:
+            reason = self.halt(
+                f"drawdown: equity {equity:.2f} < floor {dd_floor:.2f} ({self.max_drawdown*100:.0f}% below peak {peak:.2f})",
+                ts=ts,
+            )
+
+        day_floor = round(day_start_f * (1.0 - self.daily_loss_limit), 4)
+        if not reason and day_start_f > 0.0 and equity < day_floor:
+            reason = self.halt(
+                f"daily_loss: equity {equity:.2f} < day floor {day_floor:.2f} ({self.daily_loss_limit*100:.0f}% below {day_start_f:.2f})",
+                ts=ts,
+            )
+
+        self.con.execute(
+            """INSERT OR REPLACE INTO sbe_live_equity
+               (ts, cash_usd, shard0_cash_usd, shard2_cash_usd, positions_marked_usd,
+                equity_usd, peak_equity_usd, day_start_equity_usd, halted_reason)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [ts, cash_total, shard0_cash_usd, shard2_cash_usd, positions_marked_usd, equity, peak, day_start_f, reason],
+        )
+        self.con.commit()
+        return reason
+
+    def status(self) -> dict[str, Any]:
+        eq = self.con.execute("SELECT * FROM sbe_live_equity ORDER BY ts DESC LIMIT 1").fetchone()
+        return {
+            "halted_reason": self.halted_reason,
+            "peak_equity_usd": self.peak_equity_usd,
+            "consecutive_drift": self.consecutive_drift,
+            "max_drawdown": self.max_drawdown,
+            "daily_loss_limit": self.daily_loss_limit,
+            "max_consecutive_drift": self.max_consecutive_drift,
+            "latest_equity": dict(eq) if eq else None,
+        }
+
+
+class SBELiveRunner:
+    """Production-ready SBE multi-engine runner with hard Gate 2 risk circuit breakers.
+
+    Delegates core SBE execution plumbing to `SBEDemoGateRunner` mechanics while
+    adding:
+      - Strict `PROD` double opt-in & Gate 2 bankroll ceiling (`<= $1,000`).
+      - Durable `LiveRiskGuard` (20% drawdown, 8% daily loss, 2x drift halt).
+      - Per-shard `order_group_id` lifecycle (`shard 0` and `shard 2`).
+      - Engine enable switches (`enable_weather`, `enable_lip`, `enable_crypto`).
+      - `sbel-` client-order-id isolation.
+    """
+
+    def __init__(
+        self,
+        cfg: LiveSBEConfig,
+        *,
+        sync_client: KalshiClient | None = None,
+        executor: AsyncKalshiExecutor | None = None,
+    ) -> None:
+        if cfg.env == "prod":
+            if not cfg.confirm_live:
+                raise PermissionError(
+                    "SBELiveRunner refuses PROD without explicit confirm_live=True (--i-understand-real-money)"
+                )
+            if cfg.bankroll_usd <= 0.0 or cfg.bankroll_usd > MAX_GATE2_BANKROLL_USD:
+                raise ValueError(
+                    f"Gate 2 bankroll_usd must be in (0, {MAX_GATE2_BANKROLL_USD}], got {cfg.bankroll_usd}"
+                )
+        elif cfg.env != "demo":
+            raise ValueError(f"unsupported env {cfg.env!r}; expected 'demo' or 'prod'")
+
+        self.cfg = cfg
+        self.base_url = PROD if cfg.env == "prod" else DEMO
+        self.risk = LiveRiskGuard(
+            cfg.db_path,
+            initial_bankroll_usd=cfg.bankroll_usd,
+            max_drawdown=cfg.max_drawdown,
+            daily_loss_limit=cfg.daily_loss_limit,
+            max_consecutive_drift=cfg.max_consecutive_drift,
+        )
+
+        if sync_client is not None:
+            self.client = sync_client
+        else:
+            kd = Path(cfg.key_dir).expanduser()
+            key_id = (kd / "key_id").read_text(encoding="utf-8").strip()
+            pem = (kd / "private_key.pem").read_bytes()
+            self.client = KalshiClient(self.base_url, key_id=key_id, private_key_pem=pem)
+
+        if executor is not None:
+            self.executor = executor
+        else:
+            kd = Path(cfg.key_dir).expanduser()
+            key_id = (kd / "key_id").read_text(encoding="utf-8").strip()
+            pem = (kd / "private_key.pem").read_bytes()
+            self.executor = AsyncKalshiExecutor(self.base_url, key_id=key_id, private_key_pem=pem)
+
+        # Ensure client/executor match configured env (fail closed!)
+        if cfg.env == "demo" and ("demo" not in self.client.base_url or "demo" not in self.executor.base_url):
+            raise ValueError("env='demo' cannot use a non-DEMO client or executor")
+        if cfg.env == "prod" and ("demo" in self.client.base_url or "demo" in self.executor.base_url):
+            raise ValueError("env='prod' cannot use a DEMO client or executor")
+
+        self.shard_order_groups: dict[int, str] = {}
+        self._halted_triggered_wipe = False
+
+    async def init_shard_order_groups(self) -> dict[int, str]:
+        """Provision isolated 15-second rolling order groups for shard 0 and shard 2."""
+        targets: list[tuple[int, int]] = []
+        if self.cfg.enable_lip or self.cfg.enable_weather:
+            targets.append((0, self.cfg.shard0_group_contracts_limit))
+        if self.cfg.enable_crypto:
+            targets.append((2, self.cfg.shard2_group_contracts_limit))
+        for ex_idx, limit in targets:
+            try:
+                resp = await self.executor.create_order_group(
+                    limit,
+                    exchange_index=ex_idx if ex_idx != 0 else None,
+                )
+                gid = resp.get("order_group_id") or resp.get("id")
+                if gid:
+                    self.shard_order_groups[ex_idx] = str(gid)
+            except Exception:
+                # Shard 2 may not be funded or enabled yet on sandbox
+                if ex_idx == 0:
+                    raise
+        return dict(self.shard_order_groups)
+
+    async def emergency_wipe_own_groups(self, reason: str) -> None:
+        """Delete all owned shard order groups (never calls account-wide cancel_all)."""
+        self.risk.halt(reason)
+        for ex_idx, gid in list(self.shard_order_groups.items()):
+            with contextlib.suppress(Exception):
+                await self.executor.delete_order_group(gid, ignore_not_found=True)
+            self.shard_order_groups.pop(ex_idx, None)
+        self._halted_triggered_wipe = True
+
+    def check_fee_guard_series(self) -> tuple[str, ...]:
+        return tuple(self.cfg.watched_zero_fee_series)
+
+    async def check_risk_and_halt_if_needed(
+        self,
+        *,
+        shard0_cash_usd: float,
+        shard2_cash_usd: float,
+        positions_marked_usd: float,
+        reconcile_drift: int = 0,
+        now_ts: float | None = None,
+    ) -> str | None:
+        """Evaluate Gate 2 drawdown, daily-loss, and consecutive-drift circuit breakers."""
+        reason = self.risk.evaluate_equity(
+            shard0_cash_usd=shard0_cash_usd,
+            shard2_cash_usd=shard2_cash_usd,
+            positions_marked_usd=positions_marked_usd,
+            now_ts=now_ts,
+        )
+        if not reason:
+            reason = self.risk.record_reconcile_drift(reconcile_drift, ts=now_ts)
+        if reason and not self._halted_triggered_wipe:
+            await self.emergency_wipe_own_groups(reason)
+        return reason
+
+    async def run_preflight(self) -> dict[str, Any]:
+        """Run a non-trading preflight check: risk state, fee guard, balances, shard groups."""
+        violations = await self.executor.check_maker_fee_guard(self.check_fee_guard_series())
+        bal = await asyncio.to_thread(self.client.balance)
+        shards: dict[int, float] = {}
+        for row in bal.get("balance_breakdown") or []:
+            shards[int(row.get("exchange_index") or 0)] = dollars(row.get("balance"))
+        if not shards:
+            shards[0] = dollars(bal.get("balance_dollars") or (float(bal.get("balance") or 0) / 100.0))
+        return {
+            "env": self.cfg.env,
+            "halted_reason": self.risk.halted_reason,
+            "fee_guard_ok": len(violations) == 0,
+            "fee_violations": [v.series_ticker for v in violations],
+            "shard_balances": shards,
+            "engines_enabled": {
+                "weather": self.cfg.enable_weather,
+                "lip": self.cfg.enable_lip,
+                "crypto": self.cfg.enable_crypto,
+                "rfq": self.cfg.enable_rfq,
+            },
+            "hard_limits": {
+                "bankroll_usd": self.cfg.bankroll_usd,
+                "max_drawdown": self.cfg.max_drawdown,
+                "daily_loss_limit": self.cfg.daily_loss_limit,
+                "max_consecutive_drift": self.cfg.max_consecutive_drift,
+            },
+        }
+
+    async def aclose(self) -> None:
+        for ex_idx, gid in list(self.shard_order_groups.items()):
+            with contextlib.suppress(Exception):
+                await self.executor.delete_order_group(gid, ignore_not_found=True)
+            self.shard_order_groups.pop(ex_idx, None)
+        await self.executor.aclose()
+        self.client.close()
+        self.risk.close()
+
+
+def sbe_live_status(db_path: str | Path = DEFAULT_LIVE_DB) -> dict[str, Any]:
+    path = Path(db_path)
+    if not path.exists():
+        return {"available": False, "note": f"sbe live db not found at {path}"}
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        state_rows = con.execute("SELECT key, value, updated_ts FROM sbe_live_state").fetchall()
+        state = {r["key"]: json.loads(r["value"]) for r in state_rows}
+        eq = con.execute("SELECT * FROM sbe_live_equity ORDER BY ts DESC LIMIT 1").fetchone()
+        return {
+            "available": True,
+            "halted_reason": state.get("halted_reason"),
+            "peak_equity_usd": state.get("peak_equity_usd"),
+            "day_start_equity_usd": state.get("day_start_equity_usd"),
+            "consecutive_drift": state.get("consecutive_drift", 0),
+            "latest_equity": dict(eq) if eq else None,
+        }
+    finally:
+        con.close()

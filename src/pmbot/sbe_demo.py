@@ -1286,6 +1286,9 @@ class SBEDemoGateRunner:
             except Exception:
                 continue
             for m in data.get("markets") or []:
+                status = str(m.get("status") or "").lower()
+                if status and status not in ("active", "open"):
+                    continue
                 t = str(m.get("ticker") or "")
                 yb = dollars(m.get("yes_bid_dollars"))
                 ya = dollars(m.get("yes_ask_dollars"))
@@ -1296,8 +1299,15 @@ class SBEDemoGateRunner:
                     out[t] = (max(0.01, round(lp_px - 0.01, 4)), min(0.99, round(lp_px + 0.01, 4)))
         return out
 
+    @staticmethod
+    def _is_hold_to_settlement(ticker: str) -> bool:
+        upper = ticker.upper()
+        return upper.startswith(
+            ("KXHIGH", "KXLOW", "KXRAIN", "KXBTCD", "KXBTC-", "KXETHD", "KXETH-", "KXSOLD", "KXSOL-")
+        )
+
     async def _unwind_open_inventory(self, ex_positions: dict[str, float] | None) -> None:
-        """Place Feil-Nendel logit-space passive closing offers for open `sbe-*` Demo positions."""
+        """Place Feil-Nendel logit-space passive closing offers for open `sbe-*` LIP Demo positions."""
         if ex_positions is None:
             return
         # Clear any locally tracked position that settled or closed on exchange
@@ -1314,7 +1324,7 @@ class SBEDemoGateRunner:
         for t, sbe_net in sorted(self.net_positions.items(), key=lambda kv: -abs(kv[1])):
             if len(active_closing) + len(need_close) >= self.cfg.max_closing_offers:
                 break
-            if t in active_closing or abs(sbe_net) < self.cfg.min_contracts:
+            if t in active_closing or abs(sbe_net) < self.cfg.min_contracts or self._is_hold_to_settlement(t):
                 continue
             ex_net = ex_positions.get(t, 0.0)
             # Only unwind up to the exchange-confirmed same-side position
@@ -1539,8 +1549,9 @@ class SBEDemoGateRunner:
                     self.live_orders.pop(coid, None)
                     self.shield.remove_quote(coid, now=now_ts)
                     self.store.mark_order_closed(coid, status="filled", closed_ts=now_ts)
-                # Queue a Feil-Nendel logit-space closing offer if this was an opening fill
-                if not lo.closing and item.count >= self.cfg.min_contracts:
+                # Queue a Feil-Nendel logit-space closing offer for LIP opening fills only
+                # (Weather & Crypto positions are hold-to-settlement)
+                if not lo.closing and lo.engine == "lip" and item.count >= self.cfg.min_contracts:
                     book = self.books.get(item.market_ticker)
                     mid_yes = (book.mid() if book else None) or item.yes_price
                     close_side, close_price = compute_logit_closing_offer(
