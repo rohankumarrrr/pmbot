@@ -1492,7 +1492,7 @@ class SBEShadowEngine:
                 print(json.dumps({"sbe_shadow_err": "weather_loop", "detail": repr(exc)}), flush=True)
             if self.cfg.ensemble_refresh_s > 0 and (time.time() - self._last_ensemble_ts) >= self.cfg.ensemble_refresh_s:
                 any_ok = False
-                for model_name in ("ecmwf_ifs025", "gfs025"):
+                for model_name in ("ecmwf_ifs025", "ecmwf_aifs025", "gfs025"):
                     try:
                         ensembles = await asyncio.to_thread(
                             weather_anchor.fetch_open_meteo_ensembles,
