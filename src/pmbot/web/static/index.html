@@ -3,9 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <title>pmbot · Quant Terminal</title>
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0A080D">
+  <title>pmbot · Quant terminal</title>
   <link rel="stylesheet" href="/static/css/base.css">
   <link rel="stylesheet" href="/static/css/views/command.css">
+  <link rel="stylesheet" href="/static/css/views/orders.css">
   <link rel="stylesheet" href="/static/css/views/engine1.css">
   <link rel="stylesheet" href="/static/css/views/engine2.css">
   <link rel="stylesheet" href="/static/css/views/engine3.css">
@@ -15,6 +18,7 @@
   <script src="/static/lightweight-charts.standalone.production.js" defer></script>
   <script src="/static/js/core.js" defer></script>
   <script src="/static/js/views/command.js" defer></script>
+  <script src="/static/js/views/orders.js" defer></script>
   <script src="/static/js/views/engine1.js" defer></script>
   <script src="/static/js/views/engine2.js" defer></script>
   <script src="/static/js/views/engine3.js" defer></script>
@@ -24,59 +28,61 @@
   <script src="/static/js/main.js" defer></script>
 </head>
 <body>
-  <div class="tv-shell">
-    <div class="tv-chrome">
-    <header class="tv-topbar">
-      <div class="brand-cluster">
-        <div class="brand-mark">PM</div>
-        <div class="brand-text">
-          <div class="brand-title">PMBOT <span class="brand-sub">QUANT TERMINAL</span></div>
-          <div class="brand-meta">
-            <span class="conn-pill" id="conn-pill"><i class="dot"></i><span id="conn-label">CONNECTING</span></span>
-            <span class="ro-pill">READ-ONLY DB</span>
-            <span class="meta-clock" id="last-sync">--:--:--</span>
+  <div class="shell">
+    <div class="chrome">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M2.5 11.5 6 7.5l2.5 2.5 5-5.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </span>
+          <div class="brand-text">
+            <div class="brand-line"><span class="brand-name">pmbot</span><span class="brand-sub">Quant terminal</span></div>
+            <div class="status-line">
+              <span class="conn" id="conn-pill" data-state="connecting"><i class="dot"></i><span id="conn-label">Connecting</span></span>
+              <span class="status-sep" aria-hidden="true">·</span>
+              <span>Updated <span id="last-sync">--</span></span>
+            </div>
           </div>
         </div>
-      </div>
 
-      <div class="ticker-strip" id="ticker-strip">
-        <button class="tick-chip" data-jump="engine3" data-asset="BRTI">
-          <span class="tick-sym">BTC</span>
-          <span class="tick-px mono" id="tick-BRTI">--</span>
-          <span class="tick-tag">5Hz</span>
-        </button>
-        <button class="tick-chip" data-jump="engine3" data-asset="ETHUSD_RTI">
-          <span class="tick-sym">ETH</span>
-          <span class="tick-px mono" id="tick-ETHUSD_RTI">--</span>
-          <span class="tick-tag">5Hz</span>
-        </button>
-        <button class="tick-chip" data-jump="engine3" data-asset="SOLUSD_RTI">
-          <span class="tick-sym">SOL</span>
-          <span class="tick-px mono" id="tick-SOLUSD_RTI">--</span>
-          <span class="tick-tag">5Hz</span>
-        </button>
-        <div class="wire-pill" id="wire-pill">
-          <span class="mono" id="wire-eps">-- msg/s</span>
-          <span class="sep">·</span>
-          <span class="mono" id="wire-p50">-- ms</span>
+        <div class="topbar-side">
+          <div class="fleet-pills" id="fleet-pills" aria-label="Bots"></div>
+          <div class="market-strip" id="ticker-strip">
+            <button type="button" class="tick-chip" data-jump="engine3" data-asset="BRTI" data-explain="Bitcoin's live price from the CF Benchmarks index the crypto bets track. Opens Crypto bets.">
+              <span class="tick-sym">BTC</span>
+              <span class="tick-px" id="tick-BRTI">--</span>
+            </button>
+            <button type="button" class="tick-chip" data-jump="engine3" data-asset="ETHUSD_RTI" data-explain="Ether's live price from the CF Benchmarks index the crypto bets track. Opens Crypto bets.">
+              <span class="tick-sym">ETH</span>
+              <span class="tick-px" id="tick-ETHUSD_RTI">--</span>
+            </button>
+            <button type="button" class="tick-chip" data-jump="engine3" data-asset="SOLUSD_RTI" data-explain="Solana's live price from the CF Benchmarks index the crypto bets track. Opens Crypto bets.">
+              <span class="tick-sym">SOL</span>
+              <span class="tick-px" id="tick-SOLUSD_RTI">--</span>
+            </button>
+            <span class="wire-stat" id="wire-pill">
+              <span id="wire-eps">-- updates/s</span>
+              <span class="status-sep" aria-hidden="true">·</span>
+              <span id="wire-p50">-- ms delay</span>
+              <button type="button" class="explain-dot" data-explain="How fast Kalshi's live market data reaches the bot: price updates arriving each second, and the typical delay from the exchange to us." aria-label="Data feed: how fast Kalshi's live market data reaches the bot: price updates arriving each second, and the typical delay from the exchange to us.">?</button>
+            </span>
+          </div>
         </div>
-      </div>
+      </header>
 
-      <div class="fleet-pills" id="fleet-pills"></div>
-    </header>
-
-    <nav class="tv-tabs" id="tv-tabs" aria-label="Dashboard views">
-      <button class="tv-tab active" data-tab="command"><span class="tab-key">1</span>Command Center</button>
-      <button class="tv-tab" data-tab="engine1"><span class="tab-key">2</span>Engine 1 · LIP v2</button>
-      <button class="tv-tab" data-tab="engine2"><span class="tab-key">3</span>Engine 2 · RFQ</button>
-      <button class="tv-tab" data-tab="engine3"><span class="tab-key">4</span>Engine 3 · Crypto VRP</button>
-      <button class="tv-tab" data-tab="engine4"><span class="tab-key">5</span>Engine 4 · Weather</button>
-      <button class="tv-tab" data-tab="fleet"><span class="tab-key">6</span>REST Fleet</button>
-      <button class="tv-tab" data-tab="labs"><span class="tab-key">7</span>Gates &amp; Labs</button>
-    </nav>
+      <nav class="tabs" id="tabs" aria-label="Dashboard views">
+        <button type="button" class="tab active" data-tab="command" aria-current="page" aria-keyshortcuts="1">Overview</button>
+        <button type="button" class="tab" data-tab="orders" aria-keyshortcuts="2">Orders</button>
+        <button type="button" class="tab" data-tab="engine1" aria-keyshortcuts="3">Liquidity rewards</button>
+        <button type="button" class="tab" data-tab="engine3" aria-keyshortcuts="4">Crypto bets</button>
+        <button type="button" class="tab" data-tab="engine4" aria-keyshortcuts="5">Weather bets</button>
+        <button type="button" class="tab" data-tab="engine2" aria-keyshortcuts="6">Quote requests</button>
+        <button type="button" class="tab" data-tab="fleet" aria-keyshortcuts="7">Bots</button>
+        <button type="button" class="tab" data-tab="labs" aria-keyshortcuts="8">Tests &amp; research</button>
+      </nav>
     </div>
 
-    <main class="tv-main">
+    <main class="main">
       <section class="view active" id="view-command">
         <div class="kpi-grid" id="cmd-kpis"></div>
 
@@ -143,6 +149,7 @@
           </article>
         </div>
       </section>
+      <section class="view" id="view-orders"></section>
 
       <section class="view" id="view-engine1">
         <div class="kpi-grid" id="e1-kpis"></div>
@@ -546,6 +553,7 @@
           </div>
         </div>
       </section>
+      <footer class="foot">Read-only view of the bot's records. Charts by <a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView</a></footer>
     </main>
   </div>
 </body>

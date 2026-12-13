@@ -15,18 +15,18 @@
       makeKpi("Deduplicated RFQs", fmtNum(e2.dedup_evaluated), "Unique independent cross-category combos", {
         badgeText: "SHADOW SIM",
         badgeKind: "sim",
-        accent: "var(--blue)",
+        accent: "var(--violet)",
       }),
       makeKpi("Quoteable RFQs", fmtNum(e2.dedup_quoted), `${fmtPct(e2.quoteable_pct)} pass dual-bid & fee hurdles`, {
         badgeText: "QUOTEABLE",
         badgeKind: "pass",
         tone: "up",
-        accent: "var(--green)",
+        accent: "var(--good)",
       }),
       makeKpi("Session Wire Volume", fmtNum(e2.session_seen), `Indep: ${fmtNum(e2.session_independent)} · Quoted: ${fmtNum(e2.session_quoted)}`, {
         badgeText: "LIVE SBE",
         badgeKind: "live",
-        accent: "var(--cyan)",
+        accent: "var(--info)",
       }),
       makeKpi("Average Parlay Legs", `${e2.avg_legs || 0}`, "Exact Poisson-binomial DP pricing", {
         badgeText: "MULTI-LEG",

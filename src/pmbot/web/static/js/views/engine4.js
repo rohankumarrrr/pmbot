@@ -20,7 +20,7 @@
         badgeText: "GROUND TRUTH",
         badgeKind: "pass",
         tone: "up",
-        accent: "var(--green)",
+        accent: "var(--good)",
       }),
       makeKpi("Favorite-Maker Accuracy", fmtPct(fav.win_rate), `${fav.wins || 0}/${fav.settled || 0} settled · ROI ${fmtPct(fav.roi_pct, true)}`, {
         badgeText: "SHADOW SIM",
@@ -34,7 +34,7 @@
       makeKpi("Monitored Cities", `${(e4.cities || []).length}`, `Target date: ${e4.target_date || "--"} · 17/17 CLI audited`, {
         badgeText: "NWS / ASOS",
         badgeKind: "live",
-        accent: "var(--cyan)",
+        accent: "var(--info)",
       })
     );
 

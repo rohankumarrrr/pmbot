@@ -26,7 +26,7 @@
       makeKpi("Live Account Equity", fmtUsd(live.equity), `Cash ${fmtUsd(live.cash)} · 0 resting · HALTED`, {
         badgeText: "REAL · HALTED",
         badgeKind: "halt",
-        accent: "var(--red)",
+        accent: "var(--error)",
       }),
       makeKpi(
         "Kalshi Paid Credits",
@@ -38,31 +38,31 @@
           badgeText: "VERIFIED PAID",
           badgeKind: "ver",
           tone: "up",
-          accent: "var(--green)",
+          accent: "var(--good)",
         }
       ),
       makeKpi("SBE Engine 1 Accrued", fmtUsd(e1.total_accrued_est_usd), `${e1.payable_markets_count || 0} mkts ≥$1 (${fmtUsd(e1.payable_subtotal_est_usd)}) · ${fmtUsd(e1.pace_est_usd_day)}/d`, {
         badgeText: "ESTIMATE",
         badgeKind: "est",
         tone: "up",
-        accent: "var(--amber)",
+        accent: "var(--warning)",
       }),
       makeKpi("Engine 1 Net (≥$1 Only)", fmtSignedUsd(e1.net_payable_only_est_usd), `Real fill MTM ${fmtSignedUsd(e1.real_fills_mtm_usd)} · Dodged ${fmtSignedUsd(e1.counterfactual_mtm_avoided_usd)}`, {
         badgeText: "ESTIMATE",
         badgeKind: "est",
         tone: toneCls(e1.net_payable_only_est_usd),
-        accent: "var(--blue)",
+        accent: "var(--violet)",
       }),
       makeKpi("Engine 3 Crypto ROI", fmtPct((e3qa.summary || {}).roi_pct, true), `95% CI [${(e3qa.summary || {}).ci95_low_pct ?? "--"}%, ${(e3qa.summary || {}).ci95_high_pct ?? "--"}%] · ${(e3qa.summary || {}).events || 0} events`, {
         badgeText: (e3qa.summary || {}).statistically_positive ? "CI > 0 PASS" : "COLLECTING",
         badgeKind: (e3qa.summary || {}).statistically_positive ? "pass" : "sim",
         tone: toneCls((e3qa.summary || {}).roi_pct),
-        accent: "var(--green-hi)",
+        accent: "var(--good)",
       }),
       makeKpi("Twin Live Mirror", fmtUsd(twin.equity), `Est. rewards ${fmtUsd(twin.estimated_rewards)} · Payable ended ${fmtUsd((twin.program_breakdown || {}).payable_ended)}`, {
         badgeText: "MIRROR SIM",
         badgeKind: "sim",
-        accent: "var(--cyan)",
+        accent: "var(--info)",
       })
     );
 

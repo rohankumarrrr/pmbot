@@ -271,7 +271,7 @@ def test_dashboard_http_and_sse_server_end_to_end(tmp_path):
         with urllib.request.urlopen(f"{base}/", timeout=5) as r:
             html = r.read().decode("utf-8")
             assert r.status == 200
-            assert "PMBOT" in html
+            assert "<title>pmbot" in html
             assert "lightweight-charts.standalone.production.js" in html
 
         refs = _StaticAssetRefs()

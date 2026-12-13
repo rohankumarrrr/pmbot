@@ -25,6 +25,37 @@
     return node;
   };
 
+  const cssToken = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+
+  const palette = Object.freeze({
+    estimate: cssToken("--lilac"),
+    good: cssToken("--good"),
+    bad: cssToken("--error"),
+    sky: cssToken("--sky"),
+    teal: cssToken("--teal"),
+    cornflower: cssToken("--cornflower"),
+    orchid: cssToken("--orchid"),
+    rosewood: cssToken("--rosewood"),
+    sage: cssToken("--sage"),
+    indigo: cssToken("--indigo"),
+    muted: cssToken("--dim"),
+  });
+
+  const chartTheme = Object.freeze({
+    text: cssToken("--dim"),
+    grid: cssToken("--grid-line"),
+    crosshair: cssToken("--crosshair"),
+    crosshairLabel: cssToken("--control-hover"),
+    font: cssToken("--font-ui"),
+  });
+
+  const withAlpha = (color, alpha) => {
+    const hex = /^#([0-9a-f]{6})$/i.exec(String(color || "").trim());
+    if (!hex) return color;
+    const n = parseInt(hex[1], 16);
+    return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+  };
+
   const fmtUsd = (v, d = 2) => {
     if (v == null || Number.isNaN(Number(v))) return "--";
     const n = Number(v);
@@ -57,7 +88,7 @@
   const fmtPrice = (v) => {
     if (v == null) return "--";
     const n = Number(v);
-    const d = n >= 1000 ? 2 : n >= 10 ? 2 : 4;
+    const d = n >= 10 ? 2 : 4;
     return `$${n.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d })}`;
   };
 
@@ -86,14 +117,55 @@
 
   const fmtClock = (ts) =>
     new Date((ts || Date.now() / 1000) * 1000).toLocaleTimeString([], {
-      hour: "2-digit",
+      hour: "numeric",
       minute: "2-digit",
       second: "2-digit",
     });
 
   const toneCls = (v) => (v == null || Math.abs(Number(v)) < 0.005 ? "neutral" : Number(v) > 0 ? "up" : "dn");
 
-  const badge = (text, kind) => el("span", `badge badge-${kind}`, text);
+  const BADGE_KINDS = Object.freeze({
+    neutral: "neutral",
+    estimate: "estimate",
+    sim: "sim",
+    good: "good",
+    bad: "bad",
+    warn: "warn",
+    muted: "neutral",
+    est: "estimate",
+    ver: "good",
+    pass: "good",
+    live: "good",
+    demo: "sim",
+    halt: "bad",
+  });
+
+  const badge = (text, kind = "neutral") => el("span", `badge badge-${BADGE_KINDS[kind] || "neutral"}`, text);
+
+  const explain = (text, label) => {
+    const dot = el("button", "explain-dot", "?");
+    dot.type = "button";
+    dot.dataset.explain = text;
+    dot.setAttribute("aria-label", label ? `${label}: ${text}` : text);
+    return dot;
+  };
+
+  const term = (label, text) => {
+    const wrap = el("span", "term");
+    wrap.append(el("span", "term-label", label), explain(text, label));
+    return wrap;
+  };
+
+  const sectionHead = (title, sub) => {
+    const head = el("div", "section-head");
+    const words = el("div");
+    words.append(el("h2", "section-title", title));
+    if (sub) words.append(el("p", "section-sub", sub));
+    head.append(words);
+    return head;
+  };
+
+  const emptyState = (text) => el("div", "empty-state", text);
 
   const dedupeSeries = (points) => {
     const map = new Map();
@@ -116,29 +188,39 @@
     return filtered.length >= 2 ? filtered : points;
   };
 
+  const LINE_SOLID = 0;
+  const LINE_DOTTED = 1;
+  const LINE_DASHED = 2;
+  const LINE_TYPE_SIMPLE = 0;
+
   const chartOptions = (height) => ({
     height,
     layout: {
-      background: { type: "solid", color: "#10141e" },
-      textColor: "#8b97ae",
-      fontFamily: '"JetBrains Mono", ui-monospace, monospace',
+      background: { type: "solid", color: "transparent" },
+      textColor: chartTheme.text,
+      fontFamily: chartTheme.font,
       fontSize: 11,
+      attributionLogo: false,
     },
     grid: {
-      vertLines: { color: "rgba(36, 43, 61, 0.55)" },
-      horzLines: { color: "rgba(36, 43, 61, 0.55)" },
+      vertLines: { visible: false },
+      horzLines: { color: chartTheme.grid },
     },
     crosshair: {
       mode: window.LightweightCharts ? window.LightweightCharts.CrosshairMode.Normal : 0,
-      vertLine: { color: "rgba(148, 163, 184, 0.45)", labelBackgroundColor: "#2962ff" },
-      horzLine: { color: "rgba(148, 163, 184, 0.45)", labelBackgroundColor: "#2962ff" },
+      vertLine: { color: chartTheme.crosshair, width: 1, style: LINE_DASHED, labelBackgroundColor: chartTheme.crosshairLabel },
+      horzLine: { color: chartTheme.crosshair, width: 1, style: LINE_DASHED, labelBackgroundColor: chartTheme.crosshairLabel },
     },
     rightPriceScale: {
-      borderColor: "#242b3d",
-      scaleMargins: { top: 0.12, bottom: 0.1 },
+      borderVisible: false,
+      scaleMargins: { top: 0.14, bottom: 0.12 },
+    },
+    leftPriceScale: {
+      borderVisible: false,
+      scaleMargins: { top: 0.14, bottom: 0.12 },
     },
     timeScale: {
-      borderColor: "#242b3d",
+      borderVisible: false,
       timeVisible: true,
       secondsVisible: false,
       rightOffset: 4,
@@ -147,6 +229,35 @@
     handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: true },
   });
 
+  const seriesBase = (color) => ({
+    lineWidth: 2,
+    lineType: LINE_TYPE_SIMPLE,
+    crosshairMarkerRadius: 3,
+    lastValueVisible: true,
+    priceLineVisible: true,
+    priceLineStyle: LINE_DOTTED,
+    priceLineWidth: 1,
+    priceLineColor: withAlpha(color, 0.35),
+  });
+
+  const areaSeriesOptions = (color, extra = {}) => ({
+    ...seriesBase(color),
+    lineColor: color,
+    topColor: withAlpha(color, 0.2),
+    bottomColor: withAlpha(color, 0),
+    ...extra,
+  });
+
+  const lineSeriesOptions = (color, { dashed = false, ...extra } = {}) => ({
+    ...seriesBase(color),
+    color,
+    lineStyle: dashed ? LINE_DASHED : LINE_SOLID,
+    ...extra,
+  });
+
+  const compactCharts = window.matchMedia("(max-width: 640px)");
+  const chartHeightFor = (height) => (compactCharts.matches ? Math.min(height, 220) : height);
+
   const ensureChart = (id, setupFn, height = 280) => {
     const host = $(id);
     if (!host || !window.LightweightCharts) return null;
@@ -154,22 +265,31 @@
     let entry = state.charts[id];
     if (!entry) {
       host.textContent = "";
+      const fitted = chartHeightFor(height);
+      host.style.height = `${fitted}px`;
       const chart = window.LightweightCharts.createChart(host, {
-        ...chartOptions(height),
+        ...chartOptions(fitted),
         width: host.clientWidth,
       });
       const series = setupFn(chart);
       const ro = new ResizeObserver(() => {
-        if (host.clientWidth > 0) {
-          chart.applyOptions({ width: host.clientWidth });
-        }
+        if (host.clientWidth > 0) chart.applyOptions({ width: host.clientWidth });
       });
       ro.observe(host);
-      entry = { chart, series, ro, fitted: false };
+      entry = { chart, series, ro, fitted: false, host, height };
       state.charts[id] = entry;
     }
     return entry;
   };
+
+  compactCharts.addEventListener("change", () => {
+    for (const entry of Object.values(state.charts)) {
+      if (!entry.host) continue;
+      const fitted = chartHeightFor(entry.height);
+      entry.host.style.height = `${fitted}px`;
+      entry.chart.applyOptions({ height: fitted });
+    }
+  });
 
   const renderLegend = (id, items) => {
     const host = $(id);
@@ -179,30 +299,35 @@
       const wrap = el("span", "leg-item");
       const sw = el("span", "leg-swatch");
       sw.style.background = item.color;
-      wrap.append(sw, el("span", null, item.label), el("span", "leg-val mono", item.value));
+      wrap.append(sw, el("span", "leg-label", item.label), el("span", `leg-val ${item.tone || ""}`.trim(), item.value));
       host.append(wrap);
     }
   };
 
   const makeKpi = (label, value, sub, options = {}) => {
-    const card = el("div", "kpi-card");
-    if (options.accent) card.style.setProperty("--accent-bar", options.accent);
+    const card = el("div", options.hero ? "kpi-card kpi-hero" : "kpi-card");
     const top = el("div", "kpi-top");
-    top.append(el("span", "kpi-label", label));
-    if (options.badgeText) top.append(badge(options.badgeText, options.badgeKind || "muted"));
-    const valEl = el("div", `kpi-val ${options.tone || ""}`, value);
-    const subEl = el("div", "kpi-sub", sub || "");
-    card.append(top, valEl, subEl);
+    const name = el("span", "kpi-name");
+    name.append(el("span", "kpi-label", label));
+    if (options.explain) name.append(explain(options.explain, label));
+    top.append(name);
+    if (options.badgeText) top.append(badge(options.badgeText, options.badgeKind || "neutral"));
+    const tone = options.tone === "up" || options.tone === "dn" ? options.tone : "";
+    card.append(top, el("div", `kpi-val ${tone}`.trim(), value));
+    if (sub) card.append(el("div", "kpi-sub", sub));
     return card;
   };
 
-  const buildTable = (headers, rows, emptyMsg = "No rows yet.") => {
-    if (!rows.length) return el("div", "empty-state", emptyMsg);
+  const buildTable = (headers, rows, emptyMsg = "Nothing here yet.") => {
+    if (!rows.length) return emptyState(emptyMsg);
     const tbl = el("table");
     const thead = el("thead");
     const hr = el("tr");
     for (const h of headers) {
-      hr.append(el("th", h.num ? "num" : "", h.label));
+      const th = el("th", h.num ? "num" : "");
+      if (h.explain) th.append(term(h.label, h.explain));
+      else th.textContent = h.label;
+      hr.append(th);
     }
     thead.append(hr);
     const tbody = el("tbody");
@@ -214,7 +339,7 @@
         if (cell instanceof Node) {
           td.append(cell);
         } else if (cell && typeof cell === "object") {
-          if (cell.cls) td.classList.add(...cell.cls.split(" "));
+          if (cell.cls) td.classList.add(...cell.cls.split(" ").filter(Boolean));
           if (cell.node) td.append(cell.node);
           else td.textContent = cell.text != null ? String(cell.text) : "--";
         } else {
@@ -228,22 +353,23 @@
     return tbl;
   };
 
-  const renderHBarList = (host, items, fillClass = "blue") => {
+  const renderHBarList = (host, items, fillClass = "") => {
     host.textContent = "";
     if (!items.length) {
-      host.append(el("div", "empty-state", "No data yet."));
+      host.append(emptyState("Nothing here yet."));
       return;
     }
     const maxV = Math.max(...items.map((x) => x.value), 1);
     const list = el("div", "hbar-list");
     for (const item of items) {
       const row = el("div", "hbar-item");
-      row.append(el("span", "hbar-label mono", item.label));
+      row.append(el("span", "hbar-label", item.label));
       const track = el("div", "bar-track");
-      const fill = el("div", `bar-fill ${item.fillClass || fillClass}`);
+      const fill = el("div", `bar-fill ${item.color ? "solid" : item.fillClass || fillClass}`.trim());
+      if (item.color) fill.style.setProperty("--fill", item.color);
       fill.style.width = `${Math.max(2, (100 * item.value) / maxV)}%`;
       track.append(fill);
-      row.append(track, el("span", "mono", item.display != null ? item.display : fmtNum(item.value)));
+      row.append(track, el("span", "hbar-value", item.display != null ? item.display : fmtNum(item.value)));
       list.append(row);
     }
     host.append(list);
@@ -280,6 +406,8 @@
     state,
     $,
     el,
+    palette,
+    withAlpha,
     fmtUsd,
     fmtSignedUsd,
     fmtPct,
@@ -291,9 +419,15 @@
     fmtClock,
     toneCls,
     badge,
+    explain,
+    term,
+    sectionHead,
+    emptyState,
     dedupeSeries,
     filterByTimeframe,
     chartOptions,
+    areaSeriesOptions,
+    lineSeriesOptions,
     ensureChart,
     renderLegend,
     makeKpi,

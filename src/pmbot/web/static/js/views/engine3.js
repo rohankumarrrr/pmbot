@@ -78,7 +78,7 @@
         badgeText: sh.statistically_positive ? "95% CI > 0" : "SHADOW",
         badgeKind: sh.statistically_positive ? "pass" : "sim",
         tone: toneCls(sh.roi_pct),
-        accent: "var(--green)",
+        accent: "var(--good)",
       }),
       makeKpi("Shielded Win Rate", fmtPct(sh.win_rate), `${sh.wins || 0} / ${sh.trades || 0} across ${sh.events || 0} hourly events`, {
         badgeText: "1-PER-TICKER",
@@ -94,13 +94,13 @@
         badgeText: "COUNTERFACTUAL",
         badgeKind: "halt",
         tone: toneCls(gh.roi_pct),
-        accent: "var(--red)",
+        accent: "var(--error)",
       }),
       makeKpi("Shield Spread (Alpha)", sh.roi_pct != null && gh.roi_pct != null ? fmtPct(sh.roi_pct - gh.roi_pct, true) : "--", "Shielded ROI minus Unshielded Ghost ROI", {
         badgeText: "5Hz DELTA-CANCEL",
         badgeKind: "live",
         tone: "up",
-        accent: "var(--cyan)",
+        accent: "var(--info)",
       })
     );
 

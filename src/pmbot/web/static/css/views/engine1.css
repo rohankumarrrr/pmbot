@@ -8,7 +8,7 @@
 }
 
 .floor-row {
-  background: var(--surface-2);
+  background: var(--page);
   border: 1px solid var(--border);
   border-radius: 7px;
   padding: 8px 10px;

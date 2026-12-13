@@ -16,31 +16,31 @@
         badgeText: "ESTIMATE",
         badgeKind: "est",
         tone: "up",
-        accent: "var(--amber)",
+        accent: "var(--warning)",
       }),
       makeKpi("Markets ≥ $1.00 Floor", `${e1.payable_markets_count || 0} / ${e1.total_markets_count || 0}`, `Payable subtotal ${fmtUsd(e1.payable_subtotal_est_usd)} est.`, {
         badgeText: "PAYABLE FLOOR",
         badgeKind: "est",
         tone: "up",
-        accent: "var(--green)",
+        accent: "var(--good)",
       }),
       makeKpi("Real Fill MTM", fmtSignedUsd(e1.real_fills_mtm_usd), `${e1.real_fills_count || 0} fills · ${fmtUsd(e1.real_fills_notional_usd)} notional`, {
         badgeText: "LIVE MARKS",
         badgeKind: "live",
         tone: toneCls(e1.real_fills_mtm_usd),
-        accent: "var(--red)",
+        accent: "var(--error)",
       }),
       makeKpi("Net (≥$1 Only)", fmtSignedUsd(e1.net_payable_only_est_usd), `All-in net ${fmtSignedUsd(e1.net_all_in_est_usd)} est.`, {
         badgeText: "ESTIMATE",
         badgeKind: "est",
         tone: toneCls(e1.net_payable_only_est_usd),
-        accent: "var(--blue)",
+        accent: "var(--violet)",
       }),
       makeKpi("Shield Dodged MTM", fmtSignedUsd(e1.counterfactual_mtm_avoided_usd), `${e1.counterfactual_saves_count || 0} counterfactual saves (${fmtUsd(e1.counterfactual_notional_usd)})`, {
         badgeText: "COUNTERFACTUAL",
         badgeKind: "sim",
         tone: "up",
-        accent: "var(--purple)",
+        accent: "var(--lilac)",
       })
     );
 

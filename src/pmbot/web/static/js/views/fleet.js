@@ -56,7 +56,7 @@
     const pb = bot.program_breakdown || {};
     kpis.append(
       makeKpi("Equity", fmtUsd(bot.equity), `Initial ${fmtUsd(bot.initial_bankroll)} · Uptime ${bot.uptime_hours || 0}h`, {
-        accent: state.fleetBot === "live" ? "var(--red)" : "var(--blue)",
+        accent: state.fleetBot === "live" ? "var(--error)" : "var(--violet)",
       }),
       makeKpi("Cash Available", fmtUsd(bot.cash), `${bot.open_positions_count || 0} open positions (val ${fmtUsd(bot.open_value)})`),
       makeKpi("Resting Capital", fmtUsd(bot.resting_at_risk), `${bot.resting_quotes_count || 0} LP quotes · ${bot.closing_offers_count || 0} closing offers`),
@@ -209,7 +209,7 @@
     ctl.textContent = "";
     if (bot.halted_reason) {
       const haltBanner = el("div", "callout-info");
-      haltBanner.style.background = "var(--red-bg)";
+      haltBanner.style.background = "var(--error-surface)";
       haltBanner.style.borderColor = "rgba(242,54,69,0.4)";
       haltBanner.style.color = "#fecaca";
       haltBanner.style.marginTop = "0";
