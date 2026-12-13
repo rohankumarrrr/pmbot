@@ -134,6 +134,7 @@ class LiveSBEConfig:
     weather_min_ev: float = 0.01
     weather_min_bid: float = 0.85
     weather_max_bid: float = 0.98
+    weather_max_market_disagreement: float = 0.25
     duration_s: float | None = None
     watched_zero_fee_series: tuple[str, ...] = (
         "KXBTCD",
@@ -502,6 +503,7 @@ class SBELiveRunner:
             weather_min_bid=self.cfg.weather_min_bid,
             weather_max_bid=self.cfg.weather_max_bid,
             weather_max_quotes=self.cfg.weather_max_quotes,
+            weather_max_market_disagreement=self.cfg.weather_max_market_disagreement,
             duration_s=self.cfg.duration_s,
             client_prefix=SBE_LIVE_CLIENT_PREFIX,
             enable_lip=self.cfg.enable_lip,

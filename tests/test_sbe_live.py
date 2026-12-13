@@ -207,3 +207,78 @@ def test_sbe_live_execution_runner_blocks_orders_when_halted_and_calibrates_weat
             await live.aclose()
 
     asyncio.run(run())
+
+
+def test_reconcile_uses_exchange_portfolio_value_mtm_across_restart_and_crash(tmp_path):
+    """LiveRiskGuard must use Kalshi's exchange-marked portfolio_value_dollars (not cost basis).
+
+    1. On a clean restart with $200 cash + $300 open positions (local open_inventory_cost == $0),
+       equity must evaluate to $500 so it does NOT fire a spurious drawdown halt.
+    2. On an intraday unrealized crash ($300 cash + $50 MTM while cost basis is still $200),
+       equity must evaluate to $350 (< $400 20% drawdown floor), immediately halting and deleting
+       all owned shard order groups.
+    """
+    pem = _pem()
+    deleted_groups: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE" and "/order_groups/" in request.url.path:
+            deleted_groups.append(request.url.path.rsplit("/", 1)[-1])
+            return httpx.Response(204)
+        return httpx.Response(200, json={"orders": []})
+
+    bal_state = {"cash0": "200.0000", "cash2": "0.0000", "pv": "300.0000"}
+
+    class StubClient(KalshiClient):
+        def balance(self):
+            return {
+                "balance_breakdown": [
+                    {"exchange_index": 0, "balance": bal_state["cash0"]},
+                    {"exchange_index": 2, "balance": bal_state["cash2"]},
+                ],
+                "portfolio_value_dollars": bal_state["pv"],
+            }
+
+        def orders(self, **kwargs):
+            return []
+
+        def fills(self, **kwargs):
+            return []
+
+        def positions(self):
+            return []
+
+    async def scenario() -> None:
+        sc = StubClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = LiveSBEConfig(
+            env="demo",
+            db_path=str(tmp_path / "mtm_risk.sqlite"),
+            bankroll_usd=500.0,
+            max_drawdown=0.20,
+            weather_max_market_disagreement=0.22,
+        )
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
+            inner = live.build_execution_runner()
+            assert inner.cfg.weather_max_market_disagreement == pytest.approx(0.22)
+            assert inner._total_open_inventory_cost() == 0.0
+
+            # Step 1: Restart with $200 cash + $300 exchange portfolio value -> $500 equity, NO halt
+            await inner._reconcile_once()
+            assert live.risk.halted_reason is None
+            assert inner._exchange_portfolio_value_usd == pytest.approx(300.0)
+            assert inner.heartbeat_dict()["exchange_portfolio_value_usd"] == pytest.approx(300.0)
+
+            # Step 2: Intraday crash: $300 cash + $50 MTM (even while local cost basis claims $200!)
+            inner.open_inventory_cost["MKT-CRASH"] = 200.0
+            bal_state["cash0"] = "300.0000"
+            bal_state["pv"] = "50.0000"
+            await inner._reconcile_once()
+            assert live.risk.halted_reason is not None and "drawdown" in live.risk.halted_reason
+            assert set(deleted_groups) == {"og-s0", "og-s2"}
+        finally:
+            await live.aclose()
+
+    asyncio.run(scenario())

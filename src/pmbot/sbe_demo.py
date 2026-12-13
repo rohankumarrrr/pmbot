@@ -168,6 +168,7 @@ class DemoGateConfig:
     weather_min_bid: float = 0.80
     weather_max_bid: float = 0.98
     weather_max_quotes: int = 4
+    weather_max_market_disagreement: float = 0.25
     # Engine 2 RFQ winner's-curse shading
     rfq_wc_per_extra_leg: float = 0.005
     rfq_max_live_quotes_per_hour: int = 20
@@ -741,6 +742,7 @@ class SBEDemoGateRunner:
         self._fee_guard_ok: bool = True
         self._fee_violations: list[FeeGuardViolation] = []
         self._shard_balances: dict[int, float] = {}
+        self._exchange_portfolio_value_usd: float | None = None
         self._rfq_timestamps: collections.deque[float] = collections.deque()
         self._last_fill_sync_ts: float = 0.0
         self._last_trade_ts: dict[str, float] = {}
@@ -831,6 +833,10 @@ class SBEDemoGateRunner:
             out[idx] = dollars(row.get("balance"))
         if not out:
             out[0] = dollars(bal.get("balance_dollars") or (float(bal.get("balance") or 0) / 100.0))
+        if bal.get("portfolio_value_dollars") is not None:
+            self._exchange_portfolio_value_usd = dollars(bal.get("portfolio_value_dollars"))
+        elif bal.get("portfolio_value") is not None:
+            self._exchange_portfolio_value_usd = round(float(bal.get("portfolio_value")) / 100.0, 4)
         return out
 
     async def _place_live_order(
@@ -1196,6 +1202,7 @@ class SBEDemoGateRunner:
                         min_ev=self.cfg.weather_min_ev,
                         min_bid=self.cfg.weather_min_bid,
                         max_bid=self.cfg.weather_max_bid,
+                        max_market_disagreement=self.cfg.weather_max_market_disagreement,
                     )
                     self.weather_signals_evaluated += len(cands)
                     shard0_bal = self._shard_balances.get(0, 0.0)
@@ -1495,10 +1502,15 @@ class SBEDemoGateRunner:
         )
         self.store.commit()
         if self.risk_guard is not None:
+            positions_marked = (
+                self._exchange_portfolio_value_usd
+                if self._exchange_portfolio_value_usd is not None
+                else self._total_open_inventory_cost()
+            )
             reason = self.risk_guard.evaluate_equity(
                 shard0_cash_usd=bals.get(0, 0.0),
                 shard2_cash_usd=bals.get(2, 0.0),
-                positions_marked_usd=self._total_open_inventory_cost(),
+                positions_marked_usd=positions_marked,
                 now_ts=now_ts,
             )
             if not reason:
@@ -1737,6 +1749,7 @@ class SBEDemoGateRunner:
             "last_drift": self.last_drift,
             "shard0_bal": self._shard_balances.get(0, 0.0),
             "shard2_bal": self._shard_balances.get(2, 0.0),
+            "exchange_portfolio_value_usd": self._exchange_portfolio_value_usd,
             "order_group_id": self.order_group_id,
         }
 
