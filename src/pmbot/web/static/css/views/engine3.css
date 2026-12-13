@@ -11,7 +11,7 @@
 }
 
 .e3-toolbar-label {
-  font: 500 12px/16px var(--font-ui);
+  font: 500 var(--t-label) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -21,7 +21,7 @@
 }
 
 .e3-since {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--dim);
 }
 
@@ -90,13 +90,13 @@
 }
 
 .e3-q {
-  font: 500 12px/16px var(--font-ui);
+  font: 500 var(--t-label) var(--font-ui);
   color: var(--secondary);
 }
 
 .e3-a {
   margin-top: 2px;
-  font: 400 14px/20px var(--font-ui);
+  font: 400 var(--t-body) var(--font-ui);
   color: var(--body);
 }
 
@@ -113,7 +113,7 @@
 
 .e3-note {
   margin-top: 12px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--dim);
 }
 
@@ -140,12 +140,12 @@
 }
 
 .e3-range-label {
-  font: 500 14px/20px var(--font-ui);
+  font: 500 var(--t-body) var(--font-ui);
   color: var(--body);
 }
 
 .e3-range-count {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-label) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -157,12 +157,12 @@
 }
 
 .e3-range-roi {
-  font: 600 14px/20px var(--font-ui);
+  font: 600 var(--t-body) var(--font-ui);
   color: var(--white);
 }
 
 .e3-range-span {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -222,7 +222,7 @@
   position: absolute;
   top: 0;
   transform: translateX(-50%);
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-label) var(--font-ui);
   color: var(--dim);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
@@ -244,7 +244,7 @@
   margin-top: 16px;
   padding-top: 12px;
   border-top: 1px solid var(--border);
-  font: 400 14px/20px var(--font-ui);
+  font: 400 var(--t-body) var(--font-ui);
   color: var(--body);
 }
 
@@ -281,7 +281,7 @@
 }
 
 .e3-mini-symbol {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-label) var(--font-ui);
   color: var(--dim);
 }
 
@@ -317,12 +317,12 @@
 }
 
 .e3-live-label {
-  font: 500 12px/16px var(--font-ui);
+  font: 500 var(--t-label) var(--font-ui);
   color: var(--secondary);
 }
 
 .e3-live-px {
-  font: 600 14px/20px var(--font-ui);
+  font: 600 var(--t-body) var(--font-ui);
   color: var(--white);
   font-variant-numeric: tabular-nums;
 }
@@ -332,7 +332,7 @@
 }
 
 .e3-ohlc-lead {
-  font: 500 12px/16px var(--font-ui);
+  font: 500 var(--t-label) var(--font-ui);
   color: var(--dim);
 }
 
@@ -369,7 +369,7 @@
 }
 
 .e3-market-sub {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -414,7 +414,7 @@ td.e3-dim {
 
 .e3-card-right {
   flex: none;
-  font: 600 14px/20px var(--font-ui);
+  font: 600 var(--t-body) var(--font-ui);
   color: var(--body);
   font-variant-numeric: tabular-nums;
 }
@@ -429,12 +429,12 @@ td.e3-dim {
 
 .e3-card-detail {
   min-width: 0;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--body);
 }
 
 .e3-card-foot {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 

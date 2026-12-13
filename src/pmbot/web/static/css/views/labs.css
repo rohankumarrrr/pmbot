@@ -45,7 +45,7 @@
 
 .labs-gate-stage {
   margin-top: -8px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -61,7 +61,7 @@
   align-items: baseline;
   justify-content: space-between;
   gap: 4px 12px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -83,7 +83,7 @@
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  font: 400 14px/20px var(--font-ui);
+  font: 400 var(--t-body) var(--font-ui);
 }
 
 .labs-checklist li.met .labs-check-text {
@@ -182,13 +182,13 @@
 }
 
 .labs-entry-when {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
   font-variant-numeric: tabular-nums;
 }
 
 .labs-entry-title {
-  font: 500 14px/20px var(--font-ui);
+  font: 500 var(--t-body) var(--font-ui);
   color: var(--white);
   overflow-wrap: anywhere;
 }
@@ -217,7 +217,7 @@
   flex-direction: column;
   gap: 4px;
   margin-top: 12px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -286,5 +286,14 @@
 
   .labs-log-line .log-txt {
     flex-basis: 100%;
+  }
+
+  .labs-gate-head {
+    flex-wrap: wrap;
+    gap: 6px 12px;
+  }
+
+  .labs-gate-name {
+    flex: 1 1 220px;
   }
 }

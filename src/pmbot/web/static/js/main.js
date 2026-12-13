@@ -7,6 +7,15 @@
   const PRICE_FLASH_MS = 600;
   const TIP_MARGIN = 8;
   const TIP_GAP = 8;
+  const STALE_AFTER_MS = 20000;
+  const STALE_ON_RETURN_MS = 5000;
+  const WATCHDOG_MS = 10000;
+  const RETRY_MS = 5000;
+  const EDGE_SLACK = 2;
+  const FADING = ".edge-fade, .table-wrap, .seg";
+  const TIP_BUTTONS = ".explain-dot, .conn-dot";
+  const compactChrome = window.matchMedia("(max-width: 640px), (hover: none) and (pointer: coarse) and (max-height: 500px)");
+  const calmMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
   const CONNECTION_WORDS = {
     connecting: "Connecting",
@@ -71,6 +80,10 @@
       const r = anchor.getBoundingClientRect();
       const vw = document.documentElement.clientWidth;
       const vh = window.innerHeight;
+      if (r.bottom < 0 || r.top > vh || (r.width === 0 && r.height === 0)) {
+        hide();
+        return;
+      }
       const tw = tip.offsetWidth;
       const th = tip.offsetHeight;
       const left = Math.max(TIP_MARGIN, Math.min(r.left + r.width / 2 - tw / 2, vw - TIP_MARGIN - tw));
@@ -82,7 +95,7 @@
 
     const release = () => {
       if (!anchor) return;
-      if (anchor.classList.contains("explain-dot")) anchor.removeAttribute("aria-expanded");
+      if (anchor.matches(TIP_BUTTONS)) anchor.removeAttribute("aria-expanded");
       else if (anchor.getAttribute("aria-describedby") === tip.id) anchor.removeAttribute("aria-describedby");
     };
 
@@ -91,7 +104,7 @@
       anchor = target;
       pinned = pin;
       tip.textContent = target.dataset.explain;
-      if (target.classList.contains("explain-dot")) target.setAttribute("aria-expanded", "true");
+      if (target.matches(TIP_BUTTONS)) target.setAttribute("aria-expanded", "true");
       else target.setAttribute("aria-describedby", tip.id);
       tip.classList.add("show");
       place();
@@ -107,10 +120,10 @@
     const isTapLike = (ev) =>
       (ev.pointerType && ev.pointerType !== "mouse") || window.matchMedia("(hover: none)").matches || window.innerWidth <= 640;
 
-    const actsOnItsOwn = (node) => node.matches("button:not(.explain-dot), a, input, select, textarea, [role='button'], [data-tab], [data-jump]");
+    const actsOnItsOwn = (node) => !node.matches(TIP_BUTTONS) && node.matches("button, a, input, select, textarea, [role='button'], [data-tab], [data-jump]");
 
     const onClick = (ev) => {
-      const dot = ev.target.closest(".explain-dot");
+      const dot = ev.target.closest(TIP_BUTTONS);
       if (dot) {
         ev.preventDefault();
         ev.stopPropagation();
@@ -193,11 +206,48 @@
     explainTip.restore(kept);
   };
 
+  const describeConnection = () => {
+    const dot = $("conn-dot");
+    if (!dot) return;
+    const kind = dot.dataset.state || "connecting";
+    const synced = state.pulse && state.pulse.ts ? ` Last update ${fmtClock(state.pulse.ts)}.` : "";
+    const words = `${CONNECTION_WORDS[kind] || CONNECTION_WORDS.connecting}.${synced}`;
+    dot.dataset.explain = words;
+    dot.setAttribute("aria-label", `Connection: ${words}`);
+  };
+
   const setConnection = (kind) => {
     const pill = $("conn-pill");
     if (!pill) return;
     pill.dataset.state = kind;
     $("conn-label").textContent = CONNECTION_WORDS[kind] || CONNECTION_WORDS.connecting;
+    const dot = $("conn-dot");
+    if (dot) dot.dataset.state = kind;
+    describeConnection();
+  };
+
+  const fadeEdges = (node) => {
+    const room = node.scrollWidth - node.clientWidth;
+    node.classList.toggle("fade-start", room > EDGE_SLACK && node.scrollLeft > EDGE_SLACK);
+    node.classList.toggle("fade-end", room > EDGE_SLACK && room - node.scrollLeft > EDGE_SLACK);
+  };
+
+  const fadeAll = (root) => {
+    for (const node of root.querySelectorAll(FADING)) fadeEdges(node);
+  };
+
+  const placeChrome = () => {
+    const real = $("fpill-real");
+    const side = $("topbar-side");
+    if (!real || !side) return;
+    if (compactChrome.matches) {
+      $("brand-status").prepend(real);
+      $("phone-status").append(side);
+    } else {
+      $("fleet-pills").prepend(real);
+      $("topbar").append(side);
+    }
+    fadeAll(document);
   };
 
   const goTo = (tab, bot) => {
@@ -304,6 +354,7 @@
   const updateTopbar = (pulse, snapshot) => {
     if (!pulse) return;
     $("last-sync").textContent = fmtClock(pulse.ts);
+    describeConnection();
     updatePrices(pulse);
     const hb = pulse.heartbeat;
     if (hb) {
@@ -313,23 +364,31 @@
     updateFleetPills(pulse, snapshot);
   };
 
+  const activeView = () => document.querySelector(".view.active");
+
   const renderActiveTab = () => {
     requestAnimationFrame(() => {
       const view = views.get(state.tab);
       if (view) renderView(view.render);
+      const section = activeView();
+      if (section) fadeAll(section);
     });
   };
 
   const tabButtons = () => Array.from(document.querySelectorAll(".tab"));
 
-  const revealTab = (btn) => {
+  const revealTab = (btn, smooth) => {
     const strip = btn.parentElement;
-    if (!strip || strip.scrollWidth <= strip.clientWidth) return;
-    const left = btn.offsetLeft - strip.offsetLeft;
-    const right = left + btn.offsetWidth;
-    if (left < strip.scrollLeft) strip.scrollTo({ left: Math.max(0, left - 16) });
-    else if (right > strip.scrollLeft + strip.clientWidth) strip.scrollTo({ left: right - strip.clientWidth + 16 });
+    if (!strip || strip.scrollWidth <= strip.clientWidth + EDGE_SLACK) return;
+    const stripBox = strip.getBoundingClientRect();
+    const box = btn.getBoundingClientRect();
+    const centred = strip.scrollLeft + box.left + box.width / 2 - (stripBox.left + stripBox.width / 2);
+    const left = Math.max(0, Math.min(centred, strip.scrollWidth - strip.clientWidth));
+    if (Math.abs(left - strip.scrollLeft) < 1) return;
+    strip.scrollTo({ left, behavior: smooth && !calmMotion.matches ? "smooth" : "auto" });
   };
+
+  const activeTabButton = () => tabButtons().find((btn) => btn.dataset.tab === state.tab);
 
   const switchTab = (tabName) => {
     if (!views.has(tabName)) return;
@@ -340,7 +399,7 @@
       btn.classList.toggle("active", active);
       if (active) {
         btn.setAttribute("aria-current", "page");
-        revealTab(btn);
+        revealTab(btn, true);
       } else {
         btn.removeAttribute("aria-current");
       }
@@ -351,9 +410,28 @@
     renderActiveTab();
   };
 
+  const wireChrome = () => {
+    placeChrome();
+    compactChrome.addEventListener("change", () => {
+      placeChrome();
+      const btn = activeTabButton();
+      if (btn) revealTab(btn, false);
+    });
+    document.addEventListener(
+      "scroll",
+      (ev) => {
+        const node = ev.target;
+        if (node instanceof Element && node.matches(FADING)) fadeEdges(node);
+      },
+      { capture: true, passive: true },
+    );
+    window.addEventListener("resize", () => fadeAll(document), { passive: true });
+  };
+
   const wireControls = () => {
     explainTip.wire();
     buildFleetPills();
+    wireChrome();
 
     for (const btn of tabButtons()) {
       btn.addEventListener("click", () => switchTab(btn.dataset.tab));
@@ -392,10 +470,46 @@
     renderActiveTab();
   };
 
+  const link = { stream: null, heardAt: 0, retry: 0 };
+
+  const heard = () => {
+    link.heardAt = Date.now();
+  };
+
+  const streamOpen = () => Boolean(link.stream) && link.stream.readyState === EventSource.OPEN;
+
+  const fetchSnapshot = async () => {
+    const askedAt = Date.now();
+    try {
+      const resp = await fetch("/api/snapshot", { cache: "no-store" });
+      if (!resp.ok) throw new Error(`snapshot ${resp.status}`);
+      const data = await resp.json();
+      if (link.heardAt > askedAt) return;
+      heard();
+      onSnapshot(data);
+    } catch (_err) {
+      if (!streamOpen()) setConnection("offline");
+    }
+  };
+
   const connectStream = () => {
+    if (link.stream) link.stream.close();
+    clearTimeout(link.retry);
     const es = new EventSource("/api/stream");
-    es.onopen = () => setConnection("live");
-    es.onerror = () => setConnection("reconnecting");
+    link.stream = es;
+    es.onopen = () => {
+      heard();
+      setConnection("live");
+    };
+    es.onerror = () => {
+      if (link.stream !== es) return;
+      if (es.readyState === EventSource.CLOSED) {
+        setConnection("offline");
+        link.retry = setTimeout(revive, RETRY_MS);
+      } else {
+        setConnection("reconnecting");
+      }
+    };
     es.addEventListener("snapshot", (ev) => {
       let data;
       try {
@@ -403,6 +517,7 @@
       } catch (_err) {
         return;
       }
+      heard();
       setConnection("live");
       onSnapshot(data);
     });
@@ -412,6 +527,7 @@
       } catch (_err) {
         return;
       }
+      heard();
       setConnection("live");
       updateTopbar(state.pulse, state.snapshot);
       const view = views.get(state.tab);
@@ -419,16 +535,33 @@
     });
   };
 
+  const isStale = (quietMs) => Date.now() - link.heardAt > quietMs || !link.stream || link.stream.readyState === EventSource.CLOSED;
+
+  const revive = (quietMs = STALE_AFTER_MS) => {
+    if (document.visibilityState !== "visible" || !isStale(quietMs)) return;
+    setConnection("reconnecting");
+    fetchSnapshot();
+    connectStream();
+  };
+
+  const reviveOnReturn = () => revive(STALE_ON_RETURN_MS);
+
+  const wireRevival = () => {
+    document.addEventListener("visibilitychange", reviveOnReturn);
+    window.addEventListener("pageshow", (ev) => {
+      if (ev.persisted) reviveOnReturn();
+    });
+    window.addEventListener("online", reviveOnReturn);
+    window.addEventListener("focus", reviveOnReturn);
+    setInterval(revive, WATCHDOG_MS);
+  };
+
   const bootstrap = async () => {
     wireControls();
     setConnection("connecting");
-    try {
-      const resp = await fetch("/api/snapshot", { cache: "no-store" });
-      if (resp.ok) onSnapshot(await resp.json());
-    } catch (_err) {
-      setConnection("offline");
-    }
+    await fetchSnapshot();
     connectStream();
+    wireRevival();
   };
 
   PM.switchTab = switchTab;

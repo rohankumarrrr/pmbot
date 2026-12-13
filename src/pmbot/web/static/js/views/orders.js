@@ -9,6 +9,8 @@
   const FILLS_PREVIEW = 8;
 
   const ui = { acct: "sbe_live", allFills: false, key: "" };
+  const phoneLayout = window.matchMedia("(max-width: 640px)");
+  const calmMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
 
   const TEXT = {
     side: "Which answer the order bets on. A Yes contract pays $1 if the answer turns out to be yes; a No contract pays $1 if it turns out no.",
@@ -858,6 +860,7 @@
     const accounts = buildAccounts(snap);
     if (!accounts.some((a) => a.id === ui.acct)) ui.acct = (accounts.find((a) => a.lit) || accounts[0]).id;
     const selected = accounts.find((a) => a.id === ui.acct);
+    $("view-orders").dataset.picked = selected.lit ? "lead" : selected.real ? "retired" : "practice";
     const key = JSON.stringify([ui.acct, ui.allFills, Math.floor(nowSec() / 60), accounts]);
     if (key === ui.key) return;
     ui.key = key;
@@ -868,6 +871,15 @@
       const again = $("view-orders").querySelector(hook);
       if (again) again.focus({ preventScroll: true });
     }
+  };
+
+  const showDetailOnPhone = () => {
+    const detail = $("ord-detail");
+    if (!phoneLayout.matches || !detail) return;
+    const top = detail.getBoundingClientRect().top;
+    const margin = parseFloat(getComputedStyle(detail).scrollMarginTop) || 0;
+    if (top >= margin - 1 && top < window.innerHeight * 0.55) return;
+    detail.scrollIntoView({ block: "start", behavior: calmMotion.matches ? "auto" : "smooth" });
   };
 
   const wireOrders = () => {
@@ -881,6 +893,7 @@
           ui.allFills = false;
         }
         renderOrders();
+        showDetailOnPhone();
         return;
       }
       const toggle = ev.target.closest("[data-action='fills-toggle']");

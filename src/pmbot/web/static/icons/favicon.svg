@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<defs>
+<linearGradient id="glass" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#141318"/><stop offset="1" stop-color="#060508"/></linearGradient>
+<radialGradient id="glow" gradientUnits="userSpaceOnUse" cx="32.0" cy="64" r="64" gradientTransform="translate(0 25.6) scale(1 0.6)"><stop offset="0" stop-color="#706CBB" stop-opacity="0.45"/><stop offset="1" stop-color="#706CBB" stop-opacity="0"/></radialGradient>
+<linearGradient id="rim" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/><stop offset="0.4" stop-color="#FFFFFF" stop-opacity="0"/><stop offset="0.6" stop-color="#706CBB" stop-opacity="0"/><stop offset="1" stop-color="#706CBB"/></linearGradient>
+<clipPath id="shape"><rect width="64" height="64" rx="14.40"/></clipPath>
+<clipPath id="tile"><rect width="64" height="64" rx="14.40"/></clipPath>
+</defs>
+<g clip-path="url(#shape)">
+<rect width="64" height="64" fill="url(#glass)"/>
+<rect width="64" height="64" fill="url(#glow)"/>
+<rect width="64" height="64" rx="14.40" fill="none" stroke="url(#rim)" stroke-width="3.84" clip-path="url(#tile)"/>
+<path d="M12.16 43.35 L24.79 28.92 L33.80 37.93 L51.84 18.09" fill="none" stroke="#FFFFFF" stroke-width="6.40" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+</svg>

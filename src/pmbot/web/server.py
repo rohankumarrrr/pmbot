@@ -230,6 +230,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             mime = "text/css; charset=utf-8"
         elif candidate.suffix == ".html":
             mime = "text/html; charset=utf-8"
+        elif candidate.suffix == ".webmanifest":
+            mime = "application/manifest+json"
         cache = "public, max-age=86400" if "lightweight-charts" in candidate.name else "no-cache"
         self._send_bytes(candidate.read_bytes(), mime or "application/octet-stream", cache_control=cache)
 

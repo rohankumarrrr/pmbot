@@ -35,7 +35,7 @@
 }
 
 .fleet-room-foot {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -61,8 +61,10 @@
   transition: border-color 150ms var(--ease), background-color 150ms var(--ease);
 }
 
-.fleet-pick:not(.lit):hover {
-  border-color: var(--field-edge);
+@media (hover: hover) {
+  .fleet-pick:not(.lit):hover {
+    border-color: var(--field-edge);
+  }
 }
 
 .fleet-pick:not(.lit).selected {
@@ -75,8 +77,10 @@
   transition: box-shadow 150ms var(--ease);
 }
 
-.fleet-pick.lit:hover {
-  box-shadow: inset 0 0 0 1px var(--field-edge);
+@media (hover: hover) {
+  .fleet-pick.lit:hover {
+    box-shadow: inset 0 0 0 1px var(--field-edge);
+  }
 }
 
 .fleet-pick.lit.selected {
@@ -95,14 +99,14 @@
 }
 
 .fleet-pick-name {
-  font: 500 14px/20px var(--font-ui);
+  font: 500 var(--t-body) var(--font-ui);
   color: var(--white);
 }
 
 
 .fleet-pick-meaning {
   min-height: 32px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -120,7 +124,7 @@
 }
 
 .fleet-pick-sub {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -152,7 +156,7 @@
 }
 
 .fleet-callout-note {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
   overflow-wrap: anywhere;
 }
@@ -213,17 +217,17 @@
 }
 
 .fleet-prog-label {
-  font: 500 14px/20px var(--font-ui);
+  font: 500 var(--t-body) var(--font-ui);
   color: var(--body);
 }
 
 .fleet-prog-detail {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 
 .fleet-prog-amount {
-  font: 600 14px/20px var(--font-ui);
+  font: 600 var(--t-body) var(--font-ui);
   color: var(--white);
   font-variant-numeric: tabular-nums;
   text-align: right;
@@ -250,7 +254,7 @@
 }
 
 .fleet-paid-of {
-  font: 400 14px/20px var(--font-ui);
+  font: 400 var(--t-body) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -258,7 +262,7 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -288,19 +292,19 @@
 
 .fleet-bar-label {
   min-width: 0;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-label) var(--font-ui);
   color: var(--secondary);
 }
 
 .fleet-bar-value {
   flex: none;
-  font: 500 12px/16px var(--font-ui);
+  font: 500 var(--t-label) var(--font-ui);
   color: var(--body);
   font-variant-numeric: tabular-nums;
 }
 
 .fleet-quiet {
-  font: 400 14px/20px var(--font-ui);
+  font: 400 var(--t-body) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -329,7 +333,7 @@
 }
 
 .fleet-override-values {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
   overflow-wrap: anywhere;
 }
@@ -374,7 +378,7 @@
 }
 
 .fleet-market-title {
-  font: 400 14px/20px var(--font-ui);
+  font: 400 var(--t-body) var(--font-ui);
   color: var(--body);
 }
 
@@ -435,7 +439,7 @@
 }
 
 .fleet-facts dd {
-  font: 400 14px/20px var(--font-ui);
+  font: 400 var(--t-body) var(--font-ui);
   color: var(--body);
   font-variant-numeric: tabular-nums;
 }
@@ -557,7 +561,7 @@
 
   #view-fleet .fleet-stackable td::before {
     content: attr(data-label);
-    font: 400 12px/16px var(--font-ui);
+    font: 400 var(--t-label) var(--font-ui);
     color: var(--secondary);
   }
 
@@ -590,5 +594,9 @@
 
   .fleet-facts dt:first-of-type + dd {
     padding-top: 0;
+  }
+
+  #view-fleet .fleet-stackable td.fleet-detail {
+    overflow-wrap: anywhere;
   }
 }

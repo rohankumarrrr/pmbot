@@ -3,6 +3,7 @@ from __future__ import annotations
 import gzip
 import json
 import sqlite3
+import struct
 import threading
 import time
 import urllib.error
@@ -35,13 +36,24 @@ class _StaticAssetRefs(HTMLParser):
         super().__init__()
         self.stylesheets: list[str] = []
         self.scripts: list[str] = []
+        self.links: dict[str, list[dict[str, str | None]]] = {}
+        self.metas: dict[str, str | None] = {}
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr = dict(attrs)
         if tag == "link" and attr.get("rel") == "stylesheet" and attr.get("href"):
             self.stylesheets.append(attr["href"])
+        elif tag == "link" and attr.get("rel") and attr.get("href"):
+            self.links.setdefault(str(attr["rel"]), []).append(attr)
+        elif tag == "meta" and attr.get("name"):
+            self.metas[str(attr["name"])] = attr.get("content")
         elif tag == "script" and attr.get("src"):
             self.scripts.append(attr["src"])
+
+
+def _png_size(body: bytes) -> tuple[int, int]:
+    assert body[:8] == b"\x89PNG\r\n\x1a\n"
+    return struct.unpack(">II", body[16:24])
 
 
 def _build_synthetic_sbe_db(path: Path) -> None:
@@ -318,6 +330,58 @@ def test_dashboard_http_and_sse_server_end_to_end(tmp_path):
             assert "event: pulse" in events_seen
     finally:
         store.stop()
+        httpd.shutdown()
+        httpd.server_close()
+        th.join(timeout=2.0)
+
+
+def test_home_screen_manifest_and_every_icon_serve_with_their_declared_type_and_size(tmp_path):
+    store = DashboardStore(root_dir=tmp_path, allow_ssh=False, market_cache=MarketMetaCache(fetcher=lambda tickers: {}))
+    httpd = DashboardHTTPServer(("127.0.0.1", 0), store)
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    def fetch(path: str) -> tuple[str, bytes]:
+        with urllib.request.urlopen(f"{base}{path}", timeout=5) as r:
+            assert r.status == 200, path
+            return r.headers.get("Content-Type", ""), r.read()
+
+    try:
+        _, page = fetch("/")
+        refs = _StaticAssetRefs()
+        refs.feed(page.decode("utf-8"))
+        assert refs.metas["theme-color"] == "#0A080D"
+        assert refs.metas["apple-mobile-web-app-capable"] == "yes"
+        assert refs.metas["mobile-web-app-capable"] == "yes"
+        assert refs.metas["apple-mobile-web-app-status-bar-style"] == "black-translucent"
+        assert refs.metas["apple-mobile-web-app-title"] == "pmbot"
+        assert "viewport-fit=cover" in str(refs.metas["viewport"])
+
+        [manifest_link] = refs.links["manifest"]
+        manifest_type, manifest_body = fetch(str(manifest_link["href"]))
+        assert manifest_type == "application/manifest+json"
+        manifest = json.loads(manifest_body)
+        assert manifest["name"] == manifest["short_name"] == "pmbot"
+        assert manifest["display"] == "standalone"
+        assert manifest["start_url"] == manifest["scope"] == "/"
+        assert manifest["background_color"] == manifest["theme_color"] == "#0A080D"
+        assert {icon["sizes"] for icon in manifest["icons"]} >= {"192x192", "512x512"}
+        assert any(icon.get("purpose") == "maskable" for icon in manifest["icons"])
+
+        declared = [(icon["src"], icon["type"], icon["sizes"]) for icon in manifest["icons"]]
+        declared += [(str(link["href"]), str(link.get("type") or "image/png"), link.get("sizes")) for link in refs.links["icon"]]
+        [touch] = refs.links["apple-touch-icon"]
+        declared.append((str(touch["href"]), "image/png", "180x180"))
+        for src, kind, sizes in declared:
+            served_type, body = fetch(src)
+            assert served_type == kind, src
+            if kind == "image/png":
+                width, height = _png_size(body)
+                assert f"{width}x{height}" == sizes, src
+            else:
+                assert body.lstrip().startswith(b"<svg"), src
+    finally:
         httpd.shutdown()
         httpd.server_close()
         th.join(timeout=2.0)

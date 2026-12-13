@@ -5,7 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#0A080D">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="pmbot">
+  <meta name="format-detection" content="telephone=no, date=no, address=no, email=no">
   <title>pmbot · Quant terminal</title>
+  <link rel="manifest" href="/static/manifest.webmanifest">
+  <link rel="icon" href="/static/icons/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/static/icons/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="/static/icons/apple-touch-icon.png" sizes="180x180">
   <link rel="stylesheet" href="/static/css/base.css">
   <link rel="stylesheet" href="/static/css/views/command.css">
   <link rel="stylesheet" href="/static/css/views/orders.css">
@@ -30,7 +39,7 @@
 <body>
   <div class="shell">
     <div class="chrome">
-      <header class="topbar">
+      <header class="topbar" id="topbar">
         <div class="brand">
           <span class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 16 16" fill="none"><path d="M2.5 11.5 6 7.5l2.5 2.5 5-5.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -43,9 +52,12 @@
               <span>Updated <span id="last-sync">--</span></span>
             </div>
           </div>
+          <div class="brand-status" id="brand-status">
+            <button type="button" class="conn-dot" id="conn-dot" data-state="connecting" data-explain="Connecting to the bot's records." aria-label="Connection: connecting to the bot's records."><i class="dot"></i></button>
+          </div>
         </div>
 
-        <div class="topbar-side">
+        <div class="topbar-side edge-fade" id="topbar-side">
           <div class="fleet-pills" id="fleet-pills" aria-label="Bots"></div>
           <div class="market-strip" id="ticker-strip">
             <button type="button" class="tick-chip" data-jump="engine3" data-asset="BRTI" data-explain="Bitcoin's live price from the CF Benchmarks index the crypto bets track. Opens Crypto bets.">
@@ -70,7 +82,7 @@
         </div>
       </header>
 
-      <nav class="tabs" id="tabs" aria-label="Dashboard views">
+      <nav class="tabs edge-fade" id="tabs" aria-label="Dashboard views">
         <button type="button" class="tab active" data-tab="command" aria-current="page" aria-keyshortcuts="1">Overview</button>
         <button type="button" class="tab" data-tab="orders" aria-keyshortcuts="2">Orders</button>
         <button type="button" class="tab" data-tab="engine1" aria-keyshortcuts="3">Liquidity rewards</button>
@@ -81,6 +93,7 @@
         <button type="button" class="tab" data-tab="labs" aria-keyshortcuts="8">Tests &amp; research</button>
       </nav>
     </div>
+    <div class="phone-status" id="phone-status" aria-label="Practice bots and prices"></div>
 
     <main class="main">
       <section class="view active" id="view-command">

@@ -19,7 +19,7 @@
 }
 
 .e2-stage-name {
-  font: 400 14px/20px var(--font-ui);
+  font: 400 var(--t-body) var(--font-ui);
   color: var(--body);
 }
 
@@ -31,13 +31,13 @@
 }
 
 .e2-stage-num {
-  font: 500 14px/20px var(--font-ui);
+  font: 500 var(--t-body) var(--font-ui);
   color: var(--white);
 }
 
 .e2-stage-pct {
   min-width: 48px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-label) var(--font-ui);
   color: var(--secondary);
   text-align: right;
 }
@@ -85,10 +85,16 @@
   opacity: 0.85;
 }
 
-.e2-col:hover .e2-col-bar,
 .e2-col[aria-describedby] .e2-col-bar {
   opacity: 1;
   background: color-mix(in srgb, var(--sky) 55%, var(--white));
+}
+
+@media (hover: hover) {
+  .e2-col:hover .e2-col-bar {
+    opacity: 1;
+    background: color-mix(in srgb, var(--sky) 55%, var(--white));
+  }
 }
 
 .e2-col-peak {
@@ -96,7 +102,7 @@
   bottom: calc(var(--h) + 4px);
   left: 50%;
   transform: translateX(-50%);
-  font: 500 12px/16px var(--font-ui);
+  font: 500 var(--t-label) var(--font-ui);
   color: var(--body);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
@@ -115,7 +121,7 @@
   flex: 1 1 0;
   justify-content: center;
   min-width: 0;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-label) var(--font-ui);
   color: var(--secondary);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
@@ -129,7 +135,7 @@
 }
 
 .e2-leg-label {
-  font: 400 14px/20px var(--font-ui);
+  font: 400 var(--t-body) var(--font-ui);
   color: var(--body);
 }
 
@@ -153,13 +159,13 @@
 }
 
 .e2-leg-num {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-label) var(--font-ui);
   color: var(--body);
 }
 
 .e2-leg-pct {
   min-width: 40px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-label) var(--font-ui);
   color: var(--secondary);
   text-align: right;
 }
@@ -189,7 +195,7 @@
 }
 
 .e2-avg-label {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-label) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -207,7 +213,7 @@
   grid-column: 1 / -1;
   margin: 0 0 14px;
   max-width: 60ch;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -255,12 +261,12 @@
 }
 
 .e2-card-bets {
-  font: 500 14px/20px var(--font-ui);
+  font: 500 var(--t-body) var(--font-ui);
   color: var(--body);
 }
 
 .e2-card-when {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -277,13 +283,13 @@
 }
 
 .e2-card-cell dt {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-label) var(--font-ui);
   color: var(--secondary);
 }
 
 .e2-card-cell dd {
   margin: 0;
-  font: 400 14px/20px var(--font-ui);
+  font: 400 var(--t-body) var(--font-ui);
   color: var(--body);
   font-variant-numeric: tabular-nums;
 }
@@ -317,8 +323,12 @@
   }
 
   .e2-legs {
-    grid-template-columns: 44px minmax(0, 1fr) auto;
+    grid-template-columns: max-content minmax(0, 1fr) auto;
     gap: 14px 10px;
+  }
+
+  .e2-leg-label {
+    white-space: nowrap;
   }
 
   .e2-leg-pct {

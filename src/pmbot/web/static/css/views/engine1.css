@@ -27,7 +27,7 @@
 }
 
 .e1-hero-label {
-  font: 500 14px/20px var(--font-ui);
+  font: 500 var(--t-body) var(--font-ui);
   color: var(--body);
 }
 
@@ -64,12 +64,12 @@
 }
 
 .e1-sum-label {
-  font: 400 14px/20px var(--font-ui);
+  font: 400 var(--t-body) var(--font-ui);
   color: var(--secondary);
 }
 
 .e1-sum-val {
-  font: 500 14px/20px var(--font-ui);
+  font: 500 var(--t-body) var(--font-ui);
   color: var(--body);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -82,7 +82,7 @@
 .e1-hero-foot {
   margin-top: auto;
   padding-top: 12px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -93,7 +93,7 @@
 
 .e1-board-note {
   margin: -4px 0 12px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -147,7 +147,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
   white-space: nowrap;
 }
@@ -161,14 +161,14 @@
 }
 
 .e1-floor-usd {
-  font: 500 14px/20px var(--font-ui);
+  font: 500 var(--t-body) var(--font-ui);
   color: var(--white);
   font-variant-numeric: tabular-nums;
 }
 
 .e1-floor-state {
   min-width: 64px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
   text-align: right;
   font-variant-numeric: tabular-nums;
@@ -219,7 +219,7 @@
 }
 
 .e1-total-label {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-label) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -285,7 +285,7 @@
 
 .e1-card-result {
   flex: none;
-  font: 600 14px/20px var(--font-ui);
+  font: 600 var(--t-body) var(--font-ui);
   font-variant-numeric: tabular-nums;
 }
 
@@ -298,7 +298,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 4px 8px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -316,13 +316,13 @@
 }
 
 .e1-card-cell dt {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-label) var(--font-ui);
   color: var(--secondary);
 }
 
 .e1-card-cell dd {
   margin: 0;
-  font: 400 14px/20px var(--font-ui);
+  font: 400 var(--t-body) var(--font-ui);
   color: var(--body);
   font-variant-numeric: tabular-nums;
 }
@@ -364,15 +364,34 @@
     align-items: flex-start;
   }
 
-  .e1-reasons {
-    grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr) 44px;
-  }
-
   .e1-totals {
     gap: 12px 24px;
   }
 
   .e1-floor-state {
     min-width: 0;
+  }
+
+  .e1-reasons {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-auto-flow: row dense;
+    gap: 6px 12px;
+  }
+
+  .e1-reasons .hbar-label {
+    grid-column: 1;
+  }
+
+  .e1-reasons .hbar-value {
+    grid-column: 2;
+  }
+
+  .e1-reasons .bar-track {
+    grid-column: 1 / -1;
+    margin-bottom: 8px;
+  }
+
+  .e1-reason-label .term-label {
+    white-space: normal;
   }
 }

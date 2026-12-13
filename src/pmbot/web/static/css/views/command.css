@@ -25,7 +25,7 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font: 500 14px/20px var(--font-ui);
+  font: 500 var(--t-body) var(--font-ui);
   color: var(--body);
 }
 
@@ -39,7 +39,7 @@
 
 .cmd-hero-delta {
   margin-top: 6px;
-  font: 400 14px/20px var(--font-ui);
+  font: 400 var(--t-body) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -93,12 +93,12 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font: 500 12px/16px var(--font-ui);
+  font: 500 var(--t-label) var(--font-ui);
   color: var(--secondary);
 }
 
 .cmd-room-val {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--body);
   font-variant-numeric: tabular-nums;
 }
@@ -108,7 +108,7 @@
   align-items: center;
   gap: 8px;
   margin-top: 12px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -136,14 +136,14 @@
 
 .cmd-order-q {
   overflow: hidden;
-  font: 500 14px/20px var(--font-ui);
+  font: 500 var(--t-body) var(--font-ui);
   color: var(--body);
   white-space: nowrap;
   text-overflow: ellipsis;
 }
 
 .cmd-order-meta {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -182,7 +182,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font: 500 12px/16px var(--font-ui);
+  font: 500 var(--t-label) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -206,7 +206,7 @@
 
 .cmd-hero-note-text {
   max-width: 72ch;
-  font: 400 14px/20px var(--font-ui);
+  font: 400 var(--t-body) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -246,7 +246,7 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -260,9 +260,11 @@
   transition: transform 150ms var(--ease), color 150ms var(--ease);
 }
 
-.cmd-link:hover .cmd-arrow {
-  color: var(--white);
-  transform: translateX(2px);
+@media (hover: hover) {
+  .cmd-link:hover .cmd-arrow {
+    color: var(--white);
+    transform: translateX(2px);
+  }
 }
 
 .cmd-practice {
@@ -288,13 +290,17 @@
   grid-column: span 3;
 }
 
-.cmd-card:hover {
-  border-color: var(--field-edge);
+@media (hover: hover) {
+  .cmd-card:hover {
+    border-color: var(--field-edge);
+  }
 }
 
-.cmd-card:hover .cmd-card-go {
-  color: var(--white);
-  transform: translateX(2px);
+@media (hover: hover) {
+  .cmd-card:hover .cmd-card-go {
+    color: var(--white);
+    transform: translateX(2px);
+  }
 }
 
 .cmd-card-head {
@@ -318,7 +324,7 @@
 
 .cmd-card-what {
   margin-top: 2px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -336,7 +342,7 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font: 500 12px/16px var(--font-ui);
+  font: 500 var(--t-label) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -369,7 +375,7 @@
 
 .cmd-fact-val {
   flex: none;
-  font: 500 14px/20px var(--font-ui);
+  font: 500 var(--t-body) var(--font-ui);
   color: var(--body);
   text-align: right;
   font-variant-numeric: tabular-nums;
@@ -381,7 +387,7 @@
   gap: 8px;
   margin-top: auto;
   padding-top: 16px;
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
 }
 
@@ -466,7 +472,7 @@
 }
 
 .cmd-svc-label {
-  font: 500 14px/20px var(--font-ui);
+  font: 500 var(--t-body) var(--font-ui);
   color: var(--body);
   white-space: nowrap;
 }
@@ -479,7 +485,7 @@
 }
 
 .cmd-svc-meta {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -506,7 +512,7 @@
 }
 
 .cmd-tape-val {
-  font: 400 12px/16px var(--font-ui);
+  font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);
   font-variant-numeric: tabular-nums;
 }
@@ -674,6 +680,12 @@
   .cmd-svc-meta {
     width: 100%;
     padding-left: 15px;
+  }
+
+  .cmd-order-q {
+    overflow: visible;
+    white-space: normal;
+    text-overflow: clip;
   }
 }
 
