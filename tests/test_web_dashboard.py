@@ -7,6 +7,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,20 @@ from pmbot.web.collectors import (
 )
 from pmbot.web.readonly_db import open_readonly
 from pmbot.web.server import DashboardHTTPServer, DashboardStore
+
+
+class _StaticAssetRefs(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.stylesheets: list[str] = []
+        self.scripts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr = dict(attrs)
+        if tag == "link" and attr.get("rel") == "stylesheet" and attr.get("href"):
+            self.stylesheets.append(attr["href"])
+        elif tag == "script" and attr.get("src"):
+            self.scripts.append(attr["src"])
 
 
 def _build_synthetic_sbe_db(path: Path) -> None:
@@ -259,10 +274,15 @@ def test_dashboard_http_and_sse_server_end_to_end(tmp_path):
             assert "PMBOT" in html
             assert "lightweight-charts.standalone.production.js" in html
 
-        for asset in ("app.css", "app.js", "lightweight-charts.standalone.production.js"):
-            with urllib.request.urlopen(f"{base}/static/{asset}", timeout=5) as r:
-                assert r.status == 200
-                assert len(r.read()) > 100
+        refs = _StaticAssetRefs()
+        refs.feed(html)
+        stylesheets = [href for href in refs.stylesheets if href.startswith("/static/")]
+        scripts = [src for src in refs.scripts if src.startswith("/static/")]
+        assert stylesheets and scripts
+        for asset in stylesheets + scripts:
+            with urllib.request.urlopen(f"{base}{asset}", timeout=5) as r:
+                assert r.status == 200, asset
+                assert r.read(), asset
 
         with pytest.raises(urllib.error.HTTPError) as exc:
             urllib.request.urlopen(f"{base}/static/../../pyproject.toml", timeout=5)

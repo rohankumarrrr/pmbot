@@ -1,0 +1,39 @@
+.weather-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 10px;
+}
+
+.city-card {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.city-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.city-icao {
+  font: 700 13px/1 var(--font-mono);
+  color: #fff;
+}
+
+.city-temps {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.city-states {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
