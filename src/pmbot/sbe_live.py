@@ -527,6 +527,7 @@ class SBELiveRunner:
             enable_lip=self.cfg.enable_lip,
             enable_crypto=self.cfg.enable_crypto,
             enable_weather=self.cfg.enable_weather,
+            enable_rfq=self.cfg.enable_rfq,
             watched_zero_fee_series=self.cfg.watched_zero_fee_series,
         )
         return SBEDemoGateRunner(

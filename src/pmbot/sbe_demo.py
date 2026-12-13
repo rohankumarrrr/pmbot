@@ -203,6 +203,7 @@ class DemoGateConfig:
     enable_lip: bool = True
     enable_crypto: bool = True
     enable_weather: bool = True
+    enable_rfq: bool = True
     watched_zero_fee_series: tuple[str, ...] = (
         "KXBTCD",
         "KXBTC",
@@ -782,6 +783,8 @@ class SBEDemoGateRunner:
         self._last_accrued_by_ticker: dict[str, float] = dict(self._base_accrued_by_ticker)
         self._subscribed_tickers: set[str] = set()
         self._pending_cancel_cids: set[str] = set()
+        self._recently_closed_cids: dict[str, float] = {}
+        self._halt_shutdown_done: bool = False
         self._cancel_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
         self._fee_guard_ok: bool = True
         self._fee_violations: list[FeeGuardViolation] = []
@@ -1045,6 +1048,7 @@ class SBEDemoGateRunner:
                 now_ts = time.time()
                 for coid, reason in coid_meta:
                     lo = self.live_orders.pop(coid, None)
+                    self._recently_closed_cids[coid] = now_ts
                     if lo is not None:
                         self.shield.remove_quote(coid, now=now_ts)
                     self.orders_cancelled += 1
@@ -1602,6 +1606,7 @@ class SBEDemoGateRunner:
 
     async def _reconcile_once(self) -> None:
         min_ts = max(0, int(self._last_fill_sync_ts) - 120) if self._last_fill_sync_ts > 0 else 0
+        pre_reconcile_cids = set(self.live_orders.keys())
         ex_cids, by_cid, bals, raw_fills, ex_positions = await asyncio.to_thread(self._reconcile_sync, min_ts)
         self._shard_balances = bals
         now_ts = time.time()
@@ -1654,6 +1659,7 @@ class SBEDemoGateRunner:
                 lo.remaining = max(0.0, lo.remaining - qty)
                 if lo.remaining <= EPS:
                     self.live_orders.pop(coid, None)
+                    self._recently_closed_cids[coid] = now_ts
                     self.shield.remove_quote(coid, now=now_ts)
         if rest_synced_here > 0:
             self.store.log_event(
@@ -1675,13 +1681,22 @@ class SBEDemoGateRunner:
         stale_cids = local_settled - ex_cids
         for coid in stale_cids:
             lo = self.live_orders.pop(coid, None)
+            self._recently_closed_cids[coid] = now_ts
             if lo is not None:
                 self.shield.remove_quote(coid, now=now_ts)
                 if coid not in filled_cids_this_pass:
                     self.store.mark_order_closed(
                         coid, status="closed_on_exchange", cancel_reason="reconcile_sync", closed_ts=now_ts
                     )
-        orphan_cids = ex_cids - set(self.live_orders.keys())
+        # Exclude orders that were legitimately resting when _reconcile_sync began or closed
+        # by our own cancel/fill path within the last 15s (HTTP snapshot race window).
+        grace_closed = {
+            cid for cid, ts in list(self._recently_closed_cids.items()) if (now_ts - ts) <= 15.0
+        }
+        for cid, ts in list(self._recently_closed_cids.items()):
+            if (now_ts - ts) > 30.0:
+                self._recently_closed_cids.pop(cid, None)
+        orphan_cids = ex_cids - set(self.live_orders.keys()) - grace_closed - pre_reconcile_cids
         for coid in orphan_cids:
             o = by_cid[coid]
             oid = o.get("order_id")
@@ -1715,9 +1730,11 @@ class SBEDemoGateRunner:
             if not reason:
                 reason = self.risk_guard.record_reconcile_drift(self.last_drift, ts=now_ts)
             if reason:
-                self.store.log_event("risk_halt", {"reason": reason}, ts=now_ts)
-                self.store.commit()
-                await self.shutdown_own_orders()
+                if not self._halt_shutdown_done or self.live_orders or self._shard_order_groups or self.order_group_id:
+                    self.store.log_event("risk_halt", {"reason": reason}, ts=now_ts)
+                    self.store.commit()
+                    await self.shutdown_own_orders()
+                    self._halt_shutdown_done = True
                 return
         await self._unwind_open_inventory(ex_positions)
 
@@ -1808,6 +1825,7 @@ class SBEDemoGateRunner:
                 lo.remaining = max(0.0, lo.remaining - item.count)
                 if lo.remaining <= EPS:
                     self.live_orders.pop(coid, None)
+                    self._recently_closed_cids[coid] = now_ts
                     self.shield.remove_quote(coid, now=now_ts)
                     self.store.mark_order_closed(coid, status="filled", closed_ts=now_ts)
                 # Queue a Feil-Nendel logit-space closing offer for LIP opening fills only
@@ -1837,6 +1855,7 @@ class SBEDemoGateRunner:
                 return
             if item.status.lower() in ("canceled", "cancelled", "executed", "expired"):
                 lo = self.live_orders.pop(coid, None)
+                self._recently_closed_cids[coid] = now_ts
                 if lo is not None:
                     self.shield.remove_quote(coid, now=now_ts)
                     self.store.mark_order_closed(coid, status=item.status.lower(), closed_ts=now_ts)
@@ -1886,7 +1905,10 @@ class SBEDemoGateRunner:
                 async with main_ws:
                     attempt = 0
                     self._subscribed_tickers.clear()
-                    await main_ws.subscribe(["fill", "user_orders", "market_positions", "order_group_updates", "communications"])
+                    base_channels = ["fill", "user_orders", "market_positions", "order_group_updates"]
+                    if self.cfg.enable_rfq:
+                        base_channels.append("communications")
+                    await main_ws.subscribe(base_channels)
                     tickers = sorted({o.ticker for o in self.live_orders.values()})
                     if tickers:
                         await main_ws.subscribe(["orderbook_delta", "trade"], market_tickers=tickers)
@@ -2008,6 +2030,7 @@ class SBEDemoGateRunner:
         now_ts = time.time()
         for coid in list(self.live_orders.keys()):
             self.live_orders.pop(coid, None)
+            self._recently_closed_cids[coid] = now_ts
             self.store.mark_order_closed(coid, status="cancelled", cancel_reason="shutdown", closed_ts=now_ts)
         self.store.commit()
 
@@ -2056,13 +2079,14 @@ class SBEDemoGateRunner:
 
         tasks = [
             asyncio.create_task(self._run_main_stream(main_ws, stop_event)),
-            asyncio.create_task(self._run_feeds_stream(feeds_ws, stop_event)),
             asyncio.create_task(self._cancel_worker_loop(stop_event)),
             asyncio.create_task(self._fee_guard_loop(stop_event)),
             asyncio.create_task(self._lease_renew_loop(stop_event)),
             asyncio.create_task(self._reconcile_loop(stop_event)),
             asyncio.create_task(self._heartbeat_loop(stop_event)),
         ]
+        if self.cfg.enable_crypto:
+            tasks.append(asyncio.create_task(self._run_feeds_stream(feeds_ws, stop_event)))
         if self.cfg.enable_lip:
             tasks.append(asyncio.create_task(self._lp_refresh_loop(main_ws, stop_event)))
         if self.cfg.enable_crypto:

@@ -523,3 +523,94 @@ def test_sbe_live_persists_lp_accruals_across_restarts_and_collect_sbe_live(tmp_
     assert snap_dict["available"] is True
     assert snap_dict["estimated_rewards"] == pytest.approx(accrued_1, rel=1e-3)
     assert snap_dict["accrued_markets"][0]["ticker"] == "KXSUEZ-TEST"
+
+
+def test_reconcile_ignores_inflight_cancel_race_and_deduplicates_risk_halt(tmp_path):
+    """Reproduces the 2026-12-13 06:31-06:32 EST in-flight batch_cancel race:
+
+    1. An order cancelled locally while `_reconcile_sync` is in-flight must NOT be
+       counted as an orphan (`drift == 0`), preventing spurious 2x drift halts.
+    2. A genuine unknown orphan present across 2 consecutive reconciles MUST still
+       trip the durable halt, and subsequent reconciles must NOT spam duplicate
+       `risk_halt` events.
+    """
+    import time
+    from pmbot.sbe_demo import _LiveOrder
+
+    pem = _pem()
+    cancelled_ex_ids: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "DELETE" and "/orders/" in request.url.path:
+            cancelled_ex_ids.append(request.url.path.rsplit("/", 1)[-1])
+            return httpx.Response(200, json={})
+        if request.method == "DELETE" and "/order_groups/" in request.url.path:
+            return httpx.Response(204)
+        return httpx.Response(200, json={"orders": []})
+
+    ex_orders_state: list[dict] = []
+
+    class RaceClient(KalshiClient):
+        def balance(self):
+            return {
+                "balance_breakdown": [{"exchange_index": 0, "balance": "250.0000"}],
+                "portfolio_value_dollars": "0.0000",
+            }
+
+        def orders(self, **kwargs):
+            return list(ex_orders_state)
+
+        def fills(self, **kwargs):
+            return []
+
+        def positions(self):
+            return []
+
+    async def scenario() -> None:
+        sc = RaceClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = LiveSBEConfig(
+            env="demo",
+            db_path=str(tmp_path / "race.sqlite"),
+            bankroll_usd=250.0,
+            max_consecutive_drift=2,
+            enable_rfq=False,
+        )
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            inner = live.build_execution_runner()
+            assert inner.cfg.enable_rfq is False
+
+            # Case 1: Order cancelled by our own _cancel_worker_loop 0.4s before reconcile finishes
+            now_ts = time.time()
+            coid_race = "sbel-lip-race1234"
+            inner._recently_closed_cids[coid_race] = now_ts - 0.4
+            ex_orders_state[:] = [{"client_order_id": coid_race, "order_id": "ex-race-1", "status": "resting"}]
+
+            await inner._reconcile_once()
+            assert inner.last_drift == 0
+            assert live.risk.halted_reason is None
+            assert cancelled_ex_ids == []
+
+            # Case 2: Genuine unknown orphan (never in live_orders or recently_closed) across 2 checks
+            ex_orders_state[:] = [{"client_order_id": "sbel-lip-trueorphan", "order_id": "ex-orph-1", "status": "resting"}]
+            await inner._reconcile_once()
+            assert inner.last_drift == 1
+            assert live.risk.halted_reason is None
+
+            await inner._reconcile_once()
+            assert inner.last_drift == 1
+            assert live.risk.halted_reason is not None and "reconcile_drift" in live.risk.halted_reason
+
+            # Case 3: Subsequent reconciles while already halted must NOT spam duplicate risk_halt rows
+            ex_orders_state[:] = []
+            await inner._reconcile_once()
+            await inner._reconcile_once()
+            halt_rows = inner.store.con.execute(
+                "SELECT COUNT(*) FROM sbe_demo_events WHERE kind = 'risk_halt'"
+            ).fetchone()[0]
+            assert halt_rows == 1
+        finally:
+            await live.aclose()
+
+    asyncio.run(scenario())

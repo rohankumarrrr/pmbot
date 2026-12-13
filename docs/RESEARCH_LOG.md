@@ -175,3 +175,20 @@ Every logged item must state **(a) Source**, **(b) Verified Finding**, **(c) Con
   - **Action (`implemented`):** Built `StationCalibration`, `calibrate_station_ensemble()`, and `fit_station_calibration()` in `src/pmbot/engines/weather_anchor.py` (unit-tested in `tests/test_sbe_live.py`) and locked live Engine 4 execution strictly to late-day ASOS (`<= 6h`) until 14+ days of multi-model history per station accrue to calibrate early-day forecasts.
 
 
+---
+
+## 2026-12-13 (Day 6 — Kalshi LIP Extended to Jan 2027, CFTC Final Rule 40.11 + CRA Challenge, Settlement Manipulation Theory, & Live-Verified 51-Member AI Weather Ensemble `ecmwf_aifs025`)
+
+### 1. Kalshi API Changelog, WebSocket Buffer Limits & LIP Runway
+- **Kalshi LIP extended through Jan 1, 2027 + Sports Prop Combo CLIFF:** Kalshi's flagship Liquidity Incentive Program (LIP) continues active through **January 1, 2027**, alongside a specialized Sports Prop Combo Component Legs LIP (CLIFF). API schema cleanups formally removed `functional_strike`, omit empty `strike_period`, and enforce strict `400` validation on `side` (`bid`/`ask`) across order creation/amendment/batch endpoints.
+- **SBE `code 25: Subscription buffer overflow` & channel hygiene:** Verified live on production SBE that subscribing to unused high-throughput channels (`communications` = ~1,700 RFQ msg/s) causes Kalshi's server-side subscription buffer to overflow (`code 25` + `unsubscribed`).
+  - **Action (`implemented`):** Gated `"communications"` subscription on `enable_rfq` and `feeds_ws` (`cfbenchmarks_value_5hz`) on `enable_crypto` in `src/pmbot/sbe_demo.py` & `src/pmbot/sbe_live.py`, cutting idle trading-socket message volume by >50% when RFQ/Crypto are disabled.
+
+### 2. CFTC Regulatory Milestone (Dec 3–11, 2026)
+- **CFTC Final Rule amending Reg 40.11 (Dec 4, 2026) & CRA Pushback (Dec 11, 2026):** The CFTC replaced temporary no-action letters with a permanent Reg 40.11 framework for event contracts (plus a Dec 3 retail marketing/customer-protection proposal), while Rep. Dina Titus introduced a Congressional Review Act (CRA) joint resolution targeting sports event contracts and Kalshi paused select political "mention markets" under scrutiny.
+  - **Action (`validated`):** Confirms our strict Engine 1 LIP category exclusion (`exclude_categories: ["Sports", "Crypto", "Mentions"]`), insulating live market-making capital from both CRA sports litigation and sudden mention-market halts.
+
+### 3. Academic Microstructure (`arXiv:2606.31675`) & AI Weather Ensemble (`ecmwf_aifs025`)
+- ***"Settlement Manipulation in Prediction Markets"* (`arXiv:2606.31675`, June 2026):** Models adverse selection and spot-reference manipulation near binary settlement when underlying index venues are tradable — providing direct theoretical grounding for our Engine 3 near-expiry pin-risk gate (`tau <= 1800s & |z| <= 2.0`). **Status:** `validated`.
+- **Practitioner Weather Bots & Live-Verified 51-Member AI Ensemble (`ecmwf_aifs025`):** Leading open-source Kalshi weather builders (`weatheredge-bot`, `weatherbots`, `polymarket-kalshi-weather-bot`) are combining physics NWP ensembles (`ECMWF IFS 51` + `NOAA GEFS 31`) with **ECMWF's AI Forecasting System Ensemble (`AIFS-ENS`)** and rolling NWS CLI Brier-score weighting.
+  - **Live-verified zero-auth endpoint:** Confirmed `https://ensemble-api.open-meteo.com/v1/ensemble?...&models=ecmwf_aifs025` returns **HTTP `200` with `51` live AI ensemble members** (and `icon_seamless` returns `40` members), unlocking a **133-member physics+AI weather ensemble (`51 IFS + 51 AIFS + 31 GEFS`)** for early-day calibration. **Status:** `queued` (wire `ecmwf_aifs025` into `sbe_shadow.py` next engineering pass; keep live Engine 4 locked to `<= 6h` ASOS anchor where shadow holds `914/916` = `99.8%` and live Demo weather fills settled `2/2` = `100%` WIN).
