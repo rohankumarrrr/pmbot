@@ -17,6 +17,8 @@
     PARTIAL_HALTED: ["Partly passed, halted", "bad"],
     PAUSED: ["Paused", "neutral"],
     LOCKED: ["Locked", "neutral"],
+    LIVE: ["Running with real money", "good"],
+    HALTED: ["Halted", "bad"],
     CHECK: ["Needs a check", "warn"],
   };
 
@@ -61,7 +63,7 @@
     sbe_demo_exec: {
       name: "Real-time engines: demo exchange",
       what: "Checks that the real-time engine places, cancels and keeps track of orders correctly on Kalshi's test exchange.",
-      stage: () => "The last step before $500 of real money. Fake money.",
+      stage: () => "The last test before real money. Fake money.",
       progress: runProgress,
     },
     lp_live_test: {
@@ -92,12 +94,23 @@
       name: "Gates 2 and 3: real money at scale",
       what: "Trading real money at a larger size, and the rule for growing it, once the earlier tests pass.",
       stage: (g) => {
-        const amount = /\$(\d[\d,]*)/.exec(g.stage || "");
         const times = /(\d+)x Quarterly/i.exec(g.stage || "");
+        const growth = `grow at most ${times ? `${times[1]}×` : "a set amount"} each quarter`;
+        const live = g.live;
+        if (live && live.initial_bankroll != null) {
+          const since = live.started_ts ? new Date(Number(live.started_ts) * 1000) : null;
+          const day = since ? ` since ${MONTHS[since.getMonth()]} ${since.getDate()}` : "";
+          return `Trading real money${day}, starting with ${fmtUsd(live.initial_bankroll)}. The stake can ${growth}.`;
+        }
+        const amount = /\$(\d[\d,]*)/.exec(g.stage || "");
         if (!amount) return g.stage || "";
-        return `$${amount[1]} to start, then grow at most ${times ? `${times[1]}×` : "a set amount"} each quarter`;
+        return `$${amount[1]} to start, then ${growth}`;
       },
-      progress: (g) => ({ text: Number(g.progress_pct) > 0 ? `${fmtPct(g.progress_pct)} done` : "Not started", past: false }),
+      progress: (g) => {
+        const live = g.live;
+        if (live) return { text: `${fmtNum(live.fills)} of the ${fmtNum(live.min_fills)} real-money fills needed`, past: false };
+        return { text: Number(g.progress_pct) > 0 ? `${fmtPct(g.progress_pct)} done` : "Not started", past: false };
+      },
     },
   };
 
@@ -119,6 +132,7 @@
     "Blended Brier beats market in confirmation half (95% CI < 0)": "The AI blend predicts better than the market price on the later half of events, with 95% confidence",
     "Simulated profit positive without single best event": "Simulated profit stays positive even without its single best event",
     "SBE Demo Execution Gate passed": "The demo exchange test has passed",
+    "SBE live bot trading real money": "The real-money bot is launched and trading",
     "100+ live fills across 50+ events profitable after fees": "100 or more real-money fills across 50 or more events, profitable after fees",
     "AsyncKalshiExecutor V2 & SBE shield unit-tested": "New order system and safety shield pass their tests",
     "Engine 1 + 3 (BTC/ETH) live on Kalshi Demo": "Liquidity and crypto (BTC, ETH) strategies running on the demo exchange",
@@ -161,7 +175,7 @@
     lp_live_test: (s) => {
       const m = /\$([\d.]+) VERIFIED vs \$([\d.]+) est\., (\d+)\/(\d+) ≥\$1 programs/.exec(s);
       if (!m) return null;
-      const halted = /HALTED/.test(s) ? " Real-money trading stays halted." : "";
+      const halted = /HALTED/.test(s) ? " That bot stays halted." : "";
       return `Kalshi paid ${fmtUsd(Number(m[1]))} against the bot's estimate of ${fmtUsd(Number(m[2]))}, across ${m[3]} of ${m[4]} reward programs that reached $1, as cash that can be withdrawn. But the old version checked prices only every 5 minutes, so other traders filled its orders just before prices moved against it.${halted}`;
     },
     gate1: (s) => {
@@ -179,10 +193,17 @@
         market == null || blend == null ? "" : blend < market ? " So far the blend is ahead." : " So far the market price is ahead.";
       return `Forecast error, lower is better: market price ${m[3]}, AI blend ${m[4]}.${verdict} A price-only baseline over ${fmtNum(m[5])} markets differs from the market by ${m[6]}.`;
     },
-    gate2_3: (s) => {
-      const m = /Max (\d+)% drawdown halt; at most (\d+)x\/quarter scaling/.exec(s);
+    gate2_3: (s, g) => {
+      const m = /Max ([\d.]+)% drawdown halt; at most (\d+)x\/quarter scaling/.exec(s);
       if (!m) return null;
-      return `Waits for the demo exchange test to pass and your explicit go-ahead. Once running, it stops itself after a ${m[1]}% drop from its high and grows at most ${m[2]}× a quarter.`;
+      const drop = Number(m[1]);
+      const rules = `it stops itself after a ${Number.isInteger(drop) ? drop : m[1]}% drop from its high and grows at most ${m[2]}× a quarter`;
+      const fills = /^(\d+) \/ (\d+) live fills/.exec(s);
+      if (fills) {
+        const events = g.live && g.live.min_events != null ? `${fmtNum(g.live.min_events)} or more events` : "enough separate events";
+        return `It has had ${fmtNum(fills[1])} real-money ${fills[1] === "1" ? "fill" : "fills"} so far. To pass, it needs ${fmtNum(fills[2])} or more across ${events}, profitable after fees. Meanwhile ${rules}.`;
+      }
+      return `Waits for the demo exchange test to pass and your explicit go-ahead. Once running, ${rules}.`;
     },
   };
 
@@ -249,7 +270,7 @@
     }
     card.append(list);
 
-    const plain = SUMMARIES[g.id] ? SUMMARIES[g.id](g.summary || "") : null;
+    const plain = SUMMARIES[g.id] ? SUMMARIES[g.id](g.summary || "", g) : null;
     const note = el("p", "labs-gate-note");
     note.append(document.createTextNode(plain || g.summary || ""));
     if (g.id === "gate0" && plain) note.append(document.createTextNode(" "), explain(BRIER_HELP, "Forecast error"));

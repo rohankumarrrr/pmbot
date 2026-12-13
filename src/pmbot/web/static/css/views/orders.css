@@ -4,6 +4,27 @@
   gap: 12px;
 }
 
+.ord-real-side {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ord-real-side > .ord-acct-real {
+  flex: 1 1 auto;
+}
+
+.ord-acct-retired .ord-acct-name {
+  color: var(--body);
+}
+
+.ord-quiet-note {
+  margin: -4px 0 12px;
+  font: 400 12px/16px var(--font-ui);
+  color: var(--secondary);
+}
+
 .ord-practice {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -490,6 +511,10 @@
   }
 
   .ord-accounts {
+    gap: 8px;
+  }
+
+  .ord-real-side {
     gap: 8px;
   }
 

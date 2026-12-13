@@ -4,8 +4,46 @@
 
 .fleet-picker {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) repeat(3, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1.35fr) repeat(4, minmax(0, 1fr));
   gap: var(--gap);
+}
+
+.fleet-picker:has(> :nth-child(4):last-child) {
+  grid-template-columns: minmax(0, 1.35fr) repeat(3, minmax(0, 1fr));
+}
+
+.fleet-body {
+  display: contents;
+}
+
+.fleet-body[hidden] {
+  display: none;
+}
+
+.fleet-pick-retired .fleet-pick-name {
+  color: var(--body);
+}
+
+#fleet-real-rest-table {
+  max-height: none;
+}
+
+.fleet-rooms {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.fleet-room {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fleet-room-foot {
+  font: 400 12px/16px var(--font-ui);
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
 }
 
 .fleet-pick {
@@ -90,7 +128,7 @@
   font-variant-numeric: tabular-nums;
 }
 
-.fleet-pick-live .fleet-pick-value {
+.fleet-pick-real .fleet-pick-value {
   font-size: 30px;
   line-height: 36px;
 }
@@ -418,17 +456,19 @@
 }
 
 @media (max-width: 1100px) {
-  .fleet-picker {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+  .fleet-picker,
+  .fleet-picker:has(> :nth-child(4):last-child) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .fleet-pick-live {
+  .fleet-pick-real {
     grid-column: 1 / -1;
   }
 }
 
 @media (max-width: 860px) {
-  .fleet-picker {
+  .fleet-picker,
+  .fleet-picker:has(> :nth-child(4):last-child) {
     grid-template-columns: minmax(0, 1fr);
     gap: 12px;
   }

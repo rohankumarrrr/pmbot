@@ -361,6 +361,11 @@ button {
   color: var(--good);
 }
 
+.fpill-real[data-state="stale"] {
+  background: var(--warning-surface);
+  color: var(--warning);
+}
+
 .fpill-real:hover {
   border-color: var(--field-edge);
 }

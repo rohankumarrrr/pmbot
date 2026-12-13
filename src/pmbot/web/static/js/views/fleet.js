@@ -2,6 +2,7 @@
   "use strict";
 
   const PM = window.PM;
+  const ENGINE_WORDS = PM.engineWords;
   const {
     state,
     $,
@@ -26,21 +27,40 @@
     buildTable,
     areaSeriesOptions,
     lineSeriesOptions,
+    plainHalt,
   } = PM;
 
   const LINE_DOTTED = 1;
-  const BOT_ORDER = ["live", "twin", "demo", "paper"];
+  const LEDGER_BOTS = ["live", "twin", "demo", "paper"];
+  const REAL_BOT = "sbe_live";
+
+  const OLD_BOT_NOTE = "Some of its cash was moved out to fund the new real-money bot, so its value isn't its trading result.";
+
+  const RETIRED_LIVE = {
+    name: "Old real-money bot",
+    title: "Old real-money bot",
+    meaning: () => "The bot that traded real money before this one. It no longer trades.",
+    tag: "Retired",
+    retired: true,
+  };
 
   const BOTS = {
+    sbe_live: {
+      name: "Real money",
+      title: "Real-money bot",
+      meaning: () => "The bot trading your money now, on its own Kalshi subaccount.",
+      real: true,
+    },
     live: {
       name: "Real money",
       title: "Real-money bot",
       meaning: () => "The only bot that trades your money, on Kalshi.",
+      real: true,
     },
     twin: {
       name: "Twin",
       title: "Twin",
-      meaning: () => "Practice. A copy of the real bot at the same size, with simulated fills.",
+      meaning: () => "Practice. A copy of the old real-money bot at its size, with simulated fills.",
       tag: "Practice · simulated",
     },
     demo: {
@@ -113,6 +133,44 @@
     wth: "Weather bets",
   };
 
+  const REAL_STATUS_WORDS = {
+    resting: "Waiting on the board",
+    filled: "Filled",
+    executed: "Filled",
+    cancelled: "Taken down",
+    expired: "Lapsed",
+    closed_on_exchange: "Gone from Kalshi at a check",
+  };
+
+  const REAL_CANCEL_WORDS = {
+    ref_moved: "The price that earns the reward moved, so the order followed it",
+    share_zero: "It stopped earning any reward at its price",
+    family_contagion: "A related market moved, so its group came down",
+    queue_drained: "Orders ahead of it vanished, a sign of a big trade",
+    below_price_min: "Price fell below the bot's minimum",
+    would_cross: "It would have traded instantly",
+    side_below_target: "It stopped qualifying for rewards",
+    shutdown: "The bot was stopping",
+    reconcile_sync: "Gone from Kalshi's list at a check",
+  };
+
+  const REAL_EVENT_WORDS = {
+    fee_guard: ["Fee check", "neutral"],
+    fee_guard_violation: ["Fee check failed", "bad"],
+    risk_halt: ["Stopped trading", "bad"],
+    order_rejected: ["Exchange refused an order", "neutral"],
+    lease_renew_failed: ["Order left to lapse", "neutral"],
+    lease_loop_error: ["Renewing orders hit an error", "neutral"],
+    reconcile_error: ["Check against Kalshi failed", "bad"],
+    rest_fill_sync: ["Fill found at a check", "neutral"],
+    cancel_error: ["Taking an order down failed", "bad"],
+    order_group_update: ["Order group changed", "neutral"],
+    main_ws_error: ["Data feed error", "neutral"],
+    main_ws_unsubscribed: ["Data feed dropped, reconnecting", "neutral"],
+    feeds_ws_error: ["Price feed error", "neutral"],
+    feeds_ws_unsubscribed: ["Price feed dropped, reconnecting", "neutral"],
+  };
+
   const DEMO_FILL_SOURCE_WORDS = {
     rest_reconcile: "found by checking the exchange",
     sbe_fill: "seen live on the data feed",
@@ -126,27 +184,6 @@
       .map((part) => CANCEL_WORDS[part.trim()] || humanize(part.trim()))
       .join(" + ");
 
-  const plainHalt = (reason) => {
-    const text = String(reason || "");
-    let m = /drawdown: equity ([\d.]+) is more than (\d+)% below peak ([\d.]+)/.exec(text);
-    if (m) {
-      return `Its value fell to ${fmtUsd(Number(m[1]))}, more than ${m[2]}% below its high of ${fmtUsd(Number(m[3]))}, so it stopped itself to limit losses.`;
-    }
-    m = /daily loss: equity ([\d.]+) vs ([\d.]+) at start of day/.exec(text);
-    if (m) {
-      return `It lost too much in one day (from ${fmtUsd(Number(m[2]))} at the start of the day to ${fmtUsd(Number(m[1]))}), so it stopped itself.`;
-    }
-    if (/ledger and exchange disagree/.test(text)) {
-      return "Its records and the exchange's disagreed two checks in a row, so it stopped to be safe.";
-    }
-    if (/drawdown floor/i.test(text)) {
-      const byHand = /halted per /i.test(text) ? "It was paused by hand after" : "It stopped because";
-      const approval = /explicit approval/i.test(text) ? " It restarts only with explicit approval." : "";
-      return `${byHand} losses reached the account's loss limit.${approval}`;
-    }
-    return null;
-  };
-
   const changeFrom = (now, start) => {
     if (now == null || start == null) return null;
     const diff = Number(now) - Number(start);
@@ -155,10 +192,23 @@
     return { text: `${diff > 0 ? "up" : "down"} ${fmtUsd(Math.abs(diff))}${pct}`, tone: diff > 0 ? "up" : "dn" };
   };
 
-  const startedLine = (host, bot) => {
+  const realNow = (fleet) => Boolean(fleet.sbe_live && fleet.sbe_live.available !== false);
+
+  const botOrder = (fleet) => (realNow(fleet) ? [REAL_BOT, ...LEDGER_BOTS] : LEDGER_BOTS);
+
+  const metaFor = (id, fleet) => (id === "live" && realNow(fleet) ? RETIRED_LIVE : BOTS[id]);
+
+  const dayOf = (ts) => (ts ? new Date(Number(ts) * 1000).toLocaleDateString("en-US", { month: "short", day: "numeric" }) : null);
+
+  const startedLine = (host, bot, meta) => {
     host.textContent = "";
     if (bot.initial_bankroll == null) return;
-    host.append(document.createTextNode(`Started with ${fmtUsd(bot.initial_bankroll)}`));
+    if (meta && meta.retired) {
+      host.append(document.createTextNode(`Put in ${fmtUsd(bot.initial_bankroll)} · its value isn't its trading result`));
+      return;
+    }
+    const since = dayOf(bot.started_ts);
+    host.append(document.createTextNode(`Started with ${fmtUsd(bot.initial_bankroll)}${since ? ` on ${since}` : ""}`));
     const change = changeFrom(bot.equity, bot.initial_bankroll);
     if (change) {
       host.append(document.createTextNode(" · "));
@@ -166,11 +216,18 @@
     }
   };
 
-  const statusChip = (bot, id) => {
-    const info = bot.available === false ? { word: "No data", dot: "dot-dim" } : STATUS_WORDS[bot.status] || { word: humanize(bot.status), dot: "dot-dim" };
+  const statusChip = (bot, meta) => {
+    const info =
+      bot.available === false
+        ? { word: "No data", dot: "dot-dim" }
+        : meta.retired
+          ? { word: "Retired", dot: "dot-dim" }
+          : meta.real && bot.status === "running"
+            ? { word: "Trading", dot: "dot-good" }
+            : STATUS_WORDS[bot.status] || { word: humanize(bot.status), dot: "dot-dim" };
     const chip = el("span", "fleet-state");
     const dot = el("i", `dot ${info.dot}`);
-    if (id === "live" && bot.status === "running") dot.classList.add("dot-live");
+    if (meta.real && bot.status === "running") dot.classList.add("dot-live");
     chip.append(dot, el("span", null, info.word));
     return chip;
   };
@@ -207,22 +264,23 @@
     const host = $("fleet-cards");
     const focused = host.contains(document.activeElement) ? document.activeElement.dataset.bot : null;
     host.textContent = "";
-    for (const id of BOT_ORDER) {
+    for (const id of botOrder(fleet)) {
       const bot = fleet[id] || {};
-      const meta = BOTS[id];
+      const meta = metaFor(id, fleet);
       const selected = state.fleetBot === id;
-      const card = el("button", `fleet-pick fleet-pick-${id}${selected ? " selected" : ""}`);
+      const card = el("button", `fleet-pick fleet-pick-${id}${meta.real ? " fleet-pick-real" : ""}${meta.retired ? " fleet-pick-retired" : ""}${selected ? " selected" : ""}`);
       card.type = "button";
       card.dataset.bot = id;
       card.setAttribute("aria-pressed", selected ? "true" : "false");
-      if (id === "live") {
-        card.classList.add("lit", bot.status === "running" ? "lit-good" : "lit-bad");
-      }
+      if (meta.retired) card.dataset.explain = `${meta.meaning(bot)} ${OLD_BOT_NOTE}`;
+      if (meta.real) card.classList.add("lit");
+      if (meta.real && bot.status === "running") card.classList.add("lit-good");
+      if (meta.real && bot.status === "halted") card.classList.add("lit-bad");
       const head = el("span", "fleet-pick-head");
-      head.append(el("span", "fleet-pick-name", meta.name), statusChip(bot, id));
+      head.append(el("span", "fleet-pick-name", meta.name), statusChip(bot, meta));
       const value = el("span", "fleet-pick-value", bot.available === false ? "--" : fmtUsd(bot.equity));
       const sub = el("span", "fleet-pick-sub");
-      startedLine(sub, bot);
+      startedLine(sub, bot, meta);
       card.append(head, el("span", "fleet-pick-meaning", meta.meaning(bot)), value, sub);
       card.addEventListener("click", () => {
         if (state.fleetBot === id) return;
@@ -234,31 +292,53 @@
     }
   };
 
-  const renderSelectedHead = (id, bot) => {
-    const meta = BOTS[id];
+  const renderSelectedHead = (id, bot, meta) => {
     $("fleet-sel-title").textContent = meta.title;
     const bits = [meta.meaning(bot)];
-    if (bot.uptime_hours) bits.push(`Running for ${days(bot.uptime_hours).toFixed(1)} days.`);
-    if (bot.last_cycle_ts) bits.push(`Last trading step ${fmtTs(bot.last_cycle_ts)}.`);
-    if ((id === "live" || id === "demo") && bot.consistency) {
+    if (id === REAL_BOT) {
+      const since = dayOf(bot.started_ts);
+      if (bot.initial_bankroll != null) bits.push(`Started with ${fmtUsd(bot.initial_bankroll)}${since ? ` on ${since}` : ""}.`);
+      if (bot.last_update_ts) bits.push(`Last check ${fmtTs(bot.last_update_ts)}.`);
+    } else if (!meta.retired) {
+      if (bot.uptime_hours) bits.push(`Running for ${days(bot.uptime_hours).toFixed(1)} days.`);
+      if (bot.last_cycle_ts) bits.push(`Last trading step ${fmtTs(bot.last_cycle_ts)}.`);
+    }
+    if ((id === REAL_BOT || id === "live" || id === "demo") && bot.consistency) {
       bits.push(bot.consistency === "CONSISTENT" ? "Its records match the exchange." : "Its records don't match the exchange.");
     }
     $("fleet-sel-sub").textContent = bits.join(" ");
 
     const badgeHost = $("fleet-selected-badges");
     badgeHost.textContent = "";
-    if (id === "live") {
-      badgeHost.append(bot.status === "running" ? badge("Trading", "good") : bot.status === "halted" ? badge("Halted", "bad") : badge(STATUS_WORDS[bot.status]?.word || "Unknown", "neutral"));
+    if (meta.retired) {
+      badgeHost.append(badge("Retired", "neutral"));
+    } else if (meta.real) {
+      badgeHost.append(
+        bot.status === "running"
+          ? badge("Trading", "good")
+          : bot.status === "halted"
+            ? badge("Halted", "bad")
+            : bot.status === "stale"
+              ? badge("Not updating", "warn")
+              : badge(STATUS_WORDS[bot.status]?.word || "Unknown", "neutral")
+      );
     } else {
       badgeHost.append(badge(meta.tag, "sim"));
     }
 
     const slot = $("fleet-callout");
     slot.textContent = "";
-    if (bot.status === "halted" || bot.halted_reason) {
+    if (meta.retired) {
+      const box = el("div", "callout callout-info");
+      const words = el("div", "fleet-callout-words");
+      words.append(el("p", "fleet-callout-lead", `This bot is retired: it's halted and no longer trades. ${OLD_BOT_NOTE}`));
+      if (bot.halted_reason) words.append(el("p", "fleet-callout-note", `Its last note: ${bot.halted_reason}`));
+      box.append(words);
+      slot.append(box);
+    } else if (bot.status === "halted" || bot.halted_reason) {
       const box = el("div", "callout callout-bad");
       const words = el("div", "fleet-callout-words");
-      const lead = id === "live" ? "Real-money trading is halted." : `The ${meta.name.toLowerCase()} bot is halted.`;
+      const lead = meta.real ? "Real-money trading is halted." : `The ${meta.name.toLowerCase()} bot is halted.`;
       const plain = plainHalt(bot.halted_reason);
       words.append(el("p", "fleet-callout-lead", plain ? `${lead} ${plain}` : lead));
       if (bot.halted_reason) words.append(el("p", "fleet-callout-note", `The bot's own note: ${bot.halted_reason}`));
@@ -266,7 +346,13 @@
       slot.append(box);
     } else if (bot.status === "stale") {
       const box = el("div", "callout callout-warn");
-      box.append(el("div", "fleet-callout-words", "This bot hasn't finished a trading step in over 30 minutes."));
+      box.append(
+        el(
+          "div",
+          "fleet-callout-words",
+          id === REAL_BOT ? "This bot's records haven't updated in over 5 minutes, so these figures may be out of date." : "This bot hasn't finished a trading step in over 30 minutes."
+        )
+      );
       slot.append(box);
     }
     if (id === "live" && bot.source === "status_md_fallback") {
@@ -275,7 +361,7 @@
         el(
           "div",
           "fleet-callout-words",
-          "The real-money server couldn't be read just now, so these figures come from the bot's last written status report. Line-by-line detail and history aren't available until it can be read again."
+          "This bot's server couldn't be read just now, so these figures come from the bot's last written status report. Line-by-line detail and history aren't available until it can be read again."
         )
       );
       slot.append(box);
@@ -294,7 +380,7 @@
     const value = makeKpi("Value now", fmtUsd(bot.equity), " ", {
       explain: "Cash plus what the contracts it holds are worth at today's prices.",
     });
-    startedLine(value.querySelector(".kpi-sub"), bot);
+    startedLine(value.querySelector(".kpi-sub"), bot, metaFor(id, state.snapshot.fleet || {}));
 
     const tiles = [
       value,
@@ -374,7 +460,7 @@
 
   const noHistoryText = (id, bot) => {
     if (id === "live" && bot.source === "status_md_fallback") {
-      return "No history to chart: the real-money server couldn't be read, so only its latest figures are known.";
+      return "No history to chart: its server couldn't be read, so only its latest figures are known.";
     }
     return "No history recorded for this bot yet.";
   };
@@ -492,7 +578,7 @@
     if (id === "live" || !pb) {
       const paid = bot.verified_credits_usd ?? bot.credited_usd;
       const est = Number(bot.estimated_rewards || 0);
-      sub.textContent = "The bot's estimate next to what Kalshi has really paid into the real-money account.";
+      sub.textContent = "The bot's estimate next to what Kalshi has really paid into its real-money account.";
       if (paid != null) badgeHost.append(badge("Verified", "good"));
       const box = el("div", "fleet-paid-box");
       const line = el("div", "fleet-paid-line");
@@ -724,7 +810,9 @@
       (rows.length && rows.length < waiting ? ` Showing the ${rows.length} largest of ${fmtNum(waiting)}.` : "");
     let emptyMsg = "No orders waiting.";
     if (!rows.length && bot.status === "halted") emptyMsg = "No orders waiting: the bot is halted.";
-    if (!rows.length && id === "live" && bot.status === "halted") emptyMsg = "No real-money orders right now: live trading is halted.";
+    if (!rows.length && id === "live" && bot.status === "halted") {
+      emptyMsg = realNow(state.snapshot.fleet || {}) ? "No orders: this bot is retired." : "No real-money orders right now: live trading is halted.";
+    }
     const table = buildTable(
       [
         { label: "Market" },
@@ -785,7 +873,7 @@
         ? `Orders another trader took, newest first. ${plural(bot.fills_total, "fill", "fills")} since it started.`
         : "Orders another trader took, newest first.";
     let emptyMsg = "No fills yet.";
-    if (id === "live" && bot.source === "status_md_fallback") emptyMsg = "Fills can't be read from the real-money server right now.";
+    if (id === "live" && bot.source === "status_md_fallback") emptyMsg = "Fills can't be read from this bot's server right now.";
     const table = buildTable(
       [
         { label: "When" },
@@ -814,7 +902,7 @@
     host.textContent = "";
     const rows = (bot.risk_events || []).slice(0, 12);
     let emptyMsg = "Nothing recorded.";
-    if (id === "live" && bot.source === "status_md_fallback") emptyMsg = "The safety log can't be read from the real-money server right now.";
+    if (id === "live" && bot.source === "status_md_fallback") emptyMsg = "The safety log can't be read from this bot's server right now.";
     const table = buildTable(
       [{ label: "When" }, { label: "What happened" }, { label: "Details" }],
       rows.map((r) => {
@@ -923,16 +1011,353 @@
     host.append(grid);
   };
 
+  const wholePct = (v) => {
+    if (v == null) return "--";
+    const n = Number(v);
+    return Number.isInteger(n) ? `${n}%` : fmtPct(n);
+  };
+
+  const ROOM_LOW_SHARE = 25;
+
+  const renderRealKpis = (bot) => {
+    const host = $("fleet-real-kpis");
+    host.textContent = "";
+    const value = makeKpi("Value now", fmtUsd(bot.equity), " ", {
+      explain: "Cash plus Kalshi's own value for the contracts it holds.",
+    });
+    startedLine(value.querySelector(".kpi-sub"), bot, BOTS.sbe_live);
+    const waiting = Number(bot.resting_quotes_count || 0);
+    const offers = Number(bot.closing_offers_count || 0);
+    host.append(
+      value,
+      makeKpi("Cash", fmtUsd(bot.cash), "Not in any contract yet", {
+        explain: "Money in the account that isn't in a contract. Waiting orders don't spend it until they fill.",
+      }),
+      makeKpi("Waiting orders", fmtUsd(bot.resting_at_risk), `${plural(waiting, "order", "orders")} to buy${offers ? ` · ${plural(offers, "offer", "offers")} to sell` : ""}`, {
+        explain: "Orders on the board that haven't filled. The figure is the money they'd use if every buy filled.",
+      }),
+      makeKpi("Contracts held, worth now", fmtUsd(bot.open_value), "Kalshi's own value · not listed one by one", {
+        explain: "Kalshi's own value for the contracts the account holds. The bot's records list fills but not when markets settle, so positions aren't listed one by one.",
+      })
+    );
+  };
+
+  const renderRealChart = (bot) => {
+    const series = dedupeSeries(bot.equity_series || []);
+    const hasData = series.length > 0;
+    showChart("chart-fleet-real-eq", "fleet-real-eq-empty", hasData, "No checks recorded for this bot yet.");
+    if (!hasData) {
+      renderLegend("leg-fleet-real-eq", []);
+      return;
+    }
+    const chart = ensureChart(
+      "chart-fleet-real-eq",
+      (c) => ({
+        eq: c.addAreaSeries(areaSeriesOptions(palette.good)),
+        cash: c.addLineSeries(lineSeriesOptions(palette.sky, { dashed: true, lineWidth: 1, lastValueVisible: false, priceLineVisible: false })),
+      }),
+      280
+    );
+    if (!chart) return;
+    chart.series.eq.setData(series.map((p) => ({ time: p.time, value: p.equity })));
+    chart.series.cash.setData(series.map((p) => ({ time: p.time, value: p.cash })));
+    if (chart.startLine) {
+      chart.series.eq.removePriceLine(chart.startLine);
+      chart.startLine = null;
+    }
+    if (bot.initial_bankroll != null) {
+      chart.startLine = chart.series.eq.createPriceLine({
+        price: Number(bot.initial_bankroll),
+        color: withAlpha(palette.muted, 0.7),
+        lineWidth: 1,
+        lineStyle: LINE_DOTTED,
+        axisLabelVisible: true,
+        title: "Start",
+      });
+    }
+    if (!chart.fitted) {
+      chart.chart.timeScale().fitContent();
+      chart.fitted = true;
+    }
+    const last = series[series.length - 1];
+    renderLegend("leg-fleet-real-eq", [
+      { label: "Value", value: fmtUsd(last.equity), color: palette.good },
+      { label: "Cash", value: fmtUsd(last.cash), color: palette.sky },
+      { label: "Started with", value: fmtUsd(bot.initial_bankroll), color: palette.muted },
+    ]);
+  };
+
+  const roomRow = (label, help, equity, floor, top, foot) => {
+    const row = el("div", "fleet-room");
+    const head = el("div", "fleet-bar-top");
+    head.append(term(label, help), el("span", "fleet-bar-value", equity == null || floor == null ? "--" : `${fmtUsd(Math.max(0, equity - floor))} left`));
+    const track = el("div", "meter");
+    const fill = el("div", "meter-fill");
+    const share = equity != null && floor != null && top != null && top > floor ? Math.max(0, Math.min(100, (100 * (equity - floor)) / (top - floor))) : 0;
+    if (share < ROOM_LOW_SHARE) fill.classList.add("past");
+    fill.style.width = `${Math.max(2, share)}%`;
+    track.append(fill);
+    row.append(head, track, el("p", "fleet-room-foot", foot));
+    return row;
+  };
+
+  const renderRealLimits = (bot) => {
+    const host = $("fleet-real-limits");
+    host.textContent = "";
+    const equity = bot.equity == null ? null : Number(bot.equity);
+    const list = el("div", "fleet-rooms");
+    list.append(
+      roomRow(
+        "Today's loss stop",
+        `If the account loses ${wholePct(bot.daily_loss_limit_pct)} in one UTC day, the bot cancels its orders and stops itself until it's restarted by hand.`,
+        equity,
+        bot.daily_loss_floor == null ? null : Number(bot.daily_loss_floor),
+        bot.day_start_equity == null ? null : Number(bot.day_start_equity),
+        `Today started at ${fmtUsd(bot.day_start_equity)}; it stops below ${fmtUsd(bot.daily_loss_floor)} (${wholePct(bot.daily_loss_limit_pct)} down).`
+      ),
+      roomRow(
+        "Big-drop stop",
+        `If the account falls ${wholePct(bot.max_drawdown_pct)} below its highest value, the bot cancels its orders and stops itself until it's restarted by hand.`,
+        equity,
+        bot.drawdown_floor == null ? null : Number(bot.drawdown_floor),
+        bot.peak_equity == null ? null : Number(bot.peak_equity),
+        `Its highest value is ${fmtUsd(bot.peak_equity)}; it stops below ${fmtUsd(bot.drawdown_floor)} (${wholePct(bot.max_drawdown_pct)} down).`
+      )
+    );
+    host.append(list, el("p", "fleet-quiet fleet-note", "It also stops if its records and Kalshi's disagree two checks in a row."));
+  };
+
+  const renderRealCheck = (bot) => {
+    const host = $("fleet-real-check");
+    host.textContent = "";
+    const rec = bot.reconcile_latest;
+    if (!rec) {
+      host.append(emptyState("No checks against Kalshi recorded yet."));
+      return;
+    }
+    const tot = bot.reconcile_totals || {};
+    const facts = el("dl", "fleet-facts");
+    const fact = (label, value, help) => {
+      const dt = el("dt");
+      if (help) dt.append(term(label, help));
+      else dt.textContent = label;
+      facts.append(dt, el("dd", null, value));
+    };
+    fact("Latest check", fmtTs(rec.ts));
+    fact("Cash on Kalshi", fmtUsd(rec.balance_usd), "The cash balance Kalshi reported for the account at that check.");
+    fact("Orders waiting", `${fmtNum(rec.exchange_resting)} on Kalshi · ${fmtNum(rec.local_resting)} in the bot's records`);
+    fact(
+      "Mismatches",
+      Number(rec.drift || 0) === 0
+        ? "None"
+        : `${plural(rec.orphans || 0, "order", "orders")} only Kalshi knew about · ${fmtNum(rec.stale || 0)} only the bot knew about`,
+      "An order only one side knows about. The bot cancels any order of its own that only Kalshi knows about."
+    );
+    const checks = Number(tot.checks || 0);
+    const clean = Number(tot.clean_checks || 0);
+    fact("Checks so far", checks ? `${fmtNum(checks)} · ${fmtNum(clean)} with no mismatch` : "None yet");
+    host.append(facts);
+  };
+
+  const realCancelWords = (c) => {
+    if (c.reason) return REAL_CANCEL_WORDS[c.reason] || humanize(c.reason);
+    if (c.status === "canceled") return "Cancelled by Kalshi, no reason recorded";
+    if (c.status === "expired") return "Lapsed on Kalshi";
+    return REAL_STATUS_WORDS[c.status] || humanize(c.status);
+  };
+
+  const renderRealOrders = (bot) => {
+    const host = $("fleet-real-orders");
+    host.textContent = "";
+    const byStatus = {};
+    for (const [k, v] of Object.entries(bot.orders_by_status || {})) {
+      const key = k === "canceled" ? "cancelled" : k === "executed" ? "filled" : k;
+      byStatus[key] = (byStatus[key] || 0) + Number(v || 0);
+    }
+    const order = ["resting", "filled", "cancelled", "expired", "closed_on_exchange"];
+    const keys = [...order.filter((k) => byStatus[k] != null), ...Object.keys(byStatus).filter((k) => !order.includes(k))];
+    if (!keys.length) {
+      host.append(emptyState("No orders placed yet."));
+      return;
+    }
+    host.append(meterList(keys.map((k) => ({ label: REAL_STATUS_WORDS[k] || humanize(k), value: byStatus[k] }))));
+    const engines = Object.entries(bot.orders_by_engine || {}).sort((a, b) => b[1] - a[1]);
+    if (engines.length) {
+      host.append(el("div", "sub-head", "Which strategy placed them"));
+      host.append(meterList(engines.map(([k, v]) => ({ label: ENGINE_WORDS[k] || humanize(k), value: Number(v || 0) })), { color: palette.sky }));
+    }
+    const reasons = bot.cancel_reasons || [];
+    const head = el("div", "sub-head");
+    head.append(
+      term(
+        "Why orders came down",
+        "The bot takes an order down the moment a safety rule says the market is about to move against it, or when the reward it earns changes, and usually puts a new one up at a better price."
+      )
+    );
+    host.append(head);
+    if (!reasons.length) host.append(el("p", "fleet-quiet", "None taken down yet."));
+    else host.append(meterList(reasons.map((c) => ({ label: realCancelWords(c), value: Number(c.count || 0) }))));
+  };
+
+  const renderRealResting = (bot) => {
+    const host = $("fleet-real-rest-table");
+    host.textContent = "";
+    const rows = bot.resting_quotes || [];
+    const waiting = Number(bot.resting_quotes_count || 0) + Number(bot.closing_offers_count || 0);
+    const past = Number(bot.resting_rows_past_expiry || 0);
+    $("fleet-real-rest-sub").textContent =
+      "Real-money bids that haven't been taken yet. Nothing is spent until someone sells to us. Each order lapses on its own unless the bot renews it." +
+      (rows.length && rows.length < waiting ? ` Showing ${rows.length} of ${fmtNum(waiting)}.` : "") +
+      (past ? ` ${plural(past, "record", "records")} past the time Kalshi lapses them ${past === 1 ? "is" : "are"} left out.` : "");
+    const emptyMsg = bot.status === "halted" ? "No orders waiting: the bot is halted." : "No real-money orders waiting right now.";
+    const table = buildTable(
+      [
+        { label: "Market" },
+        { label: "Strategy" },
+        { label: "Order" },
+        { label: "Price", num: true, explain: "For a buy, what we'd pay per contract. For an offer to sell, what we'd get per contract." },
+        { label: "Contracts", num: true },
+        { label: "Money in if filled", num: true, explain: "Price × contracts: what a buy uses if it fills. An offer to sell uses none." },
+        {
+          label: "Pays or brings in",
+          num: true,
+          explain:
+            "A buy pays contracts × $1 if it fills and its side wins. An offer to sell is placed as a buy of the other side; a yes and a no pair off into $1, so it brings in $1 minus that price for each contract.",
+        },
+        { label: "Placed", num: true },
+        { label: "Lapses", num: true, explain: "When the order lapses on Kalshi unless the bot renews it first." },
+      ],
+      rows.map((q) => {
+        const contracts = Number(q.contracts || 0);
+        const price = Number(q.price || 0);
+        const lapses = q.expires_ts ? fmtTs(q.expires_ts) : "--";
+        if (q.closing) {
+          const held = q.side === "yes" ? "no" : "yes";
+          return [
+            marketCell(q.title, q.ticker),
+            ENGINE_WORDS[q.engine] || humanize(q.engine),
+            badge(`Sell our ${held}`, "sim"),
+            fmtCents(1 - price),
+            fmtNum(contracts),
+            fmtUsd(0),
+            `${fmtUsd((1 - price) * contracts)} if sold`,
+            fmtTs(q.placed_ts),
+            lapses,
+          ];
+        }
+        return [
+          marketCell(q.title, q.ticker),
+          ENGINE_WORDS[q.engine] || humanize(q.engine),
+          badge(`Buy ${q.side === "yes" ? "yes" : "no"}`, "neutral"),
+          fmtCents(price),
+          fmtNum(contracts),
+          fmtUsd(q.at_risk),
+          fmtUsd(contracts),
+          fmtTs(q.placed_ts),
+          lapses,
+        ];
+      }),
+      emptyMsg
+    );
+    stackOnPhone(table, 0);
+    host.append(table);
+  };
+
+  const renderRealFills = (bot) => {
+    const host = $("fleet-real-fills-table");
+    host.textContent = "";
+    const rows = (bot.recent_fills || []).slice(0, 15);
+    const total = Number(bot.fills_total || 0);
+    $("fleet-real-fills-sub").textContent = total
+      ? `Orders another trader took, newest first. ${plural(total, "fill", "fills")} since it started, ${fmtUsd(bot.fill_notional)} in all. Kalshi values the contracts held at ${fmtUsd(bot.open_value)}.`
+      : `Orders another trader took, newest first. Kalshi values the contracts held at ${fmtUsd(bot.open_value)}.`;
+    const table = buildTable(
+      [
+        { label: "When" },
+        { label: "Market" },
+        { label: "Side" },
+        { label: "Price", num: true },
+        { label: "Contracts", num: true },
+        { label: "Cost", num: true, explain: "Price × contracts, plus any fee Kalshi charged." },
+      ],
+      rows.map((f) => [
+        fmtTs(f.ts),
+        marketCell(f.title, f.ticker),
+        sideBadge(f.side),
+        fmtCents(f.price),
+        fmtNum(Math.round(Number(f.contracts || 0) * 100) / 100),
+        fmtUsd(Number(f.price || 0) * Number(f.contracts || 0) + Number(f.fee || 0)),
+      ]),
+      "None of its orders has filled yet."
+    );
+    stackOnPhone(table, 1);
+    host.append(table);
+  };
+
+  const realEventDetail = (r) => {
+    if (r.kind === "fee_guard") {
+      const m = /"ok":(true|false),"series_checked":(\d+)/.exec(r.detail || "");
+      if (m) return m[1] === "true" ? `Passed: none of the ${m[2]} market series it trades charges a fee on waiting orders.` : `Failed across ${m[2]} market series: quoting is blocked.`;
+    }
+    if (r.kind === "risk_halt") {
+      const m = /"reason":"([^"]+)"/.exec(r.detail || "");
+      const plain = m ? plainHalt(m[1]) : null;
+      if (plain) return plain;
+    }
+    return r.detail;
+  };
+
+  const renderRealRisk = (bot) => {
+    const host = $("fleet-real-risk-table");
+    host.textContent = "";
+    const rows = (bot.risk_events || []).slice(0, 12);
+    const table = buildTable(
+      [{ label: "When" }, { label: "What happened" }, { label: "Details" }],
+      rows.map((r) => {
+        const [words, kind] = REAL_EVENT_WORDS[r.kind] || [humanize(r.kind), "neutral"];
+        return [fmtTs(r.ts), badge(words, kind), { text: realEventDetail(r), cls: "wrap-cell fleet-detail" }];
+      }),
+      "Nothing recorded."
+    );
+    stackOnPhone(table, -1);
+    host.append(table);
+  };
+
+  const renderReal = (bot) => {
+    if (bot.available === false) {
+      $("fleet-real-kpis").replaceChildren(emptyState("The real-money bot's records can't be read right now."));
+      return;
+    }
+    renderRealKpis(bot);
+    renderRealChart(bot);
+    renderRealLimits(bot);
+    renderRealCheck(bot);
+    renderRealOrders(bot);
+    renderRealResting(bot);
+    renderRealFills(bot);
+    renderRealRisk(bot);
+  };
+
   const renderFleet = () => {
     const snap = state.snapshot;
     if (!snap || !snap.fleet) return;
     const fleet = snap.fleet;
-    if (!BOTS[state.fleetBot]) state.fleetBot = "live";
+    const order = botOrder(fleet);
+    if (!order.includes(state.fleetBot)) state.fleetBot = order[0];
     const id = state.fleetBot;
     const bot = fleet[id] || { available: false };
+    const meta = metaFor(id, fleet);
 
     renderPicker(fleet);
-    renderSelectedHead(id, bot);
+    renderSelectedHead(id, bot, meta);
+    const real = id === REAL_BOT;
+    $("fleet-real-body").hidden = !real;
+    $("fleet-ledger-body").hidden = real;
+    if (real) {
+      renderReal(bot);
+      renderSbeDemo(snap.sbe_demo);
+      return;
+    }
     renderKpis(id, bot);
 
     const series = dedupeSeries(bot.equity_series || []);

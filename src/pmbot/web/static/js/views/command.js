@@ -2,6 +2,7 @@
   "use strict";
 
   const PM = window.PM;
+  const ENGINE_WORDS = PM.engineWords;
   const {
     state,
     $,
@@ -29,9 +30,13 @@
   const MONEY_FORMAT = { type: "price", precision: 2, minMove: 0.01 };
 
   const SERVICE_NAMES = {
-    "pmbot-live": {
+    "pmbot-sbe-live": {
       name: "Real-money bot",
-      explain: "The bot that trades your real Kalshi account. It runs on a separate server.",
+      explain: "Trades your real money on its own Kalshi subaccount.",
+    },
+    "pmbot-live": {
+      name: "Old real-money bot",
+      explain: "The bot that traded real money before. It runs on a separate server and is retired.",
     },
     "pmbot-sbe-shadow": {
       name: "Shadow engine",
@@ -43,7 +48,7 @@
     },
     "pmbot-twin": {
       name: "Twin",
-      explain: "Practice copy of the real-money bot at the same size, with simulated orders.",
+      explain: "Practice copy of the old real-money bot at its size, with simulated orders.",
     },
     "pmbot-paper": {
       name: "Paper bot",
@@ -63,6 +68,7 @@
     active: { words: "Running", dot: "dot-good" },
     trading: { words: "Trading", dot: "dot-good" },
     halted: { words: "Paused", dot: "dot-bad" },
+    retired: { words: "Retired", dot: "dot-dim" },
     failed: { words: "Failed", dot: "dot-bad" },
     inactive: { words: "Stopped", dot: "dot-warn" },
     activating: { words: "Starting", dot: "dot-warn" },
@@ -124,11 +130,13 @@
     return line;
   };
 
-  const liveState = (live) => {
-    const status = live.status || "unknown";
-    if (status === "halted") return { key: "halted", words: "Trading paused", badgeKind: "bad", lit: "lit-bad", dot: "dot-bad" };
-    if (status === "running") return { key: "trading", words: "Trading", badgeKind: "good", lit: "lit-good", dot: "dot-good dot-live" };
-    return { key: status, words: `State: ${status}`, badgeKind: "neutral", lit: "", dot: "dot-dim" };
+  const realState = (bot, svc) => {
+    if (bot.status === "halted") return { key: "halted", words: "Stopped itself", badgeKind: "bad", lit: "lit-bad", dot: "dot-bad" };
+    if (svc === "failed" || svc === "inactive") return { key: "stopped", words: "Program stopped", badgeKind: "bad", lit: "lit-bad", dot: "dot-bad" };
+    if (svc && svc !== "active") return { key: "stale", words: "Program restarting", badgeKind: "warn", lit: "", dot: "dot-warn" };
+    if (bot.status === "stale") return { key: "stale", words: "Not updating", badgeKind: "warn", lit: "", dot: "dot-warn" };
+    if (bot.status === "running") return { key: "trading", words: "Trading", badgeKind: "good", lit: "lit-good", dot: "dot-good dot-live" };
+    return { key: bot.status || "unknown", words: `State: ${bot.status || "unknown"}`, badgeKind: "neutral", lit: "", dot: "dot-dim" };
   };
 
   const moneyStat = (label, value, tone, explainText) => {
@@ -137,20 +145,100 @@
     return cell;
   };
 
-  const buildHero = (live) => {
-    const st = liveState(live);
-    const equity = num(live.equity);
-    const putIn = num(live.initial_bankroll);
-    const change = equity != null && putIn != null ? equity - putIn : null;
-    const changePct = change != null && putIn ? (100 * change) / putIn : null;
+  const fmtEach = (p) => {
+    const n = num(p);
+    if (n == null) return "--";
+    const cents = n * 100;
+    return Math.abs(cents - Math.round(cents)) < 0.05 ? `${Math.round(cents)}¢` : `${cents.toFixed(1)}¢`;
+  };
+
+  const clockOf = (ts) => (ts ? new Date(Number(ts) * 1000).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : null);
+
+  const wholePct = (v) => {
+    const n = num(v);
+    if (n == null) return "--";
+    return Number.isInteger(n) ? `${n}%` : fmtPct(n);
+  };
+
+  const ROOM_LOW_SHARE = 25;
+
+  const roomMeter = (label, explainText, equity, floor, top) => {
+    if (equity == null || floor == null || top == null || top <= floor) return null;
+    const room = equity - floor;
+    const share = Math.max(0, Math.min(100, (100 * room) / (top - floor)));
+    const wrap = el("div", "cmd-room");
+    const head = el("div", "cmd-room-head");
+    head.append(labelWithExplain("cmd-room-label", label, explainText), el("span", "cmd-room-val", `${fmtUsd(Math.max(0, room))} left · stops below ${fmtUsd(floor)}`));
+    const meter = el("div", "meter");
+    const fill = el("div", `meter-fill${share < ROOM_LOW_SHARE ? " past" : ""}`);
+    fill.style.width = `${Math.max(2, share)}%`;
+    meter.append(fill);
+    meter.setAttribute("role", "meter");
+    meter.setAttribute("aria-valuemin", "0");
+    meter.setAttribute("aria-valuemax", "100");
+    meter.setAttribute("aria-valuenow", String(Math.round(share)));
+    meter.setAttribute("aria-label", label);
+    wrap.append(head, meter);
+    return wrap;
+  };
+
+  const buildLimits = (bot) => {
+    const equity = num(bot.equity);
+    const meters = [
+      roomMeter(
+        "Room before today's loss stop",
+        `The bot stops itself if the account loses ${wholePct(bot.daily_loss_limit_pct)} in one day. Today started at ${fmtUsd(bot.day_start_equity)}, so it stops below ${fmtUsd(bot.daily_loss_floor)}. The full bar is the whole allowance.`,
+        equity,
+        num(bot.daily_loss_floor),
+        num(bot.day_start_equity)
+      ),
+      roomMeter(
+        "Room before the big-drop stop",
+        `The bot stops itself for good if the account falls ${wholePct(bot.max_drawdown_pct)} below its highest value, ${fmtUsd(bot.peak_equity)}, so it stops below ${fmtUsd(bot.drawdown_floor)}. It stays stopped until it's restarted by hand.`,
+        equity,
+        num(bot.drawdown_floor),
+        num(bot.peak_equity)
+      ),
+    ].filter(Boolean);
+    if (!meters.length) return null;
+    const box = el("div", "cmd-limits");
+    box.append(...meters);
+    return box;
+  };
+
+  const exchangeCheckLine = (bot) => {
+    const rec = bot.reconcile_latest;
+    if (!rec) return null;
+    const line = el("div", "cmd-hero-check");
+    const waiting = num(rec.exchange_resting) || 0;
+    const ours = num(rec.local_resting) || 0;
+    const when = clockOf(rec.ts);
+    const words = `Exchange shows ${fmtUsd(rec.balance_usd)} cash and ${fmtNum(waiting)} ${waiting === 1 ? "order" : "orders"} waiting; the bot's records show ${fmtNum(ours)}.${when ? ` Checked ${when}.` : ""}`;
+    line.append(el("i", `dot ${waiting === ours && !num(rec.drift) ? "dot-good" : "dot-warn"}`), el("span", null, words));
+    line.append(
+      explain(
+        "Every minute the bot asks Kalshi for the account's cash and its waiting orders, and compares them with its own records. Two mismatches in a row stop it.",
+        "Exchange check"
+      )
+    );
+    return line;
+  };
+
+  const buildHero = (bot, svc) => {
+    const st = realState(bot, svc);
+    const equity = num(bot.equity);
+    const start = num(bot.initial_bankroll);
+    const change = equity != null && start != null ? equity - start : null;
+    const changePct = change != null && start ? (100 * change) / start : null;
+    const since = sinceDay(bot.started_ts);
 
     const hero = el("article", `lit cmd-hero ${st.lit}`.trim());
     const top = el("div", "cmd-hero-top");
     top.append(
       labelWithExplain(
         "cmd-hero-label",
-        "Real-money account",
-        "What the account is worth now: its cash plus the bets it holds at today's prices, for the bot's own Kalshi subaccount."
+        "Real-money bot",
+        "What the bot's own Kalshi subaccount is worth now: its cash plus Kalshi's own value for the contracts it holds."
       ),
       badge(st.words, st.badgeKind)
     );
@@ -158,33 +246,60 @@
     const figure = el("div", "cmd-hero-val", fmtUsd(equity));
     const delta = el("div", "cmd-hero-delta");
     if (change != null) {
-      const word = change < -0.005 ? "Down" : change > 0.005 ? "Up" : "Even";
+      const word = change < -0.005 ? "Down" : change > 0.005 ? "Up" : "No change";
+      const flat = word === "No change";
+      const amount = flat ? "" : ` ${fmtUsd(Math.abs(change))}${changePct != null ? ` (${fmtPct(Math.abs(changePct))})` : ""}`;
       delta.append(
-        el("span", toneCls(change), `${word} ${fmtUsd(Math.abs(change))}${changePct != null ? ` (${fmtPct(Math.abs(changePct))})` : ""}`),
-        el("span", null, ` from the ${fmtUsd(putIn)} put in`)
+        el("span", flat ? "" : toneCls(change), `${word}${amount}`),
+        el("span", null, ` since it started with ${fmtUsd(start)}${since ? ` on ${since}` : ""}`)
       );
     }
 
+    const waiting = num(bot.resting_quotes_count) || 0;
     const stats = el("div", "cmd-hero-stats");
     stats.append(
-      moneyStat("Put in", fmtUsd(putIn), "", "The money deposited into the bot's Kalshi subaccount at the start. No top-ups since."),
+      moneyStat("Started with", fmtUsd(start), "", "The account's value at the bot's first check, when it began trading."),
       moneyStat("Change", fmtSignedUsd(change), toneCls(change)),
-      moneyStat("Cash", fmtUsd(live.cash), "", "Money sitting in the account, not in any bet or order.")
+      moneyStat("Cash", fmtUsd(bot.cash), "", "Money in the account that isn't in a contract. Waiting orders don't spend it until they fill."),
+      moneyStat("Orders waiting", fmtNum(waiting), "", "Buy orders on Kalshi's board right now, waiting for someone to sell to us."),
+      moneyStat("Money tied up", fmtUsd(bot.resting_at_risk), "", "What those waiting orders would spend if every one filled: each order's price × its contracts.")
     );
 
     const note = el("div", "cmd-hero-note");
     note.append(el("i", `dot ${st.dot}`));
     const words = el("div", "cmd-hero-note-text");
     if (st.key === "halted") {
-      words.append(el("span", "cmd-hero-note-lead", "Live trading is paused. "), el("span", null, live.halted_reason || "No reason was recorded."));
+      words.append(el("span", "cmd-hero-note-lead", "The bot stopped itself. "), el("span", null, PM.plainHalt(bot.halted_reason) || bot.halted_reason || "No reason was recorded."));
+    } else if (st.key === "stopped") {
+      words.append(el("span", "cmd-hero-note-lead", "The bot's program isn't running, so it isn't trading. "), el("span", null, "Its waiting orders lapse on their own when it stops renewing them."));
+    } else if (st.key === "stale") {
+      const at = clockOf(bot.last_update_ts);
+      words.append(el("span", "cmd-hero-note-lead", `Its records haven't updated${at ? ` since ${at}` : " recently"}. `), el("span", null, "The figures above may be out of date."));
     } else if (st.key === "trading") {
       words.append(el("span", "cmd-hero-note-lead", "The bot is trading this account now."));
     } else {
-      words.append(el("span", "cmd-hero-note-lead", `The real-money bot reports "${live.status || "unknown"}".`));
+      words.append(el("span", "cmd-hero-note-lead", `The real-money bot reports "${bot.status || "unknown"}".`));
     }
     note.append(words);
 
-    hero.append(top, figure, delta, stats, note);
+    hero.append(top, figure, delta, stats);
+    const limits = buildLimits(bot);
+    if (limits) hero.append(limits);
+    hero.append(note);
+    const check = exchangeCheckLine(bot);
+    if (check) hero.append(check);
+    return hero;
+  };
+
+  const buildUnavailableHero = () => {
+    const hero = el("article", "lit cmd-hero");
+    const top = el("div", "cmd-hero-top");
+    top.append(el("span", "cmd-hero-label", "Real-money bot"), badge("No data", "neutral"));
+    const note = el("div", "cmd-hero-note");
+    const words = el("div", "cmd-hero-note-text");
+    words.append(el("span", "cmd-hero-note-lead", "The real-money bot's records can't be read right now."));
+    note.append(el("i", "dot dot-dim"), words);
+    hero.append(top, el("div", "cmd-hero-val", "--"), note);
     return hero;
   };
 
@@ -194,43 +309,25 @@
     return m ? `Kalshi paid ${m[1]} of the ${m[2]} reward programs that reached its $1 minimum.` : null;
   };
 
-  const buildCredits = (live, gates) => {
-    const paid = num(live.verified_credits_usd ?? live.credited_usd);
-    const estimated = num(live.estimated_rewards);
-    const awaiting = num(live.awaiting_credit_est_usd) || 0;
-    const card = el("article", "cmd-tile");
-    const top = el("div", "cmd-tile-top");
-    top.append(
-      labelWithExplain(
-        "cmd-tile-label",
-        "Rewards Kalshi has paid",
-        "Kalshi pays liquidity rewards into the account after each reward program ends. This is money that actually landed, checked against the exchange, not an estimate."
-      ),
-      badge("Verified", "good")
-    );
-    const sub = el("div", "cmd-tile-sub");
-    if (paid != null && estimated != null && awaiting <= 0.005) {
-      const match = estimated > 0 ? Math.round((100 * paid) / estimated) : null;
-      sub.append(
-        el(
-          "div",
-          null,
-          match === 100
-            ? `Our own estimate was ${fmtUsd(estimated)}: an exact match.`
-            : `Our own estimate was ${fmtUsd(estimated)}${match != null ? ` (Kalshi paid ${match}% of it)` : ""}.`
-        )
-      );
-    } else if (awaiting > 0.005) {
-      sub.append(el("div", null, `Another ${fmtUsd(awaiting)} is estimated from programs that just ended and isn't paid yet.`));
-    }
-    const programs = paidProgramsLine(gates);
-    if (programs) sub.append(el("div", null, programs));
-    card.append(top, el("div", "cmd-tile-val", fmtUsd(paid)), sub);
-    return card;
+  const orderLine = (q) => {
+    const row = el("li", "cmd-order");
+    const title = q.title && q.title !== q.ticker ? q.title : q.ticker;
+    const name = el("div", "cmd-order-q", title);
+    name.title = title;
+    const contracts = num(q.contracts) || 0;
+    const meta = el("div", "cmd-order-meta");
+    const side = q.side === "yes" ? "Yes" : "No";
+    meta.textContent = q.closing
+      ? `Selling our ${q.side === "yes" ? "No" : "Yes"} · ${fmtNum(contracts)} at ${fmtEach(1 - (num(q.price) || 0))} · ${ENGINE_WORDS[q.engine] || q.engine}`
+      : `${side} at ${fmtEach(q.price)} × ${fmtNum(contracts)} · ${fmtUsd(q.at_risk)} in · pays ${fmtUsd(contracts)} if right · ${ENGINE_WORDS[q.engine] || q.engine}`;
+    row.append(name, meta);
+    return row;
   };
 
-  const buildLiveNow = (live) => {
-    const st = liveState(live);
+  const LIVE_NOW_ORDERS = 3;
+
+  const buildLiveNow = (bot, svc) => {
+    const st = realState(bot, svc);
     const card = el("article", "cmd-tile cmd-live-now");
     const top = el("div", "cmd-tile-top");
     const title = el("span", "cmd-tile-label");
@@ -241,38 +338,71 @@
     go.append(el("span", "cmd-arrow", "→"));
     go.addEventListener("click", () => PM.switchTab("orders"));
     top.append(title, go);
+    card.append(top);
 
-    const orders = num(live.resting_quotes_count) || 0;
-    const closing = num(live.closing_offers_count) || 0;
-    const held = num(live.open_positions_count) || 0;
-    const grid = el("div", "cmd-live-grid");
-    grid.append(
-      moneyStat("Orders waiting", fmtNum(orders), "", "Real-money buy orders sitting on Kalshi's board, waiting for someone to sell to us."),
-      moneyStat("Money tied up", fmtUsd(live.resting_at_risk), "", "What those waiting orders would spend if they all filled."),
-      moneyStat("Bets held", fmtNum(held), "", "Contracts the account already owns, waiting for their markets to settle.")
-    );
-
-    const lines = el("div", "cmd-tile-sub");
-    if (orders === 0 && st.key === "halted") lines.append(el("div", null, "No real-money orders are waiting while trading is paused."));
-    else if (orders === 0) lines.append(el("div", null, "No real-money orders are waiting right now."));
-    if (closing > 0) lines.append(el("div", null, `${fmtNum(closing)} of the waiting orders are offers to sell bets we hold.`));
-    if (held > 0) {
-      lines.append(
-        el("div", null, `The ${fmtNum(held)} bet${held === 1 ? "" : "s"} held cost ${fmtUsd(live.open_cost)} and ${held === 1 ? "is" : "are"} worth ${fmtUsd(live.open_value)} now.`)
-      );
+    const quotes = (bot.resting_quotes || []).slice().sort((a, b) => (num(b.placed_ts) || 0) - (num(a.placed_ts) || 0));
+    const waiting = (num(bot.resting_quotes_count) || 0) + (num(bot.closing_offers_count) || 0);
+    if (quotes.length) {
+      const list = el("ul", "cmd-orders");
+      for (const q of quotes.slice(0, LIVE_NOW_ORDERS)) list.append(orderLine(q));
+      card.append(list);
     }
+    const lines = el("div", "cmd-tile-sub");
+    if (!waiting) lines.append(el("div", null, st.key === "trading" ? "No real-money orders are waiting right now." : "No real-money orders are waiting."));
+    else lines.append(el("div", null, `${quotes.length > LIVE_NOW_ORDERS ? `Newest ${LIVE_NOW_ORDERS} of ${fmtNum(waiting)} orders waiting` : `${fmtNum(waiting)} ${waiting === 1 ? "order" : "orders"} waiting`}, ${fmtUsd(bot.resting_at_risk)} tied up.`));
+    const fills = num(bot.fills_total) || 0;
+    lines.append(
+      el("div", null, fills ? `${fmtNum(fills)} ${fills === 1 ? "order has" : "orders have"} filled so far, for ${fmtUsd(bot.fill_notional)}. Kalshi values the contracts held at ${fmtUsd(bot.open_value)}.` : "None of its orders has filled yet.")
+    );
+    card.append(lines);
+    return card;
+  };
+
+  const OLD_BOT_EXPLAIN =
+    "The bot that traded real money before this one. It's halted, and some of its cash was moved out to fund the new bot, so its value now isn't its trading result.";
+
+  const buildOldBot = (live, gates) => {
+    const card = el("article", "cmd-tile cmd-old-bot");
+    const top = el("div", "cmd-tile-top");
+    top.append(labelWithExplain("cmd-tile-label", "Old real-money bot", OLD_BOT_EXPLAIN), badge("Retired", "neutral"));
+    const grid = el("div", "cmd-old-grid");
+    const paid = num(live.verified_credits_usd ?? live.credited_usd);
+    grid.append(
+      moneyStat("Worth now", fmtUsd(live.equity)),
+      moneyStat("Put in", fmtUsd(live.initial_bankroll), "", "The money first deposited for the old bot, with no top-ups."),
+      moneyStat(
+        "Rewards Kalshi paid it",
+        fmtUsd(paid),
+        "",
+        "Liquidity rewards Kalshi actually paid into the old bot's account, checked against the exchange. Not an estimate."
+      )
+    );
+    const lines = el("div", "cmd-tile-sub");
+    lines.append(el("div", null, "Some of its cash went to fund the new bot, so its value isn't its trading result."));
+    const programs = paidProgramsLine(gates);
+    if (programs) lines.append(el("div", null, programs));
+    if (live.source === "status_md_fallback") lines.append(el("div", null, "Last figures written down, not a live read."));
     card.append(top, grid, lines);
     return card;
   };
 
   const renderMoney = (snap) => {
-    const live = (snap.fleet || {}).live || {};
+    const fleet = snap.fleet || {};
+    const bot = fleet.sbe_live || {};
+    const live = fleet.live || {};
+    const services = Object.fromEntries((((state.pulse || snap.pulse || {}).services) || []).map((s) => [s.unit, s.active_state]));
+    const svc = services["pmbot-sbe-live"];
     const host = $("cmd-money");
     withFocusKept(host, () => {
       host.textContent = "";
       const side = el("div", "cmd-money-side");
-      side.append(buildCredits(live, snap.gates), buildLiveNow(live));
-      host.append(buildHero(live), side);
+      if (bot.available === false || !fleet.sbe_live) {
+        side.append(buildOldBot(live, snap.gates));
+        host.append(buildUnavailableHero(), side);
+        return;
+      }
+      side.append(buildLiveNow(bot, svc), buildOldBot(live, snap.gates));
+      host.append(buildHero(bot, svc), side);
     });
   };
 
@@ -463,7 +593,7 @@
     return {
       key: "twin",
       name: "Twin",
-      what: "A practice copy of the real-money bot, at the same size, with simulated orders.",
+      what: "A practice copy of the old real-money bot, at its size, with simulated orders.",
       label: "Practice account worth",
       labelExplain: "What the twin's simulated account is worth now: its cash plus its practice bets at today's prices.",
       value: fmtUsd(equity),
@@ -687,21 +817,31 @@
   };
 
   const renderServices = (pulse, snap) => {
-    const live = ((snap || {}).fleet || {}).live || {};
+    const fleet = (snap || {}).fleet || {};
+    const live = fleet.live || {};
+    const replaced = Boolean(fleet.sbe_live && fleet.sbe_live.available !== false);
     const host = $("cmd-services");
     host.textContent = "";
     const liveRow = {
       key: "pmbot-live",
       unit: "pmbot-live (remote)",
-      state: live.status === "halted" ? "halted" : live.status === "running" ? "trading" : live.status || "unknown",
-      detail: live.consistency === "CONSISTENT" ? "records match Kalshi" : live.consistency ? `records check: ${live.consistency}` : null,
+      state: replaced ? "retired" : live.status === "halted" ? "halted" : live.status === "running" ? "trading" : live.status || "unknown",
+      detail: replaced
+        ? live.status === "halted"
+          ? "halted"
+          : live.status || null
+        : live.consistency === "CONSISTENT"
+          ? "records match Kalshi"
+          : live.consistency
+            ? `records check: ${live.consistency}`
+            : null,
       memory_mb: null,
-      uptime_s: live.uptime_hours ? live.uptime_hours * 3600 : null,
+      uptime_s: replaced ? null : live.uptime_hours ? live.uptime_hours * 3600 : null,
     };
-    host.append(serviceRow(liveRow));
-    for (const s of pulse.services || []) {
-      host.append(serviceRow({ key: s.unit, unit: s.unit, state: s.active_state, memory_mb: s.memory_mb, uptime_s: s.uptime_s }));
-    }
+    const rows = (pulse.services || []).map((s) => ({ key: s.unit, unit: s.unit, state: s.active_state, memory_mb: s.memory_mb, uptime_s: s.uptime_s }));
+    const realRow = rows.findIndex((r) => r.key === "pmbot-sbe-live");
+    rows.splice(realRow >= 0 ? realRow + 1 : 0, 0, liveRow);
+    for (const row of rows) host.append(serviceRow(row));
 
     const tape = pulse.tape || {};
     const tapeHost = $("cmd-tape");

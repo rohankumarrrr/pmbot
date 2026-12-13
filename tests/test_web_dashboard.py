@@ -23,6 +23,7 @@ from pmbot.web.collectors import (
     collect_latest_cf_ticks_from_tape,
     collect_sbe_demo,
     collect_sbe_engines,
+    collect_sbe_live,
     sanitize_text,
 )
 from pmbot.web.readonly_db import open_readonly
@@ -299,6 +300,9 @@ def test_dashboard_http_and_sse_server_end_to_end(tmp_path):
             assert snap["readonly_db"] is True
             assert snap["sbe"]["available"] is True
             assert "paper" in snap["fleet"]
+            assert snap["fleet"]["sbe_live"]["available"] is False
+            assert snap["fleet"]["sbe_live"]["provenance"] == "REAL_MONEY"
+            assert "pmbot-sbe-live" in {s["unit"] for s in snap["pulse"]["services"]}
             assert len(snap["gates"]) >= 5
 
         with urllib.request.urlopen(f"{base}/api/stream", timeout=5) as r:
@@ -406,3 +410,138 @@ def test_bot_ledger_lists_every_resting_order_and_open_position_its_counts_repor
     assert bot["closing_offers_count"] == offers
     assert len(bot["resting_quotes"]) == bids + offers
     assert sum(q["closing"] for q in bot["resting_quotes"]) == offers
+
+
+def _build_synthetic_sbe_live_db(path: Path, now: float, *, latest_age_s: float = 30.0, halted_reason: str | None = None) -> None:
+    from pmbot.sbe_demo import DEMO_SCHEMA
+    from pmbot.sbe_live import LIVE_RISK_SCHEMA
+
+    con = sqlite3.connect(path)
+    con.executescript(LIVE_RISK_SCHEMA)
+    con.executescript(DEMO_SCHEMA)
+    start = now - 3600.0
+    latest = now - latest_age_s
+    con.execute("INSERT INTO sbe_live_state VALUES (?,?,?)", ("peak_equity_usd", json.dumps(251.0), latest))
+    con.execute("INSERT INTO sbe_live_state VALUES (?,?,?)", ("day_start_equity_usd", json.dumps(250.0), start))
+    if halted_reason:
+        con.execute("INSERT INTO sbe_live_state VALUES (?,?,?)", ("halted_reason", json.dumps(halted_reason), latest))
+    con.execute(
+        "INSERT INTO sbe_live_equity VALUES (?,?,?,?,?,?,?,?,?)",
+        (start, 250.0, 250.0, 0.0, 0.0, 250.0, 250.0, 250.0, None),
+    )
+    con.execute(
+        "INSERT INTO sbe_live_equity VALUES (?,?,?,?,?,?,?,?,?)",
+        (latest, 230.0, 230.0, 0.0, 15.5, 245.5, 251.0, 250.0, halted_reason),
+    )
+    orders = [
+        ("sbel-lip-a", "ex-a", "lip", "SYNTH-LIP-A", "no", 0.18, 50.0, 0, "resting", None, 40.0, None, start + 10, now + 600, None),
+        ("sbel-wth-b", "ex-b", "wth", "SYNTH-WTH-B", "yes", 0.90, 16.0, 0, "resting", None, 41.0, None, start + 20, now + 600, None),
+        ("sbel-cls-c", "ex-c", "cls", "SYNTH-LIP-C", "yes", 0.40, 10.0, 1, "resting", None, 42.0, None, start + 30, now + 600, None),
+        ("sbel-lip-old", "ex-d", "lip", "SYNTH-LIP-D", "no", 0.30, 20.0, 0, "resting", None, 43.0, None, start - 7200, start - 6300, None),
+        ("sbel-lip-x", "ex-e", "lip", "SYNTH-LIP-E", "no", 0.25, 40.0, 0, "cancelled", "ref_moved", 44.0, 30.0, start + 40, now + 600, start + 90),
+        ("sbel-wth-y", "ex-f", "wth", "SYNTH-WTH-F", "no", 0.95, 15.0, 0, "canceled", None, 45.0, None, start + 50, now + 600, start + 120),
+    ]
+    con.executemany("INSERT INTO sbe_demo_orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", orders)
+    con.execute(
+        "INSERT INTO sbe_demo_fills VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("fill-1", "sbel-lip-a", "ex-a", "lip", "SYNTH-LIP-A", "no", 0.18, 10.0, 0.0, start + 600, "sbe_fill"),
+    )
+    con.execute("INSERT INTO sbe_demo_reconcile VALUES (?,?,?,?,?,?,?,?,?)", (latest, 3, 3, 0, 0, 0, 230.0, 0.0, "og-synth"))
+    con.execute("INSERT INTO sbe_demo_events (ts, kind, detail) VALUES (?,?,?)", (start + 5, "fee_guard", '{"ok":true,"series_checked":14,"violations":[]}'))
+    con.execute("INSERT INTO sbe_demo_events (ts, kind, detail) VALUES (?,?,?)", (start + 90, "batch_cancel", '{"count":1,"rtt_ms":30.0,"reasons":["ref_moved"]}'))
+    con.commit()
+    con.close()
+
+
+def _titles_cache() -> MarketMetaCache:
+    def fake_fetch(tickers: list[str]) -> dict[str, dict]:
+        return {t: {"ticker": t, "status": "open", "result": "", "title": f"Synthetic question for {t}?"} for t in tickers}
+
+    return MarketMetaCache(fetcher=fake_fetch)
+
+
+def test_collect_sbe_live_reads_the_real_money_bot_from_its_own_database(tmp_path):
+    now = time.time()
+    db_path = tmp_path / "sbe_live.sqlite"
+    _build_synthetic_sbe_live_db(db_path, now)
+
+    live = collect_sbe_live(tmp_path, market_cache=_titles_cache(), live_db=db_path)
+
+    assert live["available"] is True
+    assert live["id"] == "sbe_live"
+    assert live["provenance"] == "REAL_MONEY"
+    assert live["status"] == "running"
+    assert live["halted_reason"] is None
+    assert live["initial_bankroll"] == 250.0
+    assert live["equity"] == 245.5
+    assert live["cash"] == 230.0
+    assert live["open_value"] == 15.5
+    assert live["positions_listed"] is False
+    assert live["peak_equity"] == 251.0
+    assert live["drawdown_floor"] == pytest.approx(200.8)
+    assert live["daily_loss_floor"] == pytest.approx(230.0)
+
+    quotes = {q["ticker"]: q for q in live["resting_quotes"]}
+    assert set(quotes) == {"SYNTH-LIP-A", "SYNTH-WTH-B", "SYNTH-LIP-C"}
+    assert live["resting_rows_past_expiry"] == 1
+    assert quotes["SYNTH-LIP-A"]["contracts"] == 40.0
+    assert quotes["SYNTH-LIP-A"]["filled_contracts"] == 10.0
+    assert quotes["SYNTH-LIP-A"]["at_risk"] == pytest.approx(7.2)
+    assert quotes["SYNTH-LIP-A"]["title"] == "Synthetic question for SYNTH-LIP-A?"
+    assert quotes["SYNTH-WTH-B"]["at_risk"] == pytest.approx(14.4)
+    assert quotes["SYNTH-LIP-C"]["closing"] is True
+    assert quotes["SYNTH-LIP-C"]["at_risk"] == 0.0
+    assert live["resting_quotes_count"] == 2
+    assert live["closing_offers_count"] == 1
+    assert live["resting_at_risk"] == pytest.approx(21.6)
+
+    assert live["fills_total"] == 1
+    assert live["fill_notional"] == pytest.approx(1.8)
+    assert live["recent_fills"][0]["title"] == "Synthetic question for SYNTH-LIP-A?"
+    assert live["orders_by_status"] == {"resting": 4, "cancelled": 1, "canceled": 1}
+    reasons = {(c["status"], c["reason"]): c["count"] for c in live["cancel_reasons"]}
+    assert reasons == {("cancelled", "ref_moved"): 1, ("canceled", ""): 1}
+    assert [e["kind"] for e in live["risk_events"]] == ["fee_guard"]
+    assert live["reconcile_latest"]["balance_usd"] == 230.0
+    assert live["reconcile_latest"]["exchange_resting"] == 3
+    assert live["consistency"] == "CONSISTENT"
+    assert [p["equity"] for p in live["equity_series"]] == [250.0, 245.5]
+
+
+def test_collect_sbe_live_reports_halted_and_stale_states(tmp_path):
+    now = time.time()
+    halted_db = tmp_path / "halted.sqlite"
+    reason = "daily_loss: equity 229.00 < day floor 230.00 (8% below 250.00)"
+    _build_synthetic_sbe_live_db(halted_db, now, halted_reason=reason)
+    halted = collect_sbe_live(tmp_path, live_db=halted_db)
+    assert halted["status"] == "halted"
+    assert halted["halted_reason"] == reason
+    assert halted["resting_quotes"][0]["title"] == halted["resting_quotes"][0]["ticker"]
+
+    stale_db = tmp_path / "stale.sqlite"
+    _build_synthetic_sbe_live_db(stale_db, now, latest_age_s=900.0)
+    assert collect_sbe_live(tmp_path, live_db=stale_db)["status"] == "stale"
+
+
+def test_collect_sbe_live_without_a_database_is_unavailable_and_creates_nothing(tmp_path):
+    live = collect_sbe_live(tmp_path)
+    assert live["available"] is False
+    assert live["id"] == "sbe_live"
+    assert live["provenance"] == "REAL_MONEY"
+    assert not (tmp_path / "data" / "sbe_live.sqlite").exists()
+
+
+def test_gate2_card_follows_the_real_money_bot(tmp_path):
+    ws = _build_synthetic_workspace(tmp_path)
+    locked = {g["id"]: g for g in collect_gates_and_research(ws, {}, {})["gates"]}["gate2_3"]
+    assert locked["status"] == "LOCKED"
+
+    db_path = ws / "data" / "sbe_live.sqlite"
+    _build_synthetic_sbe_live_db(db_path, time.time())
+    live = collect_sbe_live(ws)
+    gate = {g["id"]: g for g in collect_gates_and_research(ws, {}, {"sbe_live": live})["gates"]}["gate2_3"]
+    assert gate["status"] == "LIVE"
+    assert gate["criteria"][1]["met"] is True
+    assert gate["live"]["fills"] == 1
+    assert gate["live"]["initial_bankroll"] == 250.0
+    assert gate["progress_pct"] == pytest.approx(1.0)

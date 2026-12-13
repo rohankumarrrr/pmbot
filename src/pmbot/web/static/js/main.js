@@ -35,7 +35,7 @@
       unit: "pmbot-twin",
       tab: "fleet",
       bot: "twin",
-      explain: "Practice. A copy of the real-money bot at the same size, with simulated orders.",
+      explain: "Practice. A copy of the old real-money bot at its size, with simulated orders.",
     },
     {
       label: "Paper",
@@ -218,7 +218,7 @@
     real.dataset.state = "checking";
     real.dataset.explain = "Your real-money account on Kalshi. Checking its state.";
     real.append(el("span", "fpill-text", "Real money: checking"));
-    real.addEventListener("click", () => goTo("fleet", "live"));
+    real.addEventListener("click", () => goTo("fleet", real.dataset.bot || "sbe_live"));
     host.append(real, el("span", "fleet-group-label", "Practice"));
     for (const bot of PRACTICE_BOTS) {
       const pill = el("button", "fpill");
@@ -245,18 +245,42 @@
     }
 
     const real = $("fpill-real");
-    const live = snapshot && snapshot.fleet ? snapshot.fleet.live : null;
-    if (!real || !live) return;
+    if (!real) return;
+    const fleet = (snapshot && snapshot.fleet) || {};
+    const reading = realMoneyReading(fleet.sbe_live, services["pmbot-sbe-live"]) || oldRealMoneyReading(fleet.live);
+    if (!reading) return;
+    real.dataset.state = reading.state;
+    real.dataset.bot = reading.bot;
+    real.querySelector(".fpill-text").textContent = `Real money: ${reading.word}`;
+    real.dataset.explain = reading.explain;
+  };
+
+  const REAL_BOT = "Your real-money bot, trading its own Kalshi subaccount.";
+
+  const realMoneyReading = (bot, svc) => {
+    if (!bot || bot.available === false) return null;
+    const read = (state, word, explainText) => ({ bot: "sbe_live", state, word, explain: `${REAL_BOT} ${explainText}` });
+    if (bot.status === "halted") return read("halted", "halted", PM.plainHalt(bot.halted_reason) || `It stopped itself${bot.halted_reason ? `: ${bot.halted_reason}` : "."}`);
+    if (svc && svc !== "active") {
+      const down = svc === "failed" || svc === "inactive";
+      return read(down ? "halted" : "stale", SERVICE_WORDS[svc] || svc, `Its program is ${SERVICE_WORDS[svc] || svc}, so it isn't trading right now.`);
+    }
+    if (bot.status === "stale") return read("stale", "not updating", "Its records haven't updated in over 5 minutes.");
+    if (bot.status === "running") return read("trading", "trading", "It's trading now.");
+    return read(String(bot.status || "unknown"), String(bot.status || "unknown"), `Its state is "${bot.status || "unknown"}".`);
+  };
+
+  const oldRealMoneyReading = (live) => {
+    if (!live) return null;
     const status = live.status || "unknown";
-    const stateWord = status === "halted" ? "halted" : status === "running" ? "trading" : status;
-    real.dataset.state = stateWord;
-    real.querySelector(".fpill-text").textContent = `Real money: ${stateWord}`;
-    real.dataset.explain =
+    const word = status === "halted" ? "halted" : status === "running" ? "trading" : status;
+    const explainText =
       status === "halted"
         ? `Your real-money account on Kalshi. Live trading is paused${live.halted_reason ? `: ${live.halted_reason}` : "."}`
         : status === "running"
           ? "Your real-money account on Kalshi. The bot is trading it now."
           : `Your real-money account on Kalshi. Its state is "${status}".`;
+    return { bot: "live", state: word, word, explain: explainText };
   };
 
   const updatePrices = (pulse) => {

@@ -92,7 +92,7 @@
         <div class="section-head">
           <div>
             <h2 class="section-title">Your real money</h2>
-            <p class="section-sub">The one Kalshi account the bot trades with real dollars.</p>
+            <p class="section-sub">The bot trading your real dollars on its own Kalshi subaccount, and the retired bot it replaced.</p>
           </div>
         </div>
         <div class="cmd-money" id="cmd-money"></div>
@@ -181,7 +181,7 @@
       <section class="view" id="view-orders">
         <div class="view-intro">
           <span class="view-intro-label">Orders</span>
-          <p>The orders each bot has waiting on Kalshi, and the bets it already holds: how much went in, and what it pays if it wins. Each contract pays $1 if its side wins. Of the five accounts below, only the first uses real money; the other four are practice.</p>
+          <p>The orders each bot has waiting on Kalshi, and the bets it already holds: how much went in, and what it pays if it wins. Each contract pays $1 if its side wins. Only the accounts marked real money use your dollars, and only the first of those still trades; the rest are practice.</p>
         </div>
         <div id="ord-accounts" role="group" aria-label="Accounts"></div>
         <div class="ord-detail" id="ord-detail"></div>
@@ -537,7 +537,7 @@
       <section class="view" id="view-fleet">
         <div class="view-intro">
           <span class="view-intro-label">Bots</span>
-          <p>Four copies of the bot run side by side. Only the real-money bot trades your money; the others practice the same strategy so changes are tested before they touch it.</p>
+          <p>The bots side by side. Only the real-money bot trades your money. The old real-money bot it replaced is retired, and the practice bots try the strategy with simulated or fake money so changes are tested before they touch yours.</p>
         </div>
 
         <div class="fleet-picker" id="fleet-cards" role="group" aria-label="Choose a bot"></div>
@@ -552,97 +552,181 @@
 
         <div class="fleet-callout-slot" id="fleet-callout"></div>
 
-        <div class="kpi-grid fleet-kpis" id="fleet-kpis"></div>
+        <div class="fleet-body" id="fleet-real-body" hidden>
+          <div class="kpi-grid fleet-kpis" id="fleet-real-kpis"></div>
 
-        <div class="split-2">
+          <div class="split-2">
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Account value over time</h2>
+                  <div class="panel-sub">What the account was worth at each check: its cash plus Kalshi's own value for the contracts it holds. The dotted line is what it started with.</div>
+                </div>
+              </div>
+              <div class="chart-legend" id="leg-fleet-real-eq"></div>
+              <div class="tv-chart" id="chart-fleet-real-eq" style="height:280px"></div>
+              <div class="empty-state fleet-chart-empty" id="fleet-real-eq-empty" hidden></div>
+            </article>
+
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Safety stops</h2>
+                  <div class="panel-sub">The bot stops itself before losses pass these lines. The bars show how much room is left.</div>
+                </div>
+              </div>
+              <div id="fleet-real-limits"></div>
+            </article>
+          </div>
+
+          <div class="split-2">
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Its records vs Kalshi's</h2>
+                  <div class="panel-sub">Every minute the bot asks Kalshi for the account's cash and waiting orders and compares them with its own records.</div>
+                </div>
+              </div>
+              <div id="fleet-real-check"></div>
+            </article>
+
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>What happened to its orders</h2>
+                  <div class="panel-sub">Every order it has placed, by how it ended up, and why the ones it took down came down.</div>
+                </div>
+              </div>
+              <div id="fleet-real-orders"></div>
+            </article>
+          </div>
+
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2 id="fleet-eq-title">Account value over time</h2>
-                <div class="panel-sub">What the bot's cash and contracts were worth at each step. The dotted line is what it started with.</div>
+                <h2>Orders waiting on the board</h2>
+                <div class="panel-sub" id="fleet-real-rest-sub">Real-money bids that haven't been taken yet. Nothing is spent until someone sells to us.</div>
               </div>
             </div>
-            <div class="chart-legend" id="leg-fleet-eq"></div>
-            <div class="tv-chart" id="chart-fleet-eq" style="height:280px"></div>
-            <div class="empty-state fleet-chart-empty" id="fleet-eq-empty" hidden></div>
+            <div class="table-wrap" id="fleet-real-rest-table"></div>
           </article>
 
-          <article class="panel">
-            <div class="panel-head">
-              <div>
-                <h2>Rewards: estimated vs actually paid</h2>
-                <div class="panel-sub">The bot's running count of rewards earned, next to cash the exchange actually added. Practice bots only have the estimate.</div>
+          <div class="split-2">
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Recent fills</h2>
+                  <div class="panel-sub" id="fleet-real-fills-sub">Orders another trader took, newest first.</div>
+                </div>
               </div>
-            </div>
-            <div class="chart-legend" id="leg-fleet-rw"></div>
-            <div class="tv-chart" id="chart-fleet-rw" style="height:280px"></div>
-            <div class="empty-state fleet-chart-empty" id="fleet-rw-empty" hidden></div>
-          </article>
+              <div class="table-wrap" id="fleet-real-fills-table"></div>
+            </article>
+
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Safety log</h2>
+                  <div class="panel-sub">What the bot recorded besides routine order moves: fee checks, stops, refused orders and connection trouble.</div>
+                </div>
+              </div>
+              <div class="table-wrap" id="fleet-real-risk-table"></div>
+            </article>
+          </div>
         </div>
 
-        <div class="split-2">
-          <article class="panel">
-            <div class="panel-head">
-              <div>
-                <h2 class="fleet-title-term">Where the reward estimate stands <button type="button" class="explain-dot" data-explain="Kalshi only pays a market's reward if it adds up to at least $1 by the end of that reward program's period, which runs 1 to 7 days. Anything under $1 is never paid." aria-label="The $1 rule: Kalshi only pays a market's reward if it adds up to at least $1 by the end of that reward program's period, which runs 1 to 7 days. Anything under $1 is never paid.">?</button></h2>
-                <div class="panel-sub" id="fleet-programs-sub">Kalshi pays a market's reward only once it reaches $1, so this splits the estimate by that rule.</div>
-              </div>
-              <div class="panel-actions" id="fleet-programs-badge"></div>
-            </div>
-            <div id="fleet-programs"></div>
-          </article>
+        <div class="fleet-body" id="fleet-ledger-body">
+          <div class="kpi-grid fleet-kpis" id="fleet-kpis"></div>
 
-          <article class="panel">
-            <div class="panel-head">
-              <div>
-                <h2>Pulled orders and settings</h2>
-                <div class="panel-sub">Why the bot took orders off the board in the last 24 hours, and anything changed by hand while it runs.</div>
+          <div class="split-2">
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 id="fleet-eq-title">Account value over time</h2>
+                  <div class="panel-sub">What the bot's cash and contracts were worth at each step. The dotted line is what it started with.</div>
+                </div>
               </div>
-            </div>
-            <div id="fleet-controls-body"></div>
-          </article>
-        </div>
+              <div class="chart-legend" id="leg-fleet-eq"></div>
+              <div class="tv-chart" id="chart-fleet-eq" style="height:280px"></div>
+              <div class="empty-state fleet-chart-empty" id="fleet-eq-empty" hidden></div>
+            </article>
 
-        <article class="panel">
-          <div class="panel-head">
-            <div>
-              <h2>Contracts we hold</h2>
-              <div class="panel-sub" id="fleet-pos-sub">Bets already bought and waiting for their market to end, biggest loser first. Each contract pays $1 if its side wins.</div>
-            </div>
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Rewards: estimated vs actually paid</h2>
+                  <div class="panel-sub">The bot's running count of rewards earned, next to cash the exchange actually added. Practice bots only have the estimate.</div>
+                </div>
+              </div>
+              <div class="chart-legend" id="leg-fleet-rw"></div>
+              <div class="tv-chart" id="chart-fleet-rw" style="height:280px"></div>
+              <div class="empty-state fleet-chart-empty" id="fleet-rw-empty" hidden></div>
+            </article>
           </div>
-          <div class="table-wrap" id="fleet-pos-table"></div>
-        </article>
 
-        <article class="panel">
-          <div class="panel-head">
-            <div>
-              <h2>Orders waiting on the board</h2>
-              <div class="panel-sub" id="fleet-rest-sub">Offers that haven't been taken yet. Buys use money only if they fill; offers to sell contracts we hold use none.</div>
-            </div>
+          <div class="split-2">
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="fleet-title-term">Where the reward estimate stands <button type="button" class="explain-dot" data-explain="Kalshi only pays a market's reward if it adds up to at least $1 by the end of that reward program's period, which runs 1 to 7 days. Anything under $1 is never paid." aria-label="The $1 rule: Kalshi only pays a market's reward if it adds up to at least $1 by the end of that reward program's period, which runs 1 to 7 days. Anything under $1 is never paid.">?</button></h2>
+                  <div class="panel-sub" id="fleet-programs-sub">Kalshi pays a market's reward only once it reaches $1, so this splits the estimate by that rule.</div>
+                </div>
+                <div class="panel-actions" id="fleet-programs-badge"></div>
+              </div>
+              <div id="fleet-programs"></div>
+            </article>
+
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Pulled orders and settings</h2>
+                  <div class="panel-sub">Why the bot took orders off the board in the last 24 hours, and anything changed by hand while it runs.</div>
+                </div>
+              </div>
+              <div id="fleet-controls-body"></div>
+            </article>
           </div>
-          <div class="table-wrap" id="fleet-rest-table"></div>
-        </article>
 
-        <div class="split-2">
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>Recent fills</h2>
-                <div class="panel-sub" id="fleet-fills-sub">Orders another trader took, newest first.</div>
+                <h2>Contracts we hold</h2>
+                <div class="panel-sub" id="fleet-pos-sub">Bets already bought and waiting for their market to end, biggest loser first. Each contract pays $1 if its side wins.</div>
               </div>
             </div>
-            <div class="table-wrap" id="fleet-fills-table"></div>
+            <div class="table-wrap" id="fleet-pos-table"></div>
           </article>
 
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>Safety log</h2>
-                <div class="panel-sub">What the bot's safety checks recorded: stops, restarts, refused orders and setting changes.</div>
+                <h2>Orders waiting on the board</h2>
+                <div class="panel-sub" id="fleet-rest-sub">Offers that haven't been taken yet. Buys use money only if they fill; offers to sell contracts we hold use none.</div>
               </div>
             </div>
-            <div class="table-wrap" id="fleet-risk-table"></div>
+            <div class="table-wrap" id="fleet-rest-table"></div>
           </article>
+
+          <div class="split-2">
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Recent fills</h2>
+                  <div class="panel-sub" id="fleet-fills-sub">Orders another trader took, newest first.</div>
+                </div>
+              </div>
+              <div class="table-wrap" id="fleet-fills-table"></div>
+            </article>
+
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Safety log</h2>
+                  <div class="panel-sub">What the bot's safety checks recorded: stops, restarts, refused orders and setting changes.</div>
+                </div>
+              </div>
+              <div class="table-wrap" id="fleet-risk-table"></div>
+            </article>
+          </div>
         </div>
 
         <div class="section-head">

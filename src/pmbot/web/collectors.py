@@ -5,6 +5,7 @@ import gzip
 import json
 import math
 import re
+import sqlite3
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ import yaml
 
 from .. import config as pm_config
 from ..kalshi.client import PROD, KalshiClient
+from ..sbe_live import LiveSBEConfig
 from .readonly_db import ReadOnlySQLite, open_readonly
 
 POST_ADVERSE_ONLY_TS = 1796417700.0
@@ -24,7 +26,11 @@ MIN_PAYOUT_USD = 1.0
 MAX_SERIES_POINTS = 450
 BOT_ORDER_AND_POSITION_LIST_LIMIT = 200
 TAPE_QUOTA_BYTES = 2 * 1024 * 1024 * 1024
+SBE_LIVE_STALE_AFTER_S = 300.0
+SBE_LIVE_EXPIRED_GRACE_S = 120.0
+SBE_LIVE_CANCEL_STATUSES = ("cancelled", "canceled", "expired", "closed_on_exchange")
 SYSTEMD_UNITS = (
+    "pmbot-sbe-live",
     "pmbot-sbe-shadow",
     "pmbot-sbe-demo",
     "pmbot-twin",
@@ -1746,6 +1752,279 @@ def collect_sbe_demo(root_dir: Path, demo_db: Path | None = None) -> dict[str, A
     }
 
 
+def _json_state_value(raw: Any) -> Any:
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+
+
+def _sbe_live_risk_limits() -> tuple[float, float]:
+    limits = LiveSBEConfig()
+    return float(limits.max_drawdown), float(limits.daily_loss_limit)
+
+
+def _titles_for(market_cache: MarketMetaCache | None, tickers: list[str]) -> dict[str, str]:
+    if market_cache is None or not tickers:
+        return {}
+    try:
+        meta = market_cache.resolve(tickers)
+    except Exception:
+        return {}
+    return {t: str(info.get("title")) for t, info in meta.items() if info.get("title")}
+
+
+def collect_sbe_live(
+    root_dir: Path,
+    market_cache: MarketMetaCache | None = None,
+    live_db: Path | None = None,
+) -> dict[str, Any]:
+    path = live_db if live_db is not None else root_dir / "data" / "sbe_live.sqlite"
+    identity = {"id": "sbe_live", "mode": "sbe_live", "provenance": "REAL_MONEY"}
+    if not path.exists():
+        return {**identity, "available": False, "note": "SBE live DB not found"}
+    now = time.time()
+    cancel_marks = ",".join("?" for _ in SBE_LIVE_CANCEL_STATUSES)
+    try:
+        with open_readonly(path) as db:
+            state = {str(r["key"]): r["value"] for r in db.query("SELECT key, value FROM sbe_live_state")}
+            equity_rows = db.query(
+                """SELECT ts, cash_usd, positions_marked_usd, equity_usd, peak_equity_usd, day_start_equity_usd, halted_reason
+                   FROM sbe_live_equity
+                   ORDER BY ts ASC"""
+            )
+            resting_rows = db.query(
+                """SELECT o.engine, o.ticker, o.side, o.price, o.contracts, o.closing, o.placed_ts, o.expires_ts,
+                          COALESCE((SELECT SUM(f.contracts) FROM sbe_demo_fills f WHERE f.client_order_id = o.client_order_id), 0.0) AS filled
+                   FROM sbe_demo_orders o
+                   WHERE o.status = 'resting'
+                   ORDER BY o.placed_ts DESC"""
+            )
+            status_rows = db.query("SELECT status, COUNT(*) AS n FROM sbe_demo_orders GROUP BY status")
+            engine_rows = db.query("SELECT engine, COUNT(*) AS n FROM sbe_demo_orders GROUP BY engine")
+            cancel_rows = db.query(
+                f"""SELECT status, COALESCE(cancel_reason, '') AS reason, COUNT(*) AS n
+                    FROM sbe_demo_orders
+                    WHERE status IN ({cancel_marks})
+                    GROUP BY status, reason
+                    ORDER BY n DESC""",
+                SBE_LIVE_CANCEL_STATUSES,
+            )
+            fill_rows = db.query(
+                """SELECT fill_ts, engine, ticker, side, price, contracts, fee_cost
+                   FROM sbe_demo_fills
+                   ORDER BY fill_ts DESC
+                   LIMIT 30"""
+            )
+            fill_totals = db.one(
+                """SELECT COUNT(*) AS n, COALESCE(SUM(price * contracts), 0.0) AS notional, COALESCE(SUM(fee_cost), 0.0) AS fees
+                   FROM sbe_demo_fills"""
+            )
+            rec = db.one(
+                """SELECT ts, local_resting, exchange_resting, orphans, stale, drift, balance_usd
+                   FROM sbe_demo_reconcile
+                   ORDER BY ts DESC
+                   LIMIT 1"""
+            )
+            rec_totals = db.one(
+                """SELECT COUNT(*) AS checks, COALESCE(SUM(CASE WHEN drift = 0 THEN 1 ELSE 0 END), 0) AS clean
+                   FROM sbe_demo_reconcile"""
+            )
+            events = db.query(
+                """SELECT ts, kind, substr(detail, 1, 220) AS detail
+                   FROM sbe_demo_events
+                   WHERE kind != 'batch_cancel'
+                   ORDER BY id DESC
+                   LIMIT 15"""
+            )
+    except sqlite3.Error as exc:
+        return {**identity, "available": False, "error": sanitize_text(repr(exc))}
+
+    first = equity_rows[0] if equity_rows else None
+    latest = equity_rows[-1] if equity_rows else None
+    if "halted_reason" in state:
+        halted_reason = _json_state_value(state["halted_reason"]) or None
+    else:
+        halted_reason = (latest["halted_reason"] if latest else None) or None
+    last_ts = float(latest["ts"]) if latest else None
+    stale = last_ts is None or (now - last_ts) > SBE_LIVE_STALE_AFTER_S
+    status = "halted" if halted_reason else ("stale" if stale else "running")
+
+    max_drawdown, daily_loss_limit = _sbe_live_risk_limits()
+    peak = float(latest["peak_equity_usd"]) if latest else None
+    day_start = float(latest["day_start_equity_usd"]) if latest else None
+
+    tickers = sorted({str(r["ticker"]) for r in resting_rows} | {str(r["ticker"]) for r in fill_rows})
+    titles = _titles_for(market_cache, tickers)
+
+    resting_quotes: list[dict[str, Any]] = []
+    past_expiry = 0
+    for r in resting_rows:
+        expires = _float_or_none(r["expires_ts"])
+        if expires is not None and expires < now - SBE_LIVE_EXPIRED_GRACE_S:
+            past_expiry += 1
+            continue
+        filled = float(r["filled"] or 0.0)
+        remaining = max(0.0, float(r["contracts"]) - filled)
+        if remaining <= 0.0:
+            continue
+        price = float(r["price"])
+        closing = bool(r["closing"])
+        ticker = str(r["ticker"])
+        resting_quotes.append(
+            {
+                "ticker": ticker,
+                "title": titles.get(ticker, ticker),
+                "engine": str(r["engine"]),
+                "side": str(r["side"]),
+                "price": round(price, 4),
+                "contracts": round(remaining, 2),
+                "filled_contracts": round(filled, 2),
+                "at_risk": 0.0 if closing else round(price * remaining, 2),
+                "closing": closing,
+                "placed_ts": int(r["placed_ts"]),
+                "created_ts": int(r["placed_ts"]),
+                "expires_ts": int(expires) if expires is not None else None,
+            }
+        )
+    closing_offers = sum(1 for q in resting_quotes if q["closing"])
+
+    cancel_reasons = [
+        {"reason": str(r["reason"]), "status": str(r["status"]), "count": int(r["n"])} for r in cancel_rows
+    ]
+    equity_series = _downsample(
+        [
+            {
+                "time": int(r["ts"]),
+                "equity": round(float(r["equity_usd"]), 2),
+                "cash": round(float(r["cash_usd"]), 2),
+                "open_value": round(float(r["positions_marked_usd"]), 2),
+            }
+            for r in equity_rows
+        ],
+        max_points=360,
+    )
+    reconcile_latest = (
+        {
+            "ts": float(rec["ts"]),
+            "local_resting": int(rec["local_resting"]),
+            "exchange_resting": int(rec["exchange_resting"]),
+            "orphans": int(rec["orphans"]),
+            "stale": int(rec["stale"]),
+            "drift": int(rec["drift"]),
+            "balance_usd": round(float(rec["balance_usd"]), 2),
+        }
+        if rec
+        else None
+    )
+    drift = reconcile_latest["drift"] if reconcile_latest else None
+    return {
+        **identity,
+        "available": True,
+        "status": status,
+        "halted_reason": sanitize_text(str(halted_reason)) if halted_reason else None,
+        "consistency": None if drift is None else ("CONSISTENT" if drift == 0 else f"DRIFT:{drift}"),
+        "started_ts": int(first["ts"]) if first else None,
+        "last_update_ts": int(last_ts) if last_ts is not None else None,
+        "uptime_hours": round((last_ts - float(first["ts"])) / 3600.0, 2) if first and last_ts is not None else 0.0,
+        "initial_bankroll": round(float(first["equity_usd"]), 2) if first else None,
+        "equity": round(float(latest["equity_usd"]), 2) if latest else None,
+        "cash": round(float(latest["cash_usd"]), 2) if latest else None,
+        "open_value": round(float(latest["positions_marked_usd"]), 2) if latest else None,
+        "positions_listed": False,
+        "peak_equity": round(peak, 2) if peak is not None else None,
+        "day_start_equity": round(day_start, 2) if day_start is not None else None,
+        "max_drawdown_pct": round(100.0 * max_drawdown, 2),
+        "daily_loss_limit_pct": round(100.0 * daily_loss_limit, 2),
+        "drawdown_floor": round(peak * (1.0 - max_drawdown), 2) if peak is not None else None,
+        "daily_loss_floor": round(day_start * (1.0 - daily_loss_limit), 2) if day_start is not None else None,
+        "resting_quotes": resting_quotes[:BOT_ORDER_AND_POSITION_LIST_LIMIT],
+        "resting_quotes_count": len(resting_quotes) - closing_offers,
+        "closing_offers_count": closing_offers,
+        "resting_at_risk": round(sum(q["at_risk"] for q in resting_quotes), 2),
+        "resting_rows_past_expiry": past_expiry,
+        "recent_fills": [
+            {
+                "ts": int(r["fill_ts"]),
+                "ticker": str(r["ticker"]),
+                "title": titles.get(str(r["ticker"]), str(r["ticker"])),
+                "engine": str(r["engine"]),
+                "side": str(r["side"]),
+                "price": round(float(r["price"]), 4),
+                "contracts": float(r["contracts"]),
+                "fee": round(float(r["fee_cost"] or 0.0), 4),
+            }
+            for r in fill_rows
+        ],
+        "fills_total": int(fill_totals["n"]) if fill_totals else 0,
+        "fill_notional": round(float(fill_totals["notional"]), 2) if fill_totals else 0.0,
+        "fill_fees": round(float(fill_totals["fees"]), 2) if fill_totals else 0.0,
+        "equity_series": equity_series,
+        "orders_by_status": {str(r["status"]): int(r["n"]) for r in status_rows},
+        "orders_by_engine": {str(r["engine"]): int(r["n"]) for r in engine_rows},
+        "cancel_reasons": cancel_reasons,
+        "reconcile_latest": reconcile_latest,
+        "reconcile_totals": {
+            "checks": int(rec_totals["checks"]) if rec_totals else 0,
+            "clean_checks": int(rec_totals["clean"]) if rec_totals else 0,
+        },
+        "risk_events": [
+            {"ts": int(r["ts"]), "kind": str(r["kind"]), "detail": sanitize_text(str(r["detail"] or ""))} for r in events
+        ],
+    }
+
+
+def _gate2_card(real_bot: dict[str, Any], rules: dict[str, Any], demo_passed: bool) -> dict[str, Any]:
+    min_fills = int(rules.get("min_fills") or 100)
+    min_events = int(rules.get("min_events") or 50)
+    fills_label = f"{min_fills}+ live fills across {min_events}+ events profitable after fees"
+    if not real_bot.get("available"):
+        return {
+            "id": "gate2_3",
+            "name": "Gates 2 & 3 · Scaled Live Deployment",
+            "stage": "SBE Launch → 2x Quarterly Cap",
+            "status": "LOCKED",
+            "progress_pct": 0.0,
+            "summary": "Awaits SBE Demo Execution Gate pass and the owner's explicit go-ahead. Max 20% drawdown halt; at most 2x/quarter scaling.",
+            "criteria": [
+                {"label": "SBE Demo Execution Gate passed", "met": demo_passed},
+                {"label": "Owner explicit live launch approval", "met": False},
+                {"label": fills_label, "met": False},
+            ],
+        }
+    status = {"running": "LIVE", "halted": "HALTED"}.get(str(real_bot.get("status")), "CHECK")
+    fills = int(real_bot.get("fills_total") or 0)
+    bankroll = _float_or_none(real_bot.get("initial_bankroll"))
+    return {
+        "id": "gate2_3",
+        "name": "Gates 2 & 3 · Scaled Live Deployment",
+        "stage": f"SBE live bot on real money, started with ${bankroll or 0.0:.2f} → 2x Quarterly Cap",
+        "status": status,
+        "progress_pct": round(min(100.0, 100.0 * fills / max(1, min_fills)), 1),
+        "summary": (
+            f"{fills} / {min_fills} live fills · started with ${bankroll or 0.0:.2f} · "
+            f"Max {real_bot.get('max_drawdown_pct')}% drawdown halt; at most 2x/quarter scaling."
+        ),
+        "criteria": [
+            {"label": "SBE Demo Execution Gate passed", "met": demo_passed},
+            {"label": "SBE live bot trading real money", "met": status == "LIVE"},
+            {"label": fills_label, "met": False},
+        ],
+        "live": {
+            "status": real_bot.get("status"),
+            "started_ts": real_bot.get("started_ts"),
+            "initial_bankroll": bankroll,
+            "equity": real_bot.get("equity"),
+            "fills": fills,
+            "min_fills": min_fills,
+            "min_events": min_events,
+            "max_drawdown_pct": real_bot.get("max_drawdown_pct"),
+        },
+    }
+
+
 def collect_gates_and_research(
     root_dir: Path,
     sbe_engines: dict[str, Any],
@@ -1773,7 +2052,10 @@ def collect_gates_and_research(
 
     live_bot = fleet.get("live") or {}
     demo_bot = fleet.get("demo") or {}
+    real_bot = fleet.get("sbe_live") or {}
+    gate2_rules = raw_gates.get("gate2") or {}
 
+    demo_passed = False
     demo_gate_card: dict[str, Any]
     if sbe_demo and sbe_demo.get("available"):
         demo_h = float(sbe_demo.get("uptime_hours") or 0.0)
@@ -1796,7 +2078,7 @@ def collect_gates_and_research(
         demo_gate_card = {
             "id": "sbe_demo_exec",
             "name": "SBE Demo Execution Gate",
-            "stage": "Next Milestone before $500 Live (Fake Money)",
+            "stage": "Last Milestone before Real Money (Fake Money)",
             "status": "PASS" if demo_passed else "RUNNING",
             "progress_pct": round(min(100.0, 100.0 * demo_h / 48.0), 1),
             "summary": (
@@ -1891,19 +2173,7 @@ def collect_gates_and_research(
                 {"label": "Simulated profit positive without single best event", "met": False},
             ],
         },
-        {
-            "id": "gate2_3",
-            "name": "Gates 2 & 3 · Scaled Live Deployment",
-            "stage": "$500 SBE Launch → 2x Quarterly Cap",
-            "status": "LOCKED",
-            "progress_pct": 0.0,
-            "summary": "Awaits SBE Demo Execution Gate pass and Rohan's explicit go-ahead. Max 20% drawdown halt; at most 2x/quarter scaling.",
-            "criteria": [
-                {"label": "SBE Demo Execution Gate passed", "met": False},
-                {"label": "Rohan explicit live launch approval", "met": False},
-                {"label": "100+ live fills across 50+ events profitable after fees", "met": False},
-            ],
-        },
+        _gate2_card(real_bot, gate2_rules, demo_passed),
     ]
 
     research_dir = root_dir / "research" / "out"

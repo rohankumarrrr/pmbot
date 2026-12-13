@@ -10,7 +10,7 @@
     e1Filter: "all",
     e3Asset: "BRTI",
     e3Cohort: "post_queue_ahead",
-    fleetBot: "live",
+    fleetBot: "sbe_live",
     expTag: "all",
     logSrc: "all",
     charts: {},
@@ -396,6 +396,41 @@
     }
   };
 
+  const plainHalt = (reason) => {
+    const text = String(reason || "");
+    let m = /drawdown: equity ([\d.]+) < floor ([\d.]+) \((\d+)% below peak ([\d.]+)\)/.exec(text);
+    if (m) {
+      return `Its value fell to ${fmtUsd(Number(m[1]))}, below its stop at ${fmtUsd(Number(m[2]))} (${m[3]}% under its high of ${fmtUsd(Number(m[4]))}), so it stopped itself. It stays stopped until it's restarted by hand.`;
+    }
+    m = /daily_loss: equity ([\d.]+) < day floor ([\d.]+) \((\d+)% below ([\d.]+)\)/.exec(text);
+    if (m) {
+      return `It lost too much in one day: from ${fmtUsd(Number(m[4]))} at the start of the day to ${fmtUsd(Number(m[1]))}, below its stop at ${fmtUsd(Number(m[2]))}, so it stopped itself.`;
+    }
+    m = /reconcile_drift: (\d+) consecutive checks/.exec(text);
+    if (m) {
+      return `Its records and Kalshi's disagreed ${m[1]} checks in a row, so it stopped to be safe.`;
+    }
+    m = /drawdown: equity ([\d.]+) is more than (\d+)% below peak ([\d.]+)/.exec(text);
+    if (m) {
+      return `Its value fell to ${fmtUsd(Number(m[1]))}, more than ${m[2]}% below its high of ${fmtUsd(Number(m[3]))}, so it stopped itself to limit losses.`;
+    }
+    m = /daily loss: equity ([\d.]+) vs ([\d.]+) at start of day/.exec(text);
+    if (m) {
+      return `It lost too much in one day (from ${fmtUsd(Number(m[2]))} at the start of the day to ${fmtUsd(Number(m[1]))}), so it stopped itself.`;
+    }
+    if (/ledger and exchange disagree/.test(text)) {
+      return "Its records and the exchange's disagreed two checks in a row, so it stopped to be safe.";
+    }
+    if (/drawdown floor/i.test(text)) {
+      const byHand = /halted per /i.test(text) ? "It was paused by hand after" : "It stopped because";
+      const approval = /explicit approval/i.test(text) ? " It restarts only with explicit approval." : "";
+      return `${byHand} losses reached the account's loss limit.${approval}`;
+    }
+    return null;
+  };
+
+  const engineWords = Object.freeze({ lip: "Liquidity rewards", wth: "Weather", cls: "Selling what it holds" });
+
   const views = new Map();
 
   const registerView = (name, view) => {
@@ -433,6 +468,8 @@
     makeKpi,
     buildTable,
     renderHBarList,
+    plainHalt,
+    engineWords,
     syncSeg,
     wireTimeframeSeg,
     views,

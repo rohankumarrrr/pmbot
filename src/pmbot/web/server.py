@@ -17,6 +17,7 @@ from .collectors import (
     collect_rest_fleet,
     collect_sbe_demo,
     collect_sbe_engines,
+    collect_sbe_live,
     collect_sbe_fast,
 )
 
@@ -82,6 +83,7 @@ class DashboardStore:
         engines = collect_sbe_engines(self.sbe_db, self.tape_dir, self.market_cache)
         sbe_demo = collect_sbe_demo(self.root_dir)
         fleet = collect_rest_fleet(self.root_dir, live_snapshot=live_snap)
+        fleet["sbe_live"] = collect_sbe_live(self.root_dir, market_cache=self.market_cache)
         gates_research = collect_gates_and_research(self.root_dir, engines, fleet, sbe_demo=sbe_demo)
         snap = {
             "generated_ts": time.time(),
