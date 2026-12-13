@@ -204,6 +204,7 @@ def cmd_sbe_live(args, cfg) -> None:
         confirm_live=args.i_understand_real_money,
         db_path=args.db,
         key_dir=args.key_dir,
+        subaccount=args.subaccount,
         bankroll_usd=args.bankroll,
         max_quote_usd=args.max_quote if args.max_quote > 0 else None,
         enable_lip=not args.no_lip,
@@ -224,6 +225,7 @@ def cmd_sbe_live_preflight(args, cfg) -> None:
         confirm_live=args.i_understand_real_money,
         db_path=args.db,
         key_dir=args.key_dir,
+        subaccount=args.subaccount,
         bankroll_usd=args.bankroll,
     )
 
@@ -335,6 +337,7 @@ def main() -> None:
     sl.add_argument("--i-understand-real-money", action="store_true")
     sl.add_argument("--db", default="data/sbe_live.sqlite")
     sl.add_argument("--key-dir", default="~/.config/pmbot/demo")
+    sl.add_argument("--subaccount", type=int, default=None, help="explicit Kalshi subaccount number (e.g. 2)")
     sl.add_argument("--bankroll", type=float, default=500.0)
     sl.add_argument("--max-quote", type=float, default=0.0, help="per-quote USD cap (0 = auto 6%% of bankroll, max $25)")
     sl.add_argument("--no-lip", action="store_true")
@@ -347,6 +350,7 @@ def main() -> None:
     slp.add_argument("--i-understand-real-money", action="store_true")
     slp.add_argument("--db", default="data/sbe_live.sqlite")
     slp.add_argument("--key-dir", default="~/.config/pmbot/demo")
+    slp.add_argument("--subaccount", type=int, default=None, help="explicit Kalshi subaccount number (e.g. 2)")
     slp.add_argument("--bankroll", type=float, default=500.0)
     slp.set_defaults(fn=cmd_sbe_live_preflight)
     sls = sub.add_parser("sbe-live-status", help="summarize the SBE Live risk guard & equity database")

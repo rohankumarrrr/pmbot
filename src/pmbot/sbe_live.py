@@ -80,6 +80,7 @@ class LiveSBEConfig:
     confirm_live: bool = False
     db_path: str = DEFAULT_LIVE_DB
     key_dir: str = DEFAULT_LIVE_KEY_DIR
+    subaccount: int | None = None
     bankroll_usd: float = 500.0
     capital_fraction: float = 0.70
     max_quote_usd: float | None = None
@@ -375,7 +376,16 @@ class SBELiveRunner:
             kd = Path(cfg.key_dir).expanduser()
             key_id = (kd / "key_id").read_text(encoding="utf-8").strip()
             pem = (kd / "private_key.pem").read_bytes()
-            self.executor = AsyncKalshiExecutor(self.base_url, key_id=key_id, private_key_pem=pem)
+            self.executor = AsyncKalshiExecutor(
+                self.base_url,
+                key_id=key_id,
+                private_key_pem=pem,
+                subaccount=cfg.subaccount,
+            )
+
+        if cfg.subaccount is not None:
+            self.client.subaccount = cfg.subaccount
+            self.executor.subaccount = cfg.subaccount
 
         # Ensure client/executor match configured env (fail closed!)
         if cfg.env == "demo" and ("demo" not in self.client.base_url or "demo" not in self.executor.base_url):
@@ -453,6 +463,7 @@ class SBELiveRunner:
             shards[0] = dollars(bal.get("balance_dollars") or (float(bal.get("balance") or 0) / 100.0))
         return {
             "env": self.cfg.env,
+            "subaccount": self.cfg.subaccount,
             "halted_reason": self.risk.halted_reason,
             "fee_guard_ok": len(violations) == 0,
             "fee_violations": [v.series_ticker for v in violations],
