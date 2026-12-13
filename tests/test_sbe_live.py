@@ -614,3 +614,117 @@ def test_reconcile_ignores_inflight_cancel_race_and_deduplicates_risk_halt(tmp_p
             await live.aclose()
 
     asyncio.run(scenario())
+
+
+def test_post_sweep_closing_offer_avoids_air_pocket_and_reprices(tmp_path):
+    """Regression for KXRT-ART-90 post-sweep fire-sale: never fire immediate cls into an air pocket.
+
+    1. `compute_safe_closing_offer` refuses blown-out spreads (>12c) and caps closing offers
+       to at most +1 tick above the resting opposing best bid (never jumping into empty spread).
+    2. `FillEvent` records `_last_opening_fill_ts` and does NOT immediately fire a `cls` order.
+    3. `_unwind_open_inventory` waits out `unwind_cooldown_s`, skips blown-out books, places a
+       passive closing offer once refilled, and cancels (`close_reprice`) if the market reverts.
+    """
+    import time
+    from pmbot.kalshi import sbe
+    from pmbot.sbe_demo import compute_safe_closing_offer
+
+    # Exact post-sweep air pocket (0.41 / 0.67 = 26c spread): must refuse
+    assert compute_safe_closing_offer(0.41, 0.67, "no", 25.0) is None
+    # Moderate 9c spread (0.41 / 0.50): must cap at opp_best_bid + 0.01 = 0.42 (not 0.47!)
+    assert compute_safe_closing_offer(0.41, 0.50, "no", 25.0) == ("yes", 0.42)
+    # Refilled tight book (0.44 / 0.46): passive top-of-book YES @ 0.45 (NO @ 0.55)
+    assert compute_safe_closing_offer(0.44, 0.46, "no", 25.0) == ("yes", 0.45)
+    # Held YES side symmetry: yb=0.54, ya=0.56 => opp_best_bid (NO) = 0.44 => NO @ 0.45
+    assert compute_safe_closing_offer(0.54, 0.56, "yes", 25.0) == ("no", 0.45)
+
+    pem = _pem()
+    placed: list[dict] = []
+    book_state = {"yb": "0.4100", "ya": "0.6700"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/portfolio/events/orders"):
+            body = json.loads(request.content.decode())
+            placed.append(body)
+            return httpx.Response(201, json={"order": {"order_id": f"ex-cls-{len(placed)}", "status": "resting"}})
+        return httpx.Response(200, json={"orders": []})
+
+    class BookStubClient(KalshiClient):
+        def get(self, path, **params):
+            return {
+                "markets": [
+                    {
+                        "ticker": "KXRT-ART-90",
+                        "status": "active",
+                        "yes_bid_dollars": book_state["yb"],
+                        "yes_ask_dollars": book_state["ya"],
+                    }
+                ]
+            }
+
+    async def scenario() -> None:
+        sc = BookStubClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "cls_safe.sqlite"), bankroll_usd=250.0)
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            inner = live.build_execution_runner()
+            lo = await inner._place_live_order(
+                engine="lip", ticker="KXRT-ART-90", side="no", price=0.58, contracts=25.0, closing=False
+            )
+            assert lo is not None
+            placed.clear()
+
+            # Step 1: Fill arrives via SBE during sweep -> MUST NOT place an immediate cls order
+            fill_ev = sbe.FillEvent(
+                sid=1,
+                seq=1,
+                sending_ts_ms=0,
+                request_id=None,
+                exchange_index=0,
+                event_ts_ms=int(time.time() * 1000),
+                yes_price=0.42,
+                count=25.0,
+                fee_cost=0.0,
+                post_position=-25.0,
+                is_taker=False,
+                side="ask",
+                purchased_side="no",
+                action="buy",
+                subaccount=2,
+                trade_id="tr-sweep-1",
+                order_id=lo.exchange_order_id,
+                market_ticker="KXRT-ART-90",
+                client_order_id=lo.client_order_id,
+            )
+            inner.handle_main_event(fill_ev)
+            await asyncio.sleep(0.02)
+            assert placed == []
+            assert "KXRT-ART-90" in inner._last_opening_fill_ts
+
+            # Step 2: Inside 60s cooldown -> _unwind_open_inventory skips
+            await inner._unwind_open_inventory({"KXRT-ART-90": -25.0})
+            assert placed == []
+
+            # Step 3: Cooldown elapsed, but book is still blown out (0.41 / 0.67) -> skips
+            inner._last_opening_fill_ts["KXRT-ART-90"] = time.time() - 120.0
+            await inner._unwind_open_inventory({"KXRT-ART-90": -25.0})
+            assert placed == []
+
+            # Step 4: Book refills to 0.44 / 0.46 -> places passive YES @ 0.45 (NO @ 0.55)
+            book_state["yb"], book_state["ya"] = "0.4400", "0.4600"
+            await inner._unwind_open_inventory({"KXRT-ART-90": -25.0})
+            assert len(placed) == 1
+            assert placed[0]["side"] == "bid"
+            assert float(placed[0]["price"]) == pytest.approx(0.45)
+
+            # Step 5: Market reverts further in our favor (YES falls to 0.40 / 0.42) -> cancel stale cls
+            book_state["yb"], book_state["ya"] = "0.4000", "0.4200"
+            await inner._unwind_open_inventory({"KXRT-ART-90": -25.0})
+            queued_coid, queued_reason = inner._cancel_queue.get_nowait()
+            assert queued_reason == "close_reprice"
+            assert queued_coid in inner.live_orders
+        finally:
+            await live.aclose()
+
+    asyncio.run(scenario())

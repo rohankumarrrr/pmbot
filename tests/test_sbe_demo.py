@@ -209,8 +209,21 @@ def test_demo_gate_runner_order_group_fill_delta_cancel_and_safe_shutdown(tmp_pa
             return httpx.Response(201, json={"order": {"order_id": f"ex-{oid_seq['n']}", "status": "resting"}})
         return httpx.Response(200, json={"orders": []})
 
+    class MarketStubClient(KalshiClient):
+        def get(self, path, **params):
+            return {
+                "markets": [
+                    {
+                        "ticker": "MKT-A",
+                        "status": "active",
+                        "yes_bid_dollars": "0.3900",
+                        "yes_ask_dollars": "0.4100",
+                    }
+                ]
+            }
+
     async def scenario() -> dict:
-        sc = KalshiClient(DEMO, key_id="demo-k", private_key_pem=pem)
+        sc = MarketStubClient(DEMO, key_id="demo-k", private_key_pem=pem)
         ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
         cfg = DemoGateConfig(db_path=str(tmp_path / "demo_gate.sqlite"))
         runner = SBEDemoGateRunner(cfg, sync_client=sc, executor=ex)
@@ -263,7 +276,7 @@ def test_demo_gate_runner_order_group_fill_delta_cancel_and_safe_shutdown(tmp_pa
                     order_group_id="og-demo-1",
                 )
             )
-            # Private SBE FillEvent on lo1 records fill and spawns logit closing offer
+            # Private SBE FillEvent on lo1 records fill and defers closing offer until post-sweep cooldown
             runner.handle_main_event(
                 sbe.FillEvent(
                     sid=1, seq=3, sending_ts_ms=0, request_id=None, exchange_index=0,
@@ -275,6 +288,12 @@ def test_demo_gate_runner_order_group_fill_delta_cancel_and_safe_shutdown(tmp_pa
             )
             await asyncio.sleep(0.05)
             assert runner.fills_received == 1
+            assert not any(o.engine == "cls" and o.closing for o in runner.live_orders.values())
+            assert "MKT-A" in runner._last_opening_fill_ts
+
+            # Once cooldown elapses, _unwind_open_inventory places the safe passive closing offer
+            runner._last_opening_fill_ts["MKT-A"] -= cfg.unwind_cooldown_s + 5.0
+            await runner._unwind_open_inventory({"MKT-A": -5.0})
             assert any(o.engine == "cls" and o.closing for o in runner.live_orders.values())
 
             # Shutdown deletes ONLY our order group + cancels our orders (NEVER account-wide cancel_all!)

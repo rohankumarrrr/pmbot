@@ -154,6 +154,9 @@ class DemoGateConfig:
     prefer_no_side: bool = True
     yes_yield_multiplier: float = 2.0
     logit_gamma: float = 0.006
+    unwind_cooldown_s: float = 60.0
+    max_close_spread: float = 0.12
+    close_max_improve_ticks: int = 1
     order_lease_s: int = 900
     lease_renew_before_s: int = 360
     order_group_contracts_limit: int = 150
@@ -533,6 +536,49 @@ def compute_logit_closing_offer(
     return close_side, clamped
 
 
+def compute_safe_closing_offer(
+    yes_bid: float,
+    yes_ask: float,
+    held_side: str,
+    contracts: float,
+    *,
+    gamma: float = 0.006,
+    tick: float = 0.01,
+    max_spread: float = 0.12,
+    max_improve_ticks: int = 1,
+) -> tuple[str, float] | None:
+    """Compute a passive post-only closing offer bounded against post-sweep air pockets.
+
+    Returns None when the book is one-sided or wider than `max_spread`, waiting for
+    passive makers to refill instead of dumping into a swept air pocket. Otherwise
+    bounds the Feil-Nendel logit price to at most `max_improve_ticks` above the
+    current resting best bid on the closing side (and strictly below opposing ask).
+    """
+    if not (0.0 < yes_bid < yes_ask < 1.0):
+        return None
+    if (yes_ask - yes_bid) > max_spread + 1e-9:
+        return None
+    mid_yes = 0.5 * (yes_bid + yes_ask)
+    close_side, logit_price = compute_logit_closing_offer(
+        mid_yes, held_side, contracts, gamma=gamma, tick=tick
+    )
+    if close_side == "yes":
+        opp_best_bid = yes_bid
+        opp_best_ask = yes_ask
+    else:
+        opp_best_bid = round(1.0 - yes_ask, 4)
+        opp_best_ask = round(1.0 - yes_bid, 4)
+    max_passive = min(
+        round(opp_best_ask - tick, 4),
+        round(opp_best_bid + max_improve_ticks * tick, 4),
+    )
+    close_price = min(logit_price, max_passive)
+    close_price = round(math.floor((close_price + 1e-12) / tick) * tick, 4)
+    if close_price < 0.02 or close_price > 0.98:
+        return None
+    return close_side, close_price
+
+
 def shade_rfq_for_winners_curse(
     decision: rfq_pricer.RfqQuoteDecision,
     leg_count: int,
@@ -793,6 +839,7 @@ class SBEDemoGateRunner:
         self._rfq_timestamps: collections.deque[float] = collections.deque()
         self._last_fill_sync_ts: float = 0.0
         self._last_trade_ts: dict[str, float] = {}
+        self._last_opening_fill_ts: dict[str, float] = {}
         self._main_ws: KalshiSBEStream | None = None
         self._feeds_ws: KalshiSBEStream | None = None
 
@@ -1530,11 +1577,8 @@ class SBEDemoGateRunner:
                 t = str(m.get("ticker") or "")
                 yb = dollars(m.get("yes_bid_dollars"))
                 ya = dollars(m.get("yes_ask_dollars"))
-                lp_px = dollars(m.get("last_price_dollars"))
                 if t and 0.0 < yb < ya < 1.0:
                     out[t] = (yb, ya)
-                elif t and 0.02 <= lp_px <= 0.98:
-                    out[t] = (max(0.01, round(lp_px - 0.01, 4)), min(0.99, round(lp_px + 0.01, 4)))
         return out
 
     @staticmethod
@@ -1554,46 +1598,64 @@ class SBEDemoGateRunner:
                 self.net_positions[t] = 0.0
                 self.open_inventory_cost.pop(t, None)
 
-        active_closing = {o.ticker for o in self.live_orders.values() if o.closing}
-        if len(active_closing) >= self.cfg.max_closing_offers:
-            return
+        active_closing_orders = [o for o in self.live_orders.values() if o.closing]
+        active_closing = {o.ticker for o in active_closing_orders}
+        now_ts = time.time()
 
         need_close: list[tuple[str, str, float]] = []
-        for t, sbe_net in sorted(self.net_positions.items(), key=lambda kv: -abs(kv[1])):
-            if len(active_closing) + len(need_close) >= self.cfg.max_closing_offers:
-                break
-            if t in active_closing or abs(sbe_net) < self.cfg.min_contracts or self._is_hold_to_settlement(t):
-                continue
-            ex_net = ex_positions.get(t, 0.0)
-            # Only unwind up to the exchange-confirmed same-side position
-            if sbe_net > 0 and ex_net > 0:
-                qty = float(int(min(sbe_net, ex_net, self.cfg.contracts_per_side)))
-                if qty >= self.cfg.min_contracts:
-                    need_close.append((t, "yes", qty))
-            elif sbe_net < 0 and ex_net < 0:
-                qty = float(int(min(abs(sbe_net), abs(ex_net), self.cfg.contracts_per_side)))
-                if qty >= self.cfg.min_contracts:
-                    need_close.append((t, "no", qty))
+        if len(active_closing) < self.cfg.max_closing_offers:
+            for t, sbe_net in sorted(self.net_positions.items(), key=lambda kv: -abs(kv[1])):
+                if len(active_closing) + len(need_close) >= self.cfg.max_closing_offers:
+                    break
+                if t in active_closing or abs(sbe_net) < self.cfg.min_contracts or self._is_hold_to_settlement(t):
+                    continue
+                last_fill = self._last_opening_fill_ts.get(t)
+                if last_fill is not None and (now_ts - last_fill) < self.cfg.unwind_cooldown_s:
+                    continue
+                ex_net = ex_positions.get(t, 0.0)
+                # Only unwind up to the exchange-confirmed same-side position
+                if sbe_net > 0 and ex_net > 0:
+                    qty = float(int(min(sbe_net, ex_net, self.cfg.contracts_per_side)))
+                    if qty >= self.cfg.min_contracts:
+                        need_close.append((t, "yes", qty))
+                elif sbe_net < 0 and ex_net < 0:
+                    qty = float(int(min(abs(sbe_net), abs(ex_net), self.cfg.contracts_per_side)))
+                    if qty >= self.cfg.min_contracts:
+                        need_close.append((t, "no", qty))
 
-        if not need_close:
+        fetch_tickers = sorted({t for t, _, _ in need_close} | active_closing)
+        if not fetch_tickers:
             return
-        mids = await asyncio.to_thread(self._fetch_market_mids_sync, [t for t, _, _ in need_close])
+        mids = await asyncio.to_thread(self._fetch_market_mids_sync, fetch_tickers)
+        # Cancel any resting closing offer that is now materially overpriced above the book
+        # (e.g., if the market reverted in our favor after a sweep) so the next pass reprices cleanly.
+        for lo in active_closing_orders:
+            ba = mids.get(lo.ticker)
+            if ba is None:
+                continue
+            yb, ya = ba
+            opp_best_bid = yb if lo.side == "yes" else round(1.0 - ya, 4)
+            reprice_cap = opp_best_bid + (self.cfg.close_max_improve_ticks + 1) * 0.01
+            if lo.price > reprice_cap + 1e-9:
+                self._enqueue_cancel(lo.client_order_id, "close_reprice")
+
         for t, held_side, qty in need_close:
             ba = mids.get(t)
             if ba is None:
                 continue
             yb, ya = ba
-            mid_yes = 0.5 * (yb + ya)
-            close_side, close_price = compute_logit_closing_offer(
-                mid_yes, held_side, qty, gamma=self.cfg.logit_gamma
+            picked = compute_safe_closing_offer(
+                yb,
+                ya,
+                held_side,
+                qty,
+                gamma=self.cfg.logit_gamma,
+                max_spread=self.cfg.max_close_spread,
+                max_improve_ticks=self.cfg.close_max_improve_ticks,
             )
-            # Guarantee post-only (never cross opposing best bid)
-            if close_side == "yes":
-                close_price = min(close_price, round(ya - 0.01, 4))
-            else:
-                close_price = min(close_price, round(1.0 - yb - 0.01, 4))
-            if close_price < 0.02 or close_price > 0.98:
+            if picked is None:
                 continue
+            close_side, close_price = picked
             await self._place_live_order(
                 engine="cls",
                 ticker=t,
@@ -1640,6 +1702,8 @@ class SBEDemoGateRunner:
             rest_synced_here += 1
             filled_cids_this_pass.add(coid)
             self._record_fill_inventory(ticker, side, side_price, qty)
+            if not bool(meta.get("closing")) and engine == "lip":
+                self._last_opening_fill_ts[ticker] = max(self._last_opening_fill_ts.get(ticker, 0.0), fts)
             self.store.insert_fill(
                 fill_id=fid,
                 client_order_id=coid,
@@ -1828,25 +1892,11 @@ class SBEDemoGateRunner:
                     self._recently_closed_cids[coid] = now_ts
                     self.shield.remove_quote(coid, now=now_ts)
                     self.store.mark_order_closed(coid, status="filled", closed_ts=now_ts)
-                # Queue a Feil-Nendel logit-space closing offer for LIP opening fills only
-                # (Weather & Crypto positions are hold-to-settlement)
-                if not lo.closing and lo.engine == "lip" and item.count >= self.cfg.min_contracts:
-                    book = self.books.get(item.market_ticker)
-                    mid_yes = (book.mid() if book else None) or item.yes_price
-                    close_side, close_price = compute_logit_closing_offer(
-                        mid_yes, side, item.count, gamma=self.cfg.logit_gamma
-                    )
-                    asyncio.create_task(
-                        self._place_live_order(
-                            engine="cls",
-                            ticker=item.market_ticker,
-                            side=close_side,
-                            price=close_price,
-                            contracts=item.count,
-                            closing=True,
-                            exchange_index=lo.exchange_index,
-                        )
-                    )
+                # Defer LIP unwind to `_unwind_open_inventory()` after `unwind_cooldown_s`
+                # so passive market makers refill post-sweep air pockets instead of fire-selling
+                # off a blown-out book 0.6ms after an adverse sweep.
+                if not lo.closing and lo.engine == "lip":
+                    self._last_opening_fill_ts[item.market_ticker] = now_ts
             self.store.commit()
 
         elif isinstance(item, sbe.UserOrderEvent):
