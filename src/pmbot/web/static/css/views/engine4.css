@@ -1,39 +1,353 @@
-.weather-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-  gap: 10px;
+.e4-kpis {
+  grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr));
 }
 
-.city-card {
-  background: var(--page);
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 11px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+.e4-return {
+  font-weight: 500;
 }
 
-.city-top {
-  display: flex;
-  justify-content: space-between;
+.e4-key {
+  gap: 6px 16px;
+}
+
+.e4-key-item {
+  display: inline-flex;
   align-items: center;
-}
-
-.city-icao {
-  font: 700 13px/1 var(--font-mono);
-  color: #fff;
-}
-
-.city-temps {
-  display: flex;
-  justify-content: space-between;
-  font-size: 12px;
+  gap: 8px;
+  font: 400 12px/16px var(--font-ui);
   color: var(--secondary);
 }
 
-.city-states {
+.e4-key-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--white);
+}
+
+.e4-key-bar {
+  position: relative;
+  width: 18px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--lilac);
+  opacity: 0.6;
+}
+
+.e4-cities {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 12px;
+}
+
+.e4-city {
   display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 14px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-track);
+}
+
+.e4-city-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.e4-city-name {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.e4-city-label {
+  overflow: hidden;
+  font: 500 14px/20px var(--font-ui);
+  color: var(--white);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.e4-icao {
+  flex: none;
+  font: 400 11px/16px var(--font-mono);
+  color: var(--dim);
+}
+
+.e4-city-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.e4-city-gap {
+  font: 400 12px/16px var(--font-ui);
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.e4-city-figs {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.e4-fig {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.e4-fig-right {
+  align-items: flex-end;
+  text-align: right;
+}
+
+.e4-fig-label {
+  font: 400 12px/16px var(--font-ui);
+  color: var(--secondary);
+}
+
+.e4-fig-val {
+  font: 600 18px/24px var(--font-ui);
+  color: var(--white);
+  font-variant-numeric: tabular-nums;
+}
+
+.e4-fig-right .e4-fig-val {
+  color: var(--body);
+  font-weight: 500;
+}
+
+.e4-fig-none {
+  font: 400 14px/24px var(--font-ui);
+  color: var(--dim);
+}
+
+.e4-track {
+  position: relative;
+  height: 12px;
+}
+
+.e4-track::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 4px;
+  margin-top: -2px;
+  border-radius: 999px;
+  background: var(--track);
+}
+
+.e4-track-ahead {
+  position: absolute;
+  top: 50%;
+  height: 4px;
+  margin-top: -2px;
+  border-radius: 999px;
+  background: var(--lilac);
+  opacity: 0.6;
+}
+
+.e4-track-fcst {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--lilac);
+}
+
+.e4-track-dot {
+  position: absolute;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  margin: -5px 0 0 -5px;
+  border-radius: 50%;
+  background: var(--white);
+  box-shadow: 0 0 0 2px var(--raised);
+}
+
+.e4-city-states {
+  font: 400 12px/16px var(--font-ui);
+  color: var(--secondary);
+}
+
+td.e4-none {
+  color: var(--dim);
+}
+
+.e4-cards {
+  display: none;
+}
+
+.e4-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.e4-card:first-child {
+  padding-top: 0;
+}
+
+.e4-card:last-child {
+  border-bottom: 0;
+}
+
+.e4-card-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
+}
+
+.e4-card-name {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.e4-card-city {
+  flex: none;
+  font: 500 14px/20px var(--font-ui);
+  color: var(--white);
+}
+
+.e4-card-ticker {
+  overflow: hidden;
+  font: 400 11px/16px var(--font-mono);
+  color: var(--dim);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.e4-card-right {
+  flex: none;
+  font: 600 14px/20px var(--font-ui);
+  color: var(--body);
+  font-variant-numeric: tabular-nums;
+}
+
+.e4-card-detail {
+  min-width: 0;
+  font: 400 12px/16px var(--font-ui);
+  color: var(--body);
+}
+
+.e4-card-foot {
+  min-width: 0;
+  font: 400 12px/16px var(--font-ui);
+  color: var(--secondary);
+}
+
+@media (max-width: 1100px) {
+  .e4-kpis {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .e4-kpis > .kpi-hero {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (max-width: 640px) {
+  .e4-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .e4-kpis > :last-child {
+    grid-column: 1 / -1;
+  }
+
+  .e4-cities {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .e4-city {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px 12px;
+    padding: 12px 14px;
+  }
+
+  .e4-city-head {
+    grid-column: 1;
+    grid-row: 1;
+  }
+
+  .e4-city-figs {
+    grid-column: 2;
+    grid-row: 1;
+    align-items: baseline;
+    gap: 0;
+  }
+
+  .e4-fig {
+    flex-direction: row;
+    align-items: baseline;
+  }
+
+  .e4-fig-label {
+    display: none;
+  }
+
+  .e4-fig-val {
+    font-size: 16px;
+    line-height: 20px;
+  }
+
+  .e4-fig-none {
+    font-size: 12px;
+    line-height: 20px;
+  }
+
+  .e4-fig-right::before {
+    content: "→";
+    margin: 0 6px;
+    color: var(--dim);
+  }
+
+  .e4-track {
+    grid-column: 1 / -1;
+  }
+
+  .e4-city-foot {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 0 12px;
+  }
+
+  .e4-key {
+    width: 100%;
+  }
+
+  .e4-wide {
+    display: none;
+  }
+
+  #view-engine4 .table-wrap {
+    max-height: 480px;
+  }
+
+  .e4-cards {
+    display: block;
+  }
 }

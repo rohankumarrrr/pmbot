@@ -84,88 +84,135 @@
 
     <main class="main">
       <section class="view active" id="view-command">
-        <div class="kpi-grid" id="cmd-kpis"></div>
+        <div class="view-intro">
+          <span class="view-intro-label">Overview</span>
+          <p>Your money, and how every strategy is doing. Only the first section is real money. Everything under Practice runs is simulated and never touches your account.</p>
+        </div>
 
-        <div class="split-2">
-          <article class="panel">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Your real money</h2>
+            <p class="section-sub">The one Kalshi account the bot trades with real dollars.</p>
+          </div>
+        </div>
+        <div class="cmd-money" id="cmd-money"></div>
+
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Practice runs</h2>
+            <p class="section-sub">Strategies tested against Kalshi's live prices with simulated orders. None of these use money. Pick one to see the detail.</p>
+          </div>
+        </div>
+        <div class="cmd-practice" id="cmd-engine-cards"></div>
+
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Practice over time</h2>
+            <p class="section-sub">Running totals since each practice run started. Still no real money.</p>
+          </div>
+        </div>
+        <div class="grid-2">
+          <article class="panel cmd-chart-panel">
             <div class="panel-head">
               <div>
-                <h2>Engine 1 · SBE LIP v2 Cumulative P&amp;L</h2>
-                <div class="panel-sub">Exact-second accrued estimate vs real fill MTM vs net</div>
+                <h2>Liquidity rewards practice: rewards earned vs money lost on fills</h2>
+                <div class="panel-sub" id="cmd-e1-sub">Rewards pile up while our practice orders wait. When one fills and the price moves against it, we lose money. The green line is what's left.</div>
               </div>
               <div class="panel-actions">
-                <span class="badge badge-est">ESTIMATE</span>
-                <div class="seg" data-tf-group="cmd-e1">
-                  <button class="seg-btn" data-tf="6h">6H</button>
-                  <button class="seg-btn" data-tf="24h">24H</button>
-                  <button class="seg-btn active" data-tf="all">ALL</button>
-                </div>
+                <span class="badge badge-estimate">Estimate</span>
               </div>
             </div>
-            <div class="chart-legend" id="leg-cmd-e1"></div>
-            <div class="tv-chart" id="chart-cmd-e1" style="height:290px"></div>
+            <div class="cmd-legend-row">
+              <div class="chart-legend" id="leg-cmd-e1"></div>
+              <div class="seg compact" data-tf-group="cmd-e1" role="group" aria-label="Time range">
+                <button type="button" class="seg-btn" data-tf="6h">6h</button>
+                <button type="button" class="seg-btn" data-tf="24h">24h</button>
+                <button type="button" class="seg-btn active" data-tf="all">All</button>
+              </div>
+            </div>
+            <div class="tv-chart" id="chart-cmd-e1" style="height:280px"></div>
           </article>
 
-          <article class="panel">
+          <article class="panel cmd-chart-panel">
             <div class="panel-head">
               <div>
-                <h2>Engine 3 · Crypto VRP Shielded vs Ghost P&amp;L</h2>
-                <div class="panel-sub">Strictly 1-per-ticker settled P&amp;L at 0% maker fee (post-adverse shield)</div>
+                <h2>Crypto bets practice: bets we kept vs bets our safety filter pulled</h2>
+                <div class="panel-sub" id="cmd-e3-sub">Profit on settled practice bets, one bet per market, assuming no fee. The filter pulls a bet if the price turns against it before it fills.</div>
               </div>
               <div class="panel-actions">
-                <span class="badge badge-sim">SHADOW SIM</span>
+                <span class="badge badge-sim">Practice</span>
               </div>
             </div>
             <div class="chart-legend" id="leg-cmd-e3"></div>
-            <div class="tv-chart" id="chart-cmd-e3" style="height:290px"></div>
+            <div class="tv-chart" id="chart-cmd-e3" style="height:280px"></div>
           </article>
         </div>
 
-        <div class="engine-cards-grid" id="cmd-engine-cards"></div>
-
-        <div class="split-2-asym">
+        <div class="section-head cmd-quiet-head">
+          <div>
+            <h2 class="section-title">System health</h2>
+            <p class="section-sub">The machines behind the bot. Nothing here needs you unless a service says stopped or failed.</p>
+          </div>
+        </div>
+        <div class="grid-2 cmd-health">
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>SBE Binary Wire Telemetry</h2>
-                <div class="panel-sub">Real-time frame throughput (msg/s) and wire latency (p50 / p95 ms)</div>
-              </div>
-              <div class="panel-actions">
-                <span class="badge badge-live">LIVE SBE</span>
+                <h2>Market data feed: updates per second and delay</h2>
+                <div class="panel-sub">How much live market data reaches the bot each second, and how long it takes to get here from Kalshi.</div>
               </div>
             </div>
             <div class="chart-legend" id="leg-cmd-wire"></div>
-            <div class="tv-chart" id="chart-cmd-wire" style="height:220px"></div>
+            <div class="tv-chart" id="chart-cmd-wire" style="height:240px"></div>
           </article>
 
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>Fleet &amp; Service Pulse</h2>
-                <div class="panel-sub">Local systemd services and remote live status</div>
+                <h2>Services</h2>
+                <div class="panel-sub">Each bot and helper program: running or not, memory used, and time since it started.</div>
               </div>
             </div>
-            <div id="cmd-services"></div>
+            <div class="cmd-services" id="cmd-services"></div>
+            <div class="cmd-tape" id="cmd-tape"></div>
           </article>
         </div>
       </section>
-      <section class="view" id="view-orders"></section>
+      <section class="view" id="view-orders">
+        <div class="view-intro">
+          <span class="view-intro-label">Orders</span>
+          <p>The orders each bot has waiting on Kalshi, and the bets it already holds: how much went in, and what it pays if it wins. Each contract pays $1 if its side wins. Of the five accounts below, only the first uses real money; the other four are practice.</p>
+        </div>
+        <div id="ord-accounts" role="group" aria-label="Accounts"></div>
+        <div class="ord-detail" id="ord-detail"></div>
+      </section>
 
       <section class="view" id="view-engine1">
-        <div class="kpi-grid" id="e1-kpis"></div>
+        <div class="view-intro">
+          <div class="e1-intro-top">
+            <span class="view-intro-label">Liquidity rewards</span>
+            <span class="badge badge-sim">Practice, pretend money</span>
+          </div>
+          <p>Kalshi pays traders to keep buy orders on the board. We earn a share of each market's daily reward while our orders wait, and we lose money when one fills and the price then moves against us. This is a practice run with a $500 pretend bankroll, so no real money is involved.</p>
+        </div>
+
+        <div class="e1-lead">
+          <article class="lit e1-hero" id="e1-hero"></article>
+          <div class="e1-kpis" id="e1-kpis"></div>
+        </div>
 
         <article class="panel">
           <div class="panel-head">
             <div>
-              <h2>Engine 1 · Exact-Second LIP Accrual vs Adverse Fill MTM</h2>
-              <div class="panel-sub">Interactive TradingView multi-series curve ($500 shadow bankroll / $50 max quote)</div>
+              <h2>Rewards and losses over time</h2>
+              <div class="panel-sub">What we've earned, what filled orders lost, and what's left. This counts every market, even ones still under $1, so its net is higher than the one at the top.</div>
             </div>
             <div class="panel-actions">
-              <span class="badge badge-est">ESTIMATE</span>
-              <div class="seg" data-tf-group="e1-main">
-                <button class="seg-btn" data-tf="6h">6H</button>
-                <button class="seg-btn" data-tf="24h">24H</button>
-                <button class="seg-btn active" data-tf="all">ALL</button>
+              <span class="badge badge-estimate">Estimate</span>
+              <div class="seg compact" data-tf-group="e1-main">
+                <button class="seg-btn" data-tf="6h">6h</button>
+                <button class="seg-btn" data-tf="24h">24h</button>
+                <button class="seg-btn active" data-tf="all">All</button>
               </div>
             </div>
           </div>
@@ -177,80 +224,88 @@
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>$1.00 Payout Floor Progress Board</h2>
-                <div class="panel-sub">Kalshi pays only programs reaching ≥$1.00 by end of period</div>
+                <h2>Which markets will pay</h2>
+                <div class="panel-sub">Kalshi pays a market's reward only once our share reaches $1. A full bar means that market will pay out.</div>
               </div>
               <div class="panel-actions">
-                <div class="seg" id="e1-floor-filter">
+                <div class="seg compact" id="e1-floor-filter">
                   <button class="seg-btn active" data-filter="all">All</button>
-                  <button class="seg-btn" data-filter="payable">≥$1 Payable</button>
-                  <button class="seg-btn" data-filter="accruing">&lt;$1 Accruing</button>
+                  <button class="seg-btn" data-filter="payable">Will pay</button>
+                  <button class="seg-btn" data-filter="accruing">Still under $1</button>
                 </div>
               </div>
             </div>
-            <div class="floor-board" id="e1-floor-board"></div>
+            <p class="e1-board-note" id="e1-floor-note"></p>
+            <div class="e1-floor-board" id="e1-floor-board"></div>
           </article>
 
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>5-Layer SBE Toxic-Flow Shield</h2>
-                <div class="panel-sub">Real fills vs counterfactual dodged fills and cancel trigger breakdown</div>
+                <h2>The safety filter</h2>
+                <div class="panel-sub">It watches every market many times a second. It pulls an order when a fill looks likely to lose money, and moves an order when the price Kalshi pays for shifts.</div>
               </div>
             </div>
             <div id="e1-shield-summary"></div>
-            <div class="sub-head">Shield Cancel Triggers</div>
             <div id="e1-shield-bars"></div>
           </article>
         </div>
 
-        <div class="split-2">
-          <article class="panel">
-            <div class="panel-head">
-              <div>
-                <h2>Active Shadow Quotes</h2>
-                <div class="panel-sub">Current resting LP bids and queue depth</div>
-              </div>
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Practice orders waiting now</h2>
+              <div class="panel-sub">Pretend buy orders the practice run has on the board, what each would put in and pay, and how many contracts are ahead of it in line.</div>
             </div>
-            <div class="table-wrap" id="e1-quotes-table"></div>
-          </article>
+          </div>
+          <div class="e1-totals" id="e1-quote-totals"></div>
+          <div class="table-wrap e1-wide" id="e1-quotes-table"></div>
+          <div class="e1-cards-host" id="e1-quotes-cards"></div>
+        </article>
 
-          <article class="panel">
-            <div class="panel-head">
-              <div>
-                <h2>Real Fills vs Counterfactual Saves</h2>
-                <div class="panel-sub">Live Kalshi market marks showing real MTM and avoided losses</div>
-              </div>
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Fills and close calls</h2>
+              <div class="panel-sub">Orders that filled, and orders the safety filter pulled that would have filled. Each is valued at today's market price, or at $1 or 0¢ once its market has settled.</div>
             </div>
-            <div class="table-wrap" id="e1-fills-table"></div>
-          </article>
-        </div>
+          </div>
+          <div class="table-wrap e1-wide" id="e1-fills-table"></div>
+          <div class="e1-cards-host" id="e1-fills-cards"></div>
+        </article>
       </section>
 
       <section class="view" id="view-engine2">
-        <div class="kpi-grid" id="e2-kpis"></div>
+        <div class="view-intro">
+          <div class="e2-intro-top">
+            <span class="view-intro-label">Quote requests</span>
+            <span class="badge badge-sim">Not trading yet</span>
+          </div>
+          <p>Other traders sometimes ask market makers to name a price on a bundle of bets. That ask is a request for quote. We score every request and decide whether we'd answer and at what price. Nothing is sent yet, so no money is involved.</p>
+        </div>
+
+        <div class="kpi-grid e2-kpis" id="e2-kpis"></div>
 
         <div class="split-2">
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>RFQ Conversion Funnel &amp; Readiness</h2>
-                <div class="panel-sub">Cross-category distinct-event/distinct-game independence filter</div>
+                <h2>From request to answer</h2>
+                <div class="panel-sub">Every request seen since the practice engine last restarted, narrowed down to the ones we'd answer.</div>
               </div>
-              <span class="badge badge-sim">SHADOW SIM</span>
             </div>
-            <div id="e2-funnel"></div>
-            <div class="callout-info" id="e2-readiness"></div>
+            <div class="e2-funnel" id="e2-funnel"></div>
+            <div class="callout" id="e2-readiness"></div>
           </article>
 
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>Quoted Bid-Ask Spread Distribution (¢)</h2>
-                <div class="panel-sub">Dual-sided maker spread width across quoteable RFQs</div>
+                <h2><span class="term"><span class="term-label">How far apart our two prices were</span><button class="explain-dot" type="button" data-explain="We offer to buy Yes at one price and No at another. The two add up to less than $1, and the gap is our cushion. If both get taken, we keep the gap. A wider gap is safer for us but less likely to be accepted." aria-label="How far apart our two prices were: We offer to buy Yes at one price and No at another. The two add up to less than $1, and the gap is our cushion.">?</button></span></h2>
+                <div class="panel-sub" id="e2-spread-sub">For each bundle we'd answer with both prices, the gap between them in cents.</div>
               </div>
             </div>
-            <div class="tv-chart" id="chart-e2-spread" style="height:260px"></div>
+            <div id="e2-spread-chart"></div>
           </article>
         </div>
 
@@ -258,18 +313,20 @@
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>Combo Leg Count Distribution</h2>
-                <div class="panel-sub">Evaluated vs quoteable RFQs by parlay leg count</div>
+                <h2>Bets per bundle</h2>
+                <div class="panel-sub">How many bets each scored bundle held, and how many of those bundles we'd answer.</div>
               </div>
+              <div class="panel-actions e2-avg" id="e2-avg-legs"></div>
             </div>
+            <div class="chart-legend" id="leg-e2-legs"></div>
             <div id="e2-legs-bars"></div>
           </article>
 
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>Top Reject Reasons</h2>
-                <div class="panel-sub">Why non-quoteable independent RFQs were filtered</div>
+                <h2>Why we'd pass</h2>
+                <div class="panel-sub" id="e2-reject-sub">The scored bundles we wouldn't answer, grouped by reason.</div>
               </div>
             </div>
             <div id="e2-reject-bars"></div>
@@ -279,126 +336,198 @@
         <article class="panel">
           <div class="panel-head">
             <div>
-              <h2>Live Quoted &amp; Evaluated RFQ Tape</h2>
-              <div class="panel-sub">Most recent deduplicated cross-category combos priced by Poisson-binomial DP</div>
+              <h2>Latest requests</h2>
+              <div class="panel-sub">The newest bundles we scored and the prices we'd have offered. Nothing was sent.</div>
             </div>
           </div>
-          <div class="table-wrap" id="e2-recent-table"></div>
+          <div class="table-wrap e2-wide" id="e2-recent-table"></div>
+          <div class="e2-cards-host" id="e2-recent-cards"></div>
         </article>
       </section>
 
       <section class="view" id="view-engine3">
-        <div class="toolbar-row">
-          <div class="seg" id="e3-asset-seg">
-            <button class="seg-btn active" data-asset="BRTI">BTC · BRTI</button>
-            <button class="seg-btn" data-asset="ETHUSD_RTI">ETH · ETHUSD_RTI</button>
-            <button class="seg-btn" data-asset="SOLUSD_RTI">SOL · SOLUSD_RTI</button>
-          </div>
-          <div class="seg" id="e3-cohort-seg">
-            <button class="seg-btn active" data-cohort="post_queue_ahead">Strict Post-Queue-Ahead (24h)</button>
-            <button class="seg-btn" data-cohort="post_adverse_only">All Post-Adverse Shield</button>
-          </div>
+        <div class="view-intro">
+          <span class="view-intro-label">Crypto bets · Practice, no real money</span>
+          <p>Kalshi runs hourly markets on where Bitcoin, Ether and Solana will be. We estimate the real odds from how much the price is swinging, and bet when Kalshi's price looks wrong. Practice only: no real money.</p>
         </div>
 
-        <div class="kpi-grid" id="e3-kpis"></div>
-
-        <div class="split-2">
-          <article class="panel">
-            <div class="panel-head">
-              <div>
-                <h2 id="e3-candle-title">BTC · CF Benchmarks 5 Hz Price Action</h2>
-                <div class="panel-sub">Live candlesticks merged from 5 Hz SBE tape &amp; signal snapshots</div>
-              </div>
-              <div class="panel-actions">
-                <span class="live-px-badge mono" id="e3-live-px">--</span>
-              </div>
+        <div class="toolbar-row e3-toolbar">
+          <div class="e3-count">
+            <span class="e3-toolbar-label">Which bets to count</span>
+            <div class="seg" id="e3-cohort-seg">
+              <button type="button" class="seg-btn active" data-cohort="post_queue_ahead">Most realistic test</button>
+              <button type="button" class="seg-btn" data-cohort="post_adverse_only">Longer test</button>
             </div>
-            <div class="chart-legend" id="leg-e3-candle"></div>
-            <div class="tv-chart" id="chart-e3-candle" style="height:310px"></div>
-            <div class="sub-head" style="margin-top:12px">Implied Vol (IV%) vs Realized Vol (RV%) Spread</div>
-            <div class="chart-legend" id="leg-e3-vol"></div>
-            <div class="tv-chart" id="chart-e3-vol" style="height:150px"></div>
-          </article>
+            <span class="e3-explain-host" id="e3-cohort-explain"></span>
+          </div>
+          <span class="e3-since" id="e3-cohort-sub"></span>
+        </div>
 
+        <article class="panel e3-lead" id="e3-lead"></article>
+
+        <div class="kpi-grid e3-kpis" id="e3-kpis"></div>
+
+        <div class="grid-2-1">
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>Shielded vs Unshielded Ghost Cumulative P&amp;L</h2>
-                <div class="panel-sub" id="e3-cohort-sub">0% maker fee · strict 1-per-ticker deduplication</div>
+                <h2>Practice profit over time</h2>
+                <div class="panel-sub">Running total as bets settle. The dashed line is what the bets our safety filter pulled would have made: below the solid line means the filter is cutting the worse bets.</div>
               </div>
-              <span class="badge badge-sim">SHADOW SIM</span>
+              <span class="badge badge-sim">Simulated</span>
             </div>
             <div class="chart-legend" id="leg-e3-pnl"></div>
-            <div class="tv-chart" id="chart-e3-pnl" style="height:260px"></div>
-            <div class="sub-head" style="margin-top:14px">95% Event-Cluster Bootstrap ROI Confidence Intervals</div>
-            <div id="e3-ci-plot"></div>
+            <div class="tv-chart" id="chart-e3-pnl" style="height:340px"></div>
+            <div class="empty-state" id="e3-pnl-empty" hidden>No settled practice bets in this period yet.</div>
+            <p class="e3-note">Assumes Kalshi's 0% fee on orders that wait on the board, which is what these markets charge today. Each market counts once, at its first fill.</p>
+          </article>
+
+          <div class="stack">
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2 class="e3-title-term">How sure are we? <span class="e3-explain-host" id="e3-ci-explain"></span></h2>
+                  <div class="panel-sub">Each bar is the likely range for the return. A range that crosses break-even means the result could still be luck.</div>
+                </div>
+              </div>
+              <div id="e3-ci-plot"></div>
+              <p class="e3-verdict" id="e3-ci-verdict"></p>
+            </article>
+
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>What happened to every order</h2>
+                  <div class="panel-sub" id="e3-order-total">Every practice order the bot has placed.</div>
+                </div>
+              </div>
+              <div id="e3-order-outcomes"></div>
+            </article>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>By coin</h2>
+                <div class="panel-sub">Return on money bet for each coin, counting only the bets we kept.</div>
+              </div>
+            </div>
+            <div class="e3-mini-grid e3-mini-grid-3" id="e3-asset-cards"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Yes bets vs No bets</h2>
+                <div class="panel-sub">If both sides make money, the bot isn't just betting that prices go up, or down.</div>
+              </div>
+            </div>
+            <div class="e3-mini-grid" id="e3-side-cards"></div>
           </article>
         </div>
 
-        <div class="split-2">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Coin prices and swings</h2>
+            <p class="section-sub">The raw inputs behind the bets, from the CF Benchmarks price feed these markets settle on.</p>
+          </div>
+          <div class="seg" id="e3-asset-seg">
+            <button type="button" class="seg-btn active" data-asset="BRTI">Bitcoin</button>
+            <button type="button" class="seg-btn" data-asset="ETHUSD_RTI">Ether</button>
+            <button type="button" class="seg-btn" data-asset="SOLUSD_RTI">Solana</button>
+          </div>
+        </div>
+
+        <div class="grid-2">
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>Per-Asset Edge Breakdown (BTC / ETH / SOL)</h2>
-                <div class="panel-sub">Real shielded performance per underlying (highlight: BTC/ETH alpha vs SOL drag)</div>
+                <h2 id="e3-candle-title">Bitcoin price</h2>
+                <div class="panel-sub">One bar per 5 minutes: green when the price rose, pink when it fell.</div>
+              </div>
+              <div class="panel-actions">
+                <span class="e3-live" id="e3-live"><span class="dot dot-good dot-live"></span><span class="e3-live-label">Now</span><span class="e3-live-px" id="e3-live-px">--</span></span>
               </div>
             </div>
-            <div class="asset-grid" id="e3-asset-cards"></div>
+            <div class="chart-legend e3-ohlc" id="leg-e3-candle"></div>
+            <div class="tv-chart" id="chart-e3-candle" style="height:300px"></div>
+            <div class="empty-state" id="e3-candle-empty" hidden>No price data for this coin yet.</div>
           </article>
 
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>YES vs NO Directional Symmetry</h2>
-                <div class="panel-sub">Confirms edge is not a one-way crypto directional beta bet</div>
+                <h2 class="e3-title-term"><span id="e3-vol-title">How much Bitcoin swings</span> <span class="e3-explain-host" id="e3-vol-explain"></span></h2>
+                <div class="panel-sub">Swings priced in: how big a move Kalshi's prices assume. Swings seen: how much the coin has actually been moving. We bet when the first is well above the second.</div>
               </div>
             </div>
-            <div class="asset-grid" id="e3-side-cards"></div>
+            <div class="chart-legend" id="leg-e3-vol"></div>
+            <div class="tv-chart" id="chart-e3-vol" style="height:300px"></div>
+            <div class="empty-state" id="e3-vol-empty" hidden>No swing data for this coin yet.</div>
           </article>
         </div>
 
-        <div class="split-2">
-          <article class="panel">
-            <div class="panel-head">
-              <div>
-                <h2>Recent Crypto VRP Signals</h2>
-                <div class="panel-sub">Student-t binary fair value, IV−RV spread, and adverse delta-cancel threshold</div>
-              </div>
-            </div>
-            <div class="table-wrap" id="e3-signals-table"></div>
-          </article>
-
-          <article class="panel">
-            <div class="panel-head">
-              <div>
-                <h2>Recent Real &amp; Counterfactual Fills</h2>
-                <div class="panel-sub">Settled Kalshi outcomes and counterfactual saves</div>
-              </div>
-            </div>
-            <div class="table-wrap" id="e3-fills-table"></div>
-          </article>
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Recent activity</h2>
+            <p class="section-sub">The latest practice bets, newest first. Practice only: none of these used real money.</p>
+          </div>
         </div>
-      </section>
-
-      <section class="view" id="view-engine4">
-        <div class="kpi-grid" id="e4-kpis"></div>
 
         <article class="panel">
           <div class="panel-head">
             <div>
-              <h2>17-City NOAA / ASOS Ground-Truth Station Matrix</h2>
-              <div class="panel-sub" id="e4-date-sub">Live observed METAR max °F vs remaining NWS hourly forecast max °F</div>
+              <h2>Latest bets and results</h2>
+              <div class="panel-sub">Orders that filled in the simulation, including ones the safety filter pulled, and how each one settled.</div>
             </div>
-            <span class="badge badge-sim">SHADOW SIM</span>
           </div>
-          <div class="weather-grid" id="e4-city-grid"></div>
+          <div class="table-wrap" id="e3-fills-table"></div>
         </article>
 
         <article class="panel">
           <div class="panel-head">
             <div>
-              <h2>Top Edge Weather Signals</h2>
-              <div class="panel-sub">Hard-bound dead/locked brackets and high-edge open markets</div>
+              <h2>Latest orders the bot placed</h2>
+              <div class="panel-sub">Each row is a practice order: what we thought the odds were, what Kalshi was asking, and what happened to it.</div>
+            </div>
+          </div>
+          <div class="table-wrap e3-signals-wrap" id="e3-signals-table"></div>
+        </article>
+      </section>
+
+      <section class="view" id="view-engine4">
+        <div class="view-intro">
+          <span class="view-intro-label">Weather bets · Practice, no real money</span>
+          <p>Kalshi has markets on each big city's high temperature for the day. We read live airport weather sensors and the forecast, and bet on outcomes that are already decided or nearly decided, like a day whose high has already passed the line. Practice only: no real money.</p>
+        </div>
+
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">How often our calls were right</h2>
+            <p class="section-sub">Every settled market the bot suggested a bet on, scored as one contract at the price it would pay. These bets cost close to $1 to win $1, so one miss can cancel dozens of wins: the return matters as much as the hit rate.</p>
+          </div>
+        </div>
+
+        <div class="kpi-grid e4-kpis" id="e4-kpis"></div>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 id="e4-cities-title">Today's cities</h2>
+              <div class="panel-sub" id="e4-date-sub">The highest temperature each airport sensor has read so far today, next to the forecast for the rest of the day.</div>
+            </div>
+            <div class="panel-actions e4-key" id="e4-key"></div>
+          </div>
+          <div class="e4-cities" id="e4-city-grid"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Biggest mispricings today</h2>
+              <div class="panel-sub" id="e4-signals-sub">Markets where Kalshi's price sits furthest from our odds. Most get no bet: the bot only bets on strong favorites.</div>
             </div>
           </div>
           <div class="table-wrap" id="e4-signals-table"></div>
@@ -406,41 +535,48 @@
       </section>
 
       <section class="view" id="view-fleet">
-        <div class="fleet-overview-grid" id="fleet-cards"></div>
-
-        <div class="toolbar-row">
-          <div class="seg" id="fleet-bot-seg">
-            <button class="seg-btn active" data-bot="live">Live (Real · Halted)</button>
-            <button class="seg-btn" data-bot="twin">Twin (Live Mirror)</button>
-            <button class="seg-btn" data-bot="paper">Paper ($1,000 Sim)</button>
-            <button class="seg-btn" data-bot="demo">Demo (Fake Money)</button>
-          </div>
-          <div id="fleet-selected-badges"></div>
+        <div class="view-intro">
+          <span class="view-intro-label">Bots</span>
+          <p>Four copies of the bot run side by side. Only the real-money bot trades your money; the others practice the same strategy so changes are tested before they touch it.</p>
         </div>
 
-        <div class="kpi-grid" id="fleet-kpis"></div>
+        <div class="fleet-picker" id="fleet-cards" role="group" aria-label="Choose a bot"></div>
+
+        <div class="section-head">
+          <div>
+            <h2 class="section-title" id="fleet-sel-title">Real-money bot</h2>
+            <p class="section-sub" id="fleet-sel-sub"></p>
+          </div>
+          <div class="fleet-head-badge" id="fleet-selected-badges"></div>
+        </div>
+
+        <div class="fleet-callout-slot" id="fleet-callout"></div>
+
+        <div class="kpi-grid fleet-kpis" id="fleet-kpis"></div>
 
         <div class="split-2">
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2 id="fleet-eq-title">Account Equity Curve</h2>
-                <div class="panel-sub">Cash plus marked open positions per bot cycle</div>
+                <h2 id="fleet-eq-title">Account value over time</h2>
+                <div class="panel-sub">What the bot's cash and contracts were worth at each step. The dotted line is what it started with.</div>
               </div>
             </div>
             <div class="chart-legend" id="leg-fleet-eq"></div>
             <div class="tv-chart" id="chart-fleet-eq" style="height:280px"></div>
+            <div class="empty-state fleet-chart-empty" id="fleet-eq-empty" hidden></div>
           </article>
 
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>Rewards: Estimated vs Credited</h2>
-                <div class="panel-sub">Bot reward estimates (amber) vs exchange-credited cash (emerald)</div>
+                <h2>Rewards: estimated vs actually paid</h2>
+                <div class="panel-sub">The bot's running count of rewards earned, next to cash the exchange actually added. Practice bots only have the estimate.</div>
               </div>
             </div>
             <div class="chart-legend" id="leg-fleet-rw"></div>
             <div class="tv-chart" id="chart-fleet-rw" style="height:280px"></div>
+            <div class="empty-state fleet-chart-empty" id="fleet-rw-empty" hidden></div>
           </article>
         </div>
 
@@ -448,110 +584,163 @@
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>Open Positions</h2>
-                <div class="panel-sub">Worst unrealized P&amp;L first</div>
+                <h2 class="fleet-title-term">Where the reward estimate stands <button type="button" class="explain-dot" data-explain="Kalshi only pays a market's reward if it adds up to at least $1 by the end of that reward program's period, which runs 1 to 7 days. Anything under $1 is never paid." aria-label="The $1 rule: Kalshi only pays a market's reward if it adds up to at least $1 by the end of that reward program's period, which runs 1 to 7 days. Anything under $1 is never paid.">?</button></h2>
+                <div class="panel-sub" id="fleet-programs-sub">Kalshi pays a market's reward only once it reaches $1, so this splits the estimate by that rule.</div>
               </div>
+              <div class="panel-actions" id="fleet-programs-badge"></div>
             </div>
-            <div class="table-wrap" id="fleet-pos-table"></div>
+            <div id="fleet-programs"></div>
           </article>
 
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>Resting Quotes &amp; Closing Offers</h2>
-                <div class="panel-sub">Zero-margin closing offers marked CLOSING</div>
-              </div>
-            </div>
-            <div class="table-wrap" id="fleet-rest-table"></div>
-          </article>
-        </div>
-
-        <div class="split-2">
-          <article class="panel">
-            <div class="panel-head">
-              <div>
-                <h2>Runtime Overrides, Cancels &amp; Forecaster</h2>
-                <div class="panel-sub">Active lp.* runtime changes, paused families, and 24h cancel reasons</div>
+                <h2>Pulled orders and settings</h2>
+                <div class="panel-sub">Why the bot took orders off the board in the last 24 hours, and anything changed by hand while it runs.</div>
               </div>
             </div>
             <div id="fleet-controls-body"></div>
           </article>
-
-          <article class="panel">
-            <div class="panel-head">
-              <div>
-                <h2>Recent Fills &amp; Risk Events</h2>
-                <div class="panel-sub">Newest fills and risk-manager log</div>
-              </div>
-            </div>
-            <div class="table-wrap" id="fleet-fills-table"></div>
-            <div class="sub-head" style="margin-top:12px">Risk Events</div>
-            <div class="table-wrap" id="fleet-risk-table"></div>
-          </article>
         </div>
-      </section>
 
-      <section class="view" id="view-labs">
         <article class="panel">
           <div class="panel-head">
             <div>
-              <h2>Go / No-Go Experiment Gates</h2>
-              <div class="panel-sub">Thresholds fixed in config/gates.yaml + live 48h SBE Shadow Lab gate</div>
+              <h2>Contracts we hold</h2>
+              <div class="panel-sub" id="fleet-pos-sub">Bets already bought and waiting for their market to end, biggest loser first. Each contract pays $1 if its side wins.</div>
             </div>
           </div>
-          <div class="gates-grid" id="labs-gates-grid"></div>
+          <div class="table-wrap" id="fleet-pos-table"></div>
+        </article>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>Orders waiting on the board</h2>
+              <div class="panel-sub" id="fleet-rest-sub">Offers that haven't been taken yet. Buys use money only if they fill; offers to sell contracts we hold use none.</div>
+            </div>
+          </div>
+          <div class="table-wrap" id="fleet-rest-table"></div>
         </article>
 
         <div class="split-2">
           <article class="panel">
             <div class="panel-head">
               <div>
-                <h2>Experiment, Repair &amp; Milestone Timeline</h2>
-                <div class="panel-sub">Parsed live from docs/STATUS.md</div>
-              </div>
-              <div class="seg" id="labs-exp-filter">
-                <button class="seg-btn active" data-tag="all">All</button>
-                <button class="seg-btn" data-tag="experiment">Experiments</button>
-                <button class="seg-btn" data-tag="repair">Repairs</button>
-                <button class="seg-btn" data-tag="milestone">Milestones</button>
+                <h2>Recent fills</h2>
+                <div class="panel-sub" id="fleet-fills-sub">Orders another trader took, newest first.</div>
               </div>
             </div>
-            <div class="timeline" id="labs-timeline"></div>
+            <div class="table-wrap" id="fleet-fills-table"></div>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>Safety log</h2>
+                <div class="panel-sub">What the bot's safety checks recorded: stops, restarts, refused orders and setting changes.</div>
+              </div>
+            </div>
+            <div class="table-wrap" id="fleet-risk-table"></div>
+          </article>
+        </div>
+
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Real-time engine on the demo exchange</h2>
+            <p class="section-sub">The newer, faster engine placing real orders on Kalshi's test exchange with fake money, to prove its order handling before it's trusted with yours.</p>
+          </div>
+          <span class="badge badge-sim">Practice · fake money</span>
+        </div>
+
+        <div id="fleet-sbe-demo"></div>
+      </section>
+
+      <section class="view" id="view-labs">
+        <div class="view-intro">
+          <span class="view-intro-label">Tests &amp; research</span>
+          <p>Before a strategy gets real money it has to pass written tests (gates) with numbers set in advance. Here's where each one stands, what's been tried, and the bot's own log.</p>
+        </div>
+
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">The tests</h2>
+            <p class="section-sub">Each card is one gate. Every check on it has to pass before the next step, and the bar can't be moved once results come in.</p>
+          </div>
+        </div>
+        <div class="labs-gates" id="labs-gates-grid"></div>
+
+        <div class="labs-columns">
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>What's been tried</h2>
+                <div class="panel-sub">The bot's diary, newest first: experiments, fixes, milestones and routine check-ins, read from its status notes.</div>
+              </div>
+              <div class="panel-actions">
+                <div class="seg compact" id="labs-exp-filter">
+                  <button class="seg-btn active" data-tag="all">All</button>
+                  <button class="seg-btn" data-tag="experiment">Experiments</button>
+                  <button class="seg-btn" data-tag="repair">Fixes</button>
+                  <button class="seg-btn" data-tag="milestone">Milestones</button>
+                  <button class="seg-btn" data-tag="checkin">Check-ins</button>
+                </div>
+              </div>
+            </div>
+            <div class="labs-timeline" id="labs-timeline"></div>
           </article>
 
           <div class="stack">
             <article class="panel">
               <div class="panel-head">
                 <div>
-                  <h2>SBE Binary Tape Recorder &amp; Offline Research</h2>
-                  <div class="panel-sub">Rotating gzipped SBE stream archive and 2.8M-trade historical datasets</div>
+                  <h2>Live data recorder</h2>
+                  <div class="panel-sub">The bot saves Kalshi's live data feed to disk so strategies can be replayed and studied later.</div>
                 </div>
               </div>
               <div id="labs-tape-box"></div>
-              <div class="sub-head" style="margin-top:14px">Offline Research Artifacts (research/out/)</div>
+            </article>
+
+            <article class="panel">
+              <div class="panel-head">
+                <div>
+                  <h2>Research files</h2>
+                  <div class="panel-sub">Data from offline studies of past Kalshi trades, used to design and check the strategies. Biggest first.</div>
+                </div>
+              </div>
               <div class="table-wrap" id="labs-research-table"></div>
             </article>
 
             <article class="panel">
               <div class="panel-head">
                 <div>
-                  <h2>Live Heartbeat &amp; Log Console</h2>
-                  <div class="panel-sub">Sanitized tail refreshed via 2s SSE stream</div>
-                </div>
-                <div class="panel-actions">
-                  <div class="seg" id="labs-log-filter">
-                    <button class="seg-btn active" data-src="all">All</button>
-                    <button class="seg-btn" data-src="sbe">SBE</button>
-                    <button class="seg-btn" data-src="twin">Twin</button>
-                    <button class="seg-btn" data-src="paper">Paper</button>
-                    <button class="seg-btn" data-src="demo">Demo</button>
-                  </div>
+                  <h2>Sample of past trades</h2>
+                  <div class="panel-sub" id="labs-sample-sub">Short random windows of every trade on Kalshi, taken from each month. It shows how much busier the exchange has become.</div>
                 </div>
               </div>
-              <div class="log-console mono" id="labs-log-console"></div>
+              <div class="table-wrap" id="labs-sample-table"></div>
             </article>
           </div>
         </div>
+
+        <article class="panel">
+          <div class="panel-head">
+            <div>
+              <h2>The bots' own log</h2>
+              <div class="panel-sub">The latest lines each practice bot wrote, newest at the bottom. Machine text, mostly useful when something breaks. Warn and Error are guessed from words like "cancel" or "fail", so treat them as a rough guide.</div>
+            </div>
+            <div class="panel-actions">
+              <div class="seg compact" id="labs-log-filter">
+                <button class="seg-btn active" data-src="all">All</button>
+                <button class="seg-btn" data-src="sbe">Shadow engine</button>
+                <button class="seg-btn" data-src="twin">Twin</button>
+                <button class="seg-btn" data-src="paper">Paper</button>
+                <button class="seg-btn" data-src="demo">Demo</button>
+              </div>
+            </div>
+          </div>
+          <div class="log-console labs-log" id="labs-log-console"></div>
+        </article>
       </section>
       <footer class="foot">Read-only view of the bot's records. Charts by <a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView</a></footer>
     </main>

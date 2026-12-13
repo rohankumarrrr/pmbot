@@ -18,6 +18,7 @@ from pmbot.web.collectors import (
     POST_ADVERSE_ONLY_TS,
     POST_QUEUE_AHEAD_TS,
     MarketMetaCache,
+    collect_bot_ledger,
     collect_gates_and_research,
     collect_latest_cf_ticks_from_tape,
     collect_sbe_demo,
@@ -362,3 +363,46 @@ def test_collect_sbe_demo_and_dynamic_demo_gate_card(tmp_path):
     assert gate_by_id["sbe_demo_exec"]["status"] == "RUNNING"
     assert gate_by_id["sbe_demo_exec"]["criteria"][1]["met"] is True
     assert gate_by_id["sbe_demo_exec"]["criteria"][3]["met"] is True
+
+
+def test_bot_ledger_lists_every_resting_order_and_open_position_its_counts_report(tmp_path):
+    ws = _build_synthetic_workspace(tmp_path)
+    led = Ledger(ws / "data" / "ledger.sqlite")
+    ts = int(time.time())
+    held, bids, offers = 35, 45, 6
+    for i in range(held):
+        tk = f"SYNTH-HELD-{i}"
+        led.insert("markets", {"ticker": tk, "title": f"Synthetic held market {i}?", "status": "active", "close_ts": ts + 86400})
+        led.insert(
+            "orders",
+            {"client_order_id": f"held-{i}", "decision_id": f"d-held-{i}", "ticker": tk, "side": "yes", "price": 0.4,
+             "contracts": 10, "mode": "shadow", "status": "filled", "created_ts": ts - 3600},
+        )
+        led.insert(
+            "fills",
+            {"id": f"f-held-{i}", "client_order_id": f"held-{i}", "ticker": tk, "side": "yes", "price": 0.4,
+             "contracts": 10.0, "fee": 0.0, "ts": ts - 3000, "simulated": 1},
+        )
+    for i in range(bids + offers):
+        closing = i >= bids
+        tk = f"SYNTH-HELD-{i - bids}" if closing else f"SYNTH-BID-{i}"
+        led.insert(
+            "decisions",
+            {"id": f"d-rest-{i}", "kind": "lp_close" if closing else "lp_quote", "ticker": tk, "mode": "shadow",
+             "strategy": "lp", "reasons": json.dumps(["reward_day=0.25"])},
+        )
+        led.insert(
+            "orders",
+            {"client_order_id": f"rest-{i}", "decision_id": f"d-rest-{i}", "ticker": tk, "side": "no" if closing else "yes",
+             "price": 0.55 if closing else 0.3, "contracts": 10, "mode": "shadow", "status": "resting", "created_ts": ts - 60},
+        )
+    led.close()
+
+    bot = collect_bot_ledger("paper", ws / "config" / "settings.yaml", root_dir=ws, provenance="PAPER_SIM")
+
+    assert bot["open_positions_count"] == held
+    assert len(bot["open_positions"]) == held
+    assert bot["resting_quotes_count"] == bids
+    assert bot["closing_offers_count"] == offers
+    assert len(bot["resting_quotes"]) == bids + offers
+    assert sum(q["closing"] for q in bot["resting_quotes"]) == offers

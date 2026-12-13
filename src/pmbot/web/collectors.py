@@ -22,6 +22,7 @@ POST_ADVERSE_ONLY_TS = 1796417700.0
 POST_QUEUE_AHEAD_TS = 1796460840.0
 MIN_PAYOUT_USD = 1.0
 MAX_SERIES_POINTS = 450
+BOT_ORDER_AND_POSITION_LIST_LIMIT = 200
 TAPE_QUOTA_BYTES = 2 * 1024 * 1024 * 1024
 SYSTEMD_UNITS = (
     "pmbot-sbe-shadow",
@@ -1471,8 +1472,8 @@ def collect_bot_ledger(
         "program_breakdown": program_breakdown,
         "fills_total": fills_total,
         "equity_series": eq_series,
-        "open_positions": open_positions[:30],
-        "resting_quotes": resting_quotes[:40],
+        "open_positions": open_positions[:BOT_ORDER_AND_POSITION_LIST_LIMIT],
+        "resting_quotes": resting_quotes[:BOT_ORDER_AND_POSITION_LIST_LIMIT],
         "recent_fills": [
             {
                 "ts": int(r["ts"]),
