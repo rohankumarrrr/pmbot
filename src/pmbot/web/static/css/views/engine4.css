@@ -194,8 +194,8 @@ td.e4-none {
 .e4-card {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 12px 0;
+  gap: 6px;
+  padding: 14px 0;
   border-bottom: 1px solid var(--border);
 }
 

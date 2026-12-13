@@ -16,6 +16,7 @@
     fmtDuration,
     toneCls,
     badge,
+    statusChip,
     explain,
     emptyState,
     dedupeSeries,
@@ -23,8 +24,8 @@
     ensureChart,
     areaSeriesOptions,
     lineSeriesOptions,
+    renderLegend,
     wireTimeframeSeg,
-    syncSeg,
   } = PM;
 
   const MONEY_FORMAT = { type: "price", precision: 2, minMove: 0.01 };
@@ -52,7 +53,7 @@
     },
     "pmbot-paper": {
       name: "Paper bot",
-      explain: "A simulated bot that trades pretend money.",
+      explain: "A fully simulated bot with a practice bankroll. No real money.",
     },
     "pmbot-demo": {
       name: "Demo bot",
@@ -67,7 +68,7 @@
   const SERVICE_STATES = {
     active: { words: "Running", dot: "dot-good" },
     trading: { words: "Trading", dot: "dot-good" },
-    halted: { words: "Paused", dot: "dot-bad" },
+    halted: { words: "Halted", dot: "dot-bad" },
     retired: { words: "Retired", dot: "dot-dim" },
     failed: { words: "Failed", dot: "dot-bad" },
     inactive: { words: "Stopped", dot: "dot-warn" },
@@ -97,25 +98,6 @@
     return wrap;
   };
 
-  const renderCmdLegend = (id, items) => {
-    const host = $(id);
-    if (!host) return;
-    host.textContent = "";
-    for (const item of items) {
-      const wrap = el("span", "leg-item");
-      if (item.color) {
-        const sw = el("span", item.dashed ? "leg-swatch cmd-swatch-dashed" : "leg-swatch");
-        if (item.dashed) sw.style.borderTopColor = item.color;
-        else sw.style.background = item.color;
-        wrap.append(sw);
-      }
-      wrap.append(el("span", "leg-label", item.label));
-      if (item.explain) wrap.append(explain(item.explain, item.label));
-      wrap.append(el("span", `leg-val ${item.tone || ""}`.trim(), item.value));
-      host.append(wrap);
-    }
-  };
-
   const showChartEmpty = (id, text) => {
     const host = $(id);
     if (!host || state.charts[id]) return;
@@ -131,12 +113,12 @@
   };
 
   const realState = (bot, svc) => {
-    if (bot.status === "halted") return { key: "halted", words: "Stopped itself", badgeKind: "bad", lit: "lit-bad", dot: "dot-bad" };
-    if (svc === "failed" || svc === "inactive") return { key: "stopped", words: "Program stopped", badgeKind: "bad", lit: "lit-bad", dot: "dot-bad" };
-    if (svc && svc !== "active") return { key: "stale", words: "Program restarting", badgeKind: "warn", lit: "", dot: "dot-warn" };
-    if (bot.status === "stale") return { key: "stale", words: "Not updating", badgeKind: "warn", lit: "", dot: "dot-warn" };
-    if (bot.status === "running") return { key: "trading", words: "Trading", badgeKind: "good", lit: "lit-good", dot: "dot-good dot-live" };
-    return { key: bot.status || "unknown", words: `State: ${bot.status || "unknown"}`, badgeKind: "neutral", lit: "", dot: "dot-dim" };
+    if (bot.status === "halted") return { key: "halted", words: "Halted", lit: "lit-bad", dot: "dot-bad" };
+    if (svc === "failed" || svc === "inactive") return { key: "stopped", words: "Program stopped", lit: "lit-bad", dot: "dot-bad" };
+    if (svc && svc !== "active") return { key: "stale", words: "Program restarting", lit: "", dot: "dot-warn" };
+    if (bot.status === "stale") return { key: "stale", words: "Not updating", lit: "", dot: "dot-warn" };
+    if (bot.status === "running") return { key: "trading", words: "Trading", lit: "lit-good", dot: "dot-good dot-live" };
+    return { key: bot.status || "unknown", words: `State: ${bot.status || "unknown"}`, lit: "", dot: "dot-dim" };
   };
 
   const moneyStat = (label, value, tone, explainText) => {
@@ -240,7 +222,7 @@
         "Real-money bot",
         "What the bot's own Kalshi subaccount is worth now: its cash plus Kalshi's own value for the contracts it holds."
       ),
-      badge(st.words, st.badgeKind)
+      statusChip(st.words, st.dot)
     );
 
     const figure = el("div", "cmd-hero-val", fmtUsd(equity));
@@ -258,11 +240,11 @@
     const waiting = num(bot.resting_quotes_count) || 0;
     const stats = el("div", "cmd-hero-stats");
     stats.append(
-      moneyStat("Started with", fmtUsd(start), "", "The account's value at the bot's first check, when it began trading."),
+      moneyStat("Started with", fmtUsd(start)),
       moneyStat("Change", fmtSignedUsd(change), toneCls(change)),
       moneyStat("Cash", fmtUsd(bot.cash), "", "Money in the account that isn't in a contract. Waiting orders don't spend it until they fill."),
-      moneyStat("Orders waiting", fmtNum(waiting), "", "Buy orders on Kalshi's board right now, waiting for someone to sell to us."),
-      moneyStat("Money tied up", fmtUsd(bot.resting_at_risk), "", "What those waiting orders would spend if every one filled: each order's price × its contracts.")
+      moneyStat("Orders waiting", fmtNum(waiting)),
+      moneyStat("Money in if filled", fmtUsd(bot.resting_at_risk), "", "What the waiting orders would spend if every one filled: each order's price × its contracts. Nothing is spent until an order fills.")
     );
 
     const note = el("div", "cmd-hero-note");
@@ -294,7 +276,7 @@
   const buildUnavailableHero = () => {
     const hero = el("article", "lit cmd-hero");
     const top = el("div", "cmd-hero-top");
-    top.append(el("span", "cmd-hero-label", "Real-money bot"), badge("No data", "neutral"));
+    top.append(el("span", "cmd-hero-label", "Real-money bot"), statusChip("No data", "dot-dim"));
     const note = el("div", "cmd-hero-note");
     const words = el("div", "cmd-hero-note-text");
     words.append(el("span", "cmd-hero-note-lead", "The real-money bot's records can't be read right now."));
@@ -319,7 +301,7 @@
     const side = q.side === "yes" ? "Yes" : "No";
     meta.textContent = q.closing
       ? `Selling our ${q.side === "yes" ? "No" : "Yes"} · ${fmtNum(contracts)} at ${fmtEach(1 - (num(q.price) || 0))} · ${ENGINE_WORDS[q.engine] || q.engine}`
-      : `${side} at ${fmtEach(q.price)} × ${fmtNum(contracts)} · ${fmtUsd(q.at_risk)} in · pays ${fmtUsd(contracts)} if right · ${ENGINE_WORDS[q.engine] || q.engine}`;
+      : `${side} at ${fmtEach(q.price)} × ${fmtNum(contracts)} · ${fmtUsd(q.at_risk)} in if filled · pays ${fmtUsd(contracts)} if it wins · ${ENGINE_WORDS[q.engine] || q.engine}`;
     row.append(name, meta);
     return row;
   };
@@ -332,7 +314,7 @@
     const top = el("div", "cmd-tile-top");
     const title = el("span", "cmd-tile-label");
     title.append(el("i", `dot ${st.dot}`), el("span", null, "Live right now"));
-    const go = el("button", "cmd-link", "See orders");
+    const go = el("button", "btn-quiet compact cmd-link", "See orders");
     go.type = "button";
     go.dataset.focusKey = "orders-link";
     go.append(el("span", "cmd-arrow", "→"));
@@ -349,7 +331,7 @@
     }
     const lines = el("div", "cmd-tile-sub");
     if (!waiting) lines.append(el("div", null, st.key === "trading" ? "No real-money orders are waiting right now." : "No real-money orders are waiting."));
-    else lines.append(el("div", null, `${quotes.length > LIVE_NOW_ORDERS ? `Newest ${LIVE_NOW_ORDERS} of ${fmtNum(waiting)} orders waiting` : `${fmtNum(waiting)} ${waiting === 1 ? "order" : "orders"} waiting`}, ${fmtUsd(bot.resting_at_risk)} tied up.`));
+    else lines.append(el("div", null, `${quotes.length > LIVE_NOW_ORDERS ? `Newest ${LIVE_NOW_ORDERS} of ${fmtNum(waiting)} orders waiting` : `${fmtNum(waiting)} ${waiting === 1 ? "order" : "orders"} waiting`} · ${fmtUsd(bot.resting_at_risk)} in if filled.`));
     const fills = num(bot.fills_total) || 0;
     lines.append(
       el("div", null, fills ? `${fmtNum(fills)} ${fills === 1 ? "order has" : "orders have"} filled so far, for ${fmtUsd(bot.fill_notional)}. Kalshi values the contracts held at ${fmtUsd(bot.open_value)}.` : "None of its orders has filled yet.")
@@ -364,12 +346,12 @@
   const buildOldBot = (live, gates) => {
     const card = el("article", "cmd-tile cmd-old-bot");
     const top = el("div", "cmd-tile-top");
-    top.append(labelWithExplain("cmd-tile-label", "Old real-money bot", OLD_BOT_EXPLAIN), badge("Retired", "neutral"));
+    top.append(labelWithExplain("cmd-tile-label", "Old real-money bot", OLD_BOT_EXPLAIN), statusChip("Retired", "dot-dim"));
     const grid = el("div", "cmd-old-grid");
     const paid = num(live.verified_credits_usd ?? live.credited_usd);
     grid.append(
       moneyStat("Worth now", fmtUsd(live.equity)),
-      moneyStat("Put in", fmtUsd(live.initial_bankroll), "", "The money first deposited for the old bot, with no top-ups."),
+      moneyStat("Put in", fmtUsd(live.initial_bankroll)),
       moneyStat(
         "Rewards Kalshi paid it",
         fmtUsd(paid),
@@ -414,7 +396,6 @@
 
   const goToFleetBot = (bot) => {
     state.fleetBot = bot;
-    syncSeg("fleet-bot-seg", "bot", bot);
     PM.switchTab("fleet");
   };
 
@@ -455,12 +436,12 @@
     const dodgedFact =
       dodged != null && dodged > 0.005
         ? {
-            label: `Gains missed by pulling orders (${fmtNum(e1.counterfactual_saves_count || 0)})`,
+            label: `Gains the safety filter passed up (${fmtNum(e1.counterfactual_saves_count || 0)})`,
             value: fmtUsd(dodged),
             explain: "What the orders our safety check pulled would have made if we had left them up. Estimate.",
           }
         : {
-            label: `Losses dodged by pulling orders (${fmtNum(e1.counterfactual_saves_count || 0)})`,
+            label: `Losses the safety filter dodged (${fmtNum(e1.counterfactual_saves_count || 0)})`,
             value: fmtUsd(Math.abs(dodged || 0)),
             explain: "Our safety check pulls an order when the market looks about to move against it. This is what those orders would have lost if we had left them up. Estimate.",
           };
@@ -475,7 +456,7 @@
       tone: toneCls(net),
       facts: [
         {
-          label: `Rewards that count (${fmtNum(e1.payable_markets_count || 0)} markets)`,
+          label: `Rewards from markets that will pay (${fmtNum(e1.payable_markets_count || 0)})`,
           value: fmtUsd(e1.payable_subtotal_est_usd),
           explain: `Kalshi only pays a market's rewards once they reach $1. ${fmtNum(e1.payable_markets_count || 0)} of the ${fmtNum(e1.total_markets_count || 0)} markets we quoted have. Estimate.`,
         },
@@ -483,7 +464,6 @@
           label: `Lost on filled orders (${fmtNum(e1.real_fills_count || 0)})`,
           value: fmtSignedUsd(e1.real_fills_mtm_usd),
           tone: toneCls(e1.real_fills_mtm_usd),
-          explain: "When a practice order fills, we mark it at today's price. This is how much those filled orders are down in total.",
         },
         dodgedFact,
       ],
@@ -506,7 +486,7 @@
       name: "Crypto bets",
       what: "Hourly bets on where Bitcoin, Ether and Solana prices will land.",
       label: "Return on money bet",
-      labelExplain: `Profit as a share of the money put into practice bets${since ? ` since ${since}` : ""}, counting one bet per market and assuming Kalshi charges no fee on orders that wait on the board.`,
+      labelExplain: `From the most realistic test: profit as a share of the money put into practice bets${since ? ` since ${since}` : ""}, counting one bet per market and assuming Kalshi charges no fee on orders that wait on the board.`,
       value: fmtPct(roi, true),
       tone: toneCls(roi),
       facts: [
@@ -534,17 +514,17 @@
       key: "engine4",
       name: "Weather bets",
       what: "Calls on each city's daily high, from live weather-station readings.",
-      label: "Weather calls right",
+      label: "Suggested bets right",
       labelExplain:
-        "Practice calls on temperature ranges the day's station readings had already ruled out, scored once each market settled. No bets were placed.",
-      value: `${fmtNum(dead.wins || 0)} of ${fmtNum(dead.settled || 0)}`,
+        "Every practice bet the bot suggested, scored once each market settled. It only suggests one when the readings give a side at least an 85% chance. No bets were placed.",
+      value: `${fmtNum(fav.wins || 0)} of ${fmtNum(fav.settled || 0)}`,
       tone: "",
       facts: [
-        { label: "Share right", value: fmtPct(dead.win_rate) },
+        { label: "Share right", value: fmtPct(fav.win_rate) },
         {
-          label: "Strong-favourite orders right",
-          value: `${fmtNum(fav.wins || 0)} of ${fmtNum(fav.settled || 0)}`,
-          explain: "Practice buy orders at 85¢ or more on the side the readings make very likely, scored once each market settled.",
+          label: "Already ruled out, right",
+          value: `${fmtNum(dead.wins || 0)} of ${fmtNum(dead.settled || 0)} (${fmtPct(dead.win_rate)})`,
+          explain: "Calls on temperature ranges the day's station readings had already ruled out, scored once each market settled.",
         },
       ],
       status: { dot: "dot-lilac", words: `${fmtNum(cities)} ${cities === 1 ? "city" : "cities"} tracked today` },
@@ -558,14 +538,14 @@
       key: "engine2",
       name: "Quote requests",
       what: "Works out a price for other traders' multi-bet requests. Sends none yet.",
-      label: "Requests we'd have answered",
-      labelExplain: "Requests for a price on a bundle of bets that passed our checks, so we would have offered a price. Nothing was sent.",
+      label: "Bundles we'd answer",
+      labelExplain: "Distinct bundles of bets other traders asked a price for that passed our checks, so we would have offered a price. Nothing was sent.",
       value: fmtNum(e2.dedup_quoted),
       tone: "",
       facts: [
-        { label: "Requests looked at", value: fmtNum(e2.dedup_evaluated), explain: "Distinct requests from other traders, with repeats removed." },
+        { label: "Bundles scored", value: fmtNum(e2.dedup_evaluated), explain: "Distinct bundles of bets other traders asked a price for, each counted once however often it was asked." },
         { label: "Share we'd answer", value: fmtPct(e2.quoteable_pct) },
-        { label: "Bets bundled per request", value: e2.avg_legs != null ? `${Number(e2.avg_legs).toFixed(1)} on average` : "--" },
+        { label: "Bets per bundle", value: e2.avg_legs != null ? `${Number(e2.avg_legs).toFixed(1)} on average` : "--" },
       ],
       status: readyForDemo
         ? {
@@ -580,8 +560,8 @@
 
   const twinPauseWords = (reason) => {
     const m = /(\d+)%\s*below peak/i.exec(reason || "");
-    if (m) return `Paused: fell over ${m[1]}% below its peak`;
-    return "Paused";
+    if (m) return `Halted: fell over ${m[1]}% below its peak`;
+    return "Halted";
   };
 
   const twinSpec = (twin) => {
@@ -647,7 +627,7 @@
     }
     if (!curve.length) {
       showChartEmpty("chart-cmd-e1", "No practice rewards recorded yet.");
-      renderCmdLegend("leg-cmd-e1", []);
+      renderLegend("leg-cmd-e1", []);
       return;
     }
     const c1 = ensureChart(
@@ -668,7 +648,7 @@
       c1.fitted = true;
     }
     const last = curve[curve.length - 1];
-    renderCmdLegend("leg-cmd-e1", [
+    renderLegend("leg-cmd-e1", [
       {
         label: "Rewards earned (estimate)",
         value: fmtUsd(last.accrued_est),
@@ -701,11 +681,11 @@
     const since = sinceDay(cohort.min_ts);
     const sub = $("cmd-e3-sub");
     if (sub) {
-      sub.textContent = `Profit on settled practice bets${since ? ` since ${since}` : ""}, one bet per market, assuming no fee. The filter pulls a bet if the price turns against it before it fills.`;
+      sub.textContent = `From the longer test${since ? `, since ${since}` : ""}, so it differs a little from the card above. Profit on settled practice bets, one bet per market, assuming no fee. The filter pulls a bet if the price turns against it before it fills.`;
     }
     if (!keptCurve.length && !pulledCurve.length) {
       showChartEmpty("chart-cmd-e3", "No settled practice bets yet.");
-      renderCmdLegend("leg-cmd-e3", []);
+      renderLegend("leg-cmd-e3", []);
       return;
     }
     const c3 = ensureChart(
@@ -725,7 +705,7 @@
     }
     const ks = kept.summary || {};
     const ps = pulled.summary || {};
-    renderCmdLegend("leg-cmd-e3", [
+    renderLegend("leg-cmd-e3", [
       {
         label: "Bets we kept",
         value: `${fmtSignedUsd(ks.pnl_usd)} (${fmtPct(ks.roi_pct, true)})`,
@@ -780,7 +760,7 @@
       }
     }
     const ms = (v) => (v != null ? `${Number(v).toFixed(1)} ms` : "--");
-    renderCmdLegend("leg-cmd-wire", [
+    renderLegend("leg-cmd-wire", [
       { label: "Updates per second", value: fmtNum(Math.round(hb.events_per_sec || 0)), color: rateColor },
       {
         label: "Typical delay",

@@ -80,6 +80,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html {
   background: var(--chrome);
   -webkit-text-size-adjust: 100%;
@@ -506,6 +510,13 @@ button {
   padding: 4px 0 8px;
 }
 
+.view-intro-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+}
+
 .view-intro-label {
   font: 500 12px/16px var(--font-ui);
   color: var(--lilac);
@@ -535,6 +546,13 @@ button {
   font: 600 20px/28px var(--font-ui);
   color: var(--white);
   letter-spacing: -0.01em;
+}
+
+.section-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
 }
 
 .section-sub {
@@ -634,6 +652,10 @@ button {
 .kpi-sub {
   font: 400 12px/16px var(--font-ui);
   color: var(--secondary);
+}
+
+.kpi-sub:empty {
+  display: none;
 }
 
 .panel {
@@ -773,6 +795,50 @@ button {
   color: var(--warning);
 }
 
+.status-chip {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 6px;
+  font: 500 12px/16px var(--font-ui);
+  color: var(--secondary);
+  white-space: nowrap;
+}
+
+.btn-quiet {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--field-edge);
+  border-radius: var(--r-control);
+  background: var(--control);
+  color: var(--body);
+  font: 500 12px/16px var(--font-ui);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 150ms var(--ease), color 150ms var(--ease);
+}
+
+.btn-quiet:hover {
+  background: var(--control-hover);
+  color: var(--white);
+}
+
+.btn-quiet.compact {
+  height: 28px;
+  padding: 0 10px;
+}
+
+.btn-more {
+  align-self: flex-start;
+  margin-top: 12px;
+}
+
 .seg {
   display: inline-flex;
   align-items: stretch;
@@ -853,6 +919,14 @@ button {
   width: 8px;
   height: 8px;
   border-radius: 50%;
+}
+
+.leg-swatch.dashed {
+  width: 14px;
+  height: 0;
+  border-top: 2px dashed;
+  border-radius: 0;
+  background: transparent;
 }
 
 .leg-label {
@@ -1340,6 +1414,14 @@ td.num {
   .hbar-list {
     grid-template-columns: minmax(80px, 1fr) minmax(0, 1.3fr) auto;
     gap: 10px 8px;
+  }
+
+  .btn-more {
+    align-self: stretch;
+    width: 100%;
+    height: 36px;
+    font-size: 14px;
+    line-height: 20px;
   }
 
   .view-intro p,

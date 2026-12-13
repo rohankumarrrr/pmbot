@@ -42,7 +42,7 @@
       unit: "pmbot-paper",
       tab: "fleet",
       bot: "paper",
-      explain: "Practice. A simulated bot that trades pretend money.",
+      explain: "Practice. A fully simulated bot with a practice bankroll. No real money.",
     },
     {
       label: "Demo",
@@ -201,10 +201,7 @@
   };
 
   const goTo = (tab, bot) => {
-    if (bot) {
-      state.fleetBot = bot;
-      syncSeg("fleet-bot-seg", "bot", bot);
-    }
+    if (bot) state.fleetBot = bot;
     switchTab(tab);
   };
 
@@ -233,15 +230,17 @@
 
   const updateFleetPills = (pulse, snapshot) => {
     const services = Object.fromEntries(((pulse && pulse.services) || []).map((s) => [s.unit, s.active_state]));
+    const fleetNow = (snapshot && snapshot.fleet) || {};
     for (const bot of PRACTICE_BOTS) {
       const pill = $(`fpill-${bot.unit}`);
       if (!pill) continue;
       const svc = services[bot.unit];
       const running = svc === "active";
-      const words = running ? "" : SERVICE_WORDS[svc] || (svc ? svc : "unknown");
-      pill.querySelector(".dot").className = `dot ${running ? "dot-good" : svc === "failed" ? "dot-bad" : svc ? "dot-warn" : "dot-dim"}`;
+      const halted = running && bot.bot && (fleetNow[bot.bot] || {}).status === "halted";
+      const words = halted ? "halted" : running ? "" : SERVICE_WORDS[svc] || (svc ? svc : "unknown");
+      pill.querySelector(".dot").className = `dot ${halted ? "dot-bad" : running ? "dot-good" : svc === "failed" ? "dot-bad" : svc ? "dot-warn" : "dot-dim"}`;
       pill.querySelector(".fpill-text").textContent = words ? `${bot.label}: ${words}` : bot.label;
-      pill.dataset.explain = `${bot.explain} ${running ? "Running now." : `Service ${words}.`}`;
+      pill.dataset.explain = `${bot.explain} ${halted ? "Its program is running, but the bot has halted itself and isn't trading." : running ? "Running now." : `Service ${words}.`}`;
     }
 
     const real = $("fpill-real");

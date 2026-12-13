@@ -36,9 +36,8 @@
       "The safety filter cancels an order when the market looks about to move against it. We keep watching each cancelled order. If trades would have filled it anyway, we count what it would have lost.",
     missed:
       "The safety filter cancels an order when the market looks about to move against it. We keep watching each cancelled order. Right now the ones that would have filled would be up, so pulling them cost us this much.",
-    closing: "An offer to sell contracts we already own, to close out an earlier fill. It's not a new bet.",
-    moneyIn: "Price times contracts: what this order would spend if it filled. A closing offer spends nothing.",
-    pays: "Each contract pays $1 if its side wins, so this is contracts times $1. For a closing offer it's what the sale would bring in.",
+    moneyIn: "Price times contracts: what this order would spend if it filled. An offer to sell spends nothing.",
+    pays: "Each contract pays $1 if its side wins, so this is contracts times $1. It only pays once the order has filled. For an offer to sell, it's what the sale would bring in.",
     queue: "Contracts already waiting at our price when we placed the order. They fill before ours does.",
     pool: "The whole market's daily reward, shared by everyone whose orders qualify. Our share is a small part of it.",
     worthNow:
@@ -147,8 +146,8 @@
       return row;
     };
     sum.append(
-      line("Rewards from markets that will pay out", fmtUsd(e1.payable_subtotal_est_usd)),
-      line("Lost on orders that got filled", fmtSignedUsd(e1.real_fills_mtm_usd), toneCls(e1.real_fills_mtm_usd))
+      line("Rewards from markets that will pay", fmtUsd(e1.payable_subtotal_est_usd)),
+      line("Lost on filled orders", fmtSignedUsd(e1.real_fills_mtm_usd), toneCls(e1.real_fills_mtm_usd))
     );
 
     const allIn = el("p", "e1-hero-foot");
@@ -173,13 +172,13 @@
         badgeKind: "estimate",
       }),
       makeKpi(
-        "Markets that will pay out",
+        "Markets that will pay",
         `${fmtNum(e1.payable_markets_count || 0)} of ${fmtNum(e1.total_markets_count || 0)}`,
         `${fmtUsd(e1.payable_subtotal_est_usd)} of the rewards are in these`,
         { explain: WORDS.payout }
       ),
       makeKpi(
-        "Lost on orders that got filled",
+        "Lost on filled orders",
         fmtSignedUsd(e1.real_fills_mtm_usd),
         `${fmtNum(e1.real_fills_count || 0)} orders filled, ${fmtUsd(e1.real_fills_notional_usd)} put in`,
         { explain: WORDS.lost, tone: toneCls(e1.real_fills_mtm_usd) }
@@ -235,8 +234,8 @@
     const last = curve[curve.length - 1];
     renderLegend("leg-e1-main", [
       { label: "Rewards earned (estimate)", value: fmtUsd(last.accrued_est), color: palette.estimate },
-      { label: "Lost on filled orders", value: fmtSignedUsd(last.fill_mtm), color: palette.bad, tone: toneCls(last.fill_mtm) },
-      { label: "Net, every market (estimate)", value: fmtSignedUsd(last.net_est), color: palette.good, tone: toneCls(last.net_est) },
+      { label: "Lost on filled orders", value: fmtSignedUsd(last.fill_mtm), color: palette.bad, tone: toneCls(last.fill_mtm), dashed: true },
+      { label: "Net, all markets (estimate)", value: fmtSignedUsd(last.net_est), color: palette.good, tone: toneCls(last.net_est) },
     ]);
   };
 
@@ -389,7 +388,7 @@
     }
     host.append(list);
     if (cards.length > CARD_PREVIEW_COUNT) {
-      const more = el("button", "e1-more", expanded ? "Show fewer" : `Show all ${fmtNum(cards.length)} ${noun}`);
+      const more = el("button", "btn-quiet btn-more", expanded ? "Show fewer" : `Show all ${fmtNum(cards.length)} ${noun}`);
       more.type = "button";
       more.addEventListener("click", () => {
         if (expanded) expandedCardLists.delete(host.id);
@@ -400,14 +399,20 @@
     }
   };
 
-  const closingTag = () => {
-    const tag = badge("Closing offer", "neutral");
-    tag.dataset.explain = WORDS.closing;
+  const heldSide = (q) => (String(q.side || "").toLowerCase() === "yes" ? "No" : "Yes");
+
+  const salePrice = (q) => 1 - Number(q.price || 0);
+
+  const closingTag = (q) => {
+    const tag = badge(`Selling our ${heldSide(q)}`, "neutral");
+    tag.dataset.explain = `An offer to sell the ${heldSide(q)} contracts we already own, at ${fmtContractPrice(salePrice(q))} each, to close out an earlier fill. It's not a new bet. Kalshi lists it as a buy of ${heldSide(q) === "No" ? "Yes" : "No"} at ${fmtContractPrice(q.price)}, since a Yes and a No pair off into $1.`;
     tag.tabIndex = 0;
     return tag;
   };
 
-  const quotePays = (q) => (q.closing ? `${fmtUsd(Number(q.price || 0) * Number(q.contracts || 0))} if sold` : fmtUsd(q.contracts));
+  const quotePrice = (q) => fmtContractPrice(q.closing ? salePrice(q) : q.price);
+
+  const quotePays = (q) => (q.closing ? `${fmtUsd(salePrice(q) * Number(q.contracts || 0))} if sold` : fmtUsd(q.contracts));
 
   const renderQuotes = (e1) => {
     const quotes = e1.active_quotes || [];
@@ -427,7 +432,7 @@
       };
       totals.append(
         stat("Orders waiting", fmtNum(quotes.length)),
-        stat("Money in if all fill", fmtUsd(moneyIn), "The sum of price times contracts for every buy order waiting. Closing offers spend nothing, so they're left out."),
+        stat("Money in if filled", fmtUsd(moneyIn), "The sum of price times contracts for every buy order waiting. Nothing is spent until an order fills. Offers to sell spend nothing, so they're left out."),
         stat("Pays if all fill and win", fmtUsd(pays), "Each contract pays $1 if its side wins. This adds up the contracts on every buy order waiting.")
       );
     }
@@ -450,8 +455,8 @@
         ],
         quotes.map((q) => [
           { text: q.ticker, cls: "mono" },
-          q.closing ? closingTag() : sideBadge(q.side),
-          fmtContractPrice(q.price),
+          q.closing ? closingTag(q) : sideBadge(q.side),
+          quotePrice(q),
           fmtNum(q.contracts),
           fmtUsd(q.at_risk),
           quotePays(q),
@@ -467,8 +472,8 @@
       $("e1-quotes-cards"),
       quotes.map((q) => ({
         title: [el("span", "ticker", q.ticker)],
-        aside: q.closing ? closingTag() : sideBadge(q.side),
-        meta: [document.createTextNode(`${fmtContractPrice(q.price)} each, ${fmtNum(q.contracts)} contracts. Placed ${fmtTs(q.placed_ts)}`)],
+        aside: q.closing ? closingTag(q) : sideBadge(q.side),
+        meta: [document.createTextNode(`${quotePrice(q)} each, ${fmtNum(q.contracts)} contracts. Placed ${fmtTs(q.placed_ts)}`)],
         cells: [
           { label: "Money in if filled", text: fmtUsd(q.at_risk) },
           { label: "Pays if it wins", text: quotePays(q) },
@@ -520,7 +525,7 @@
           { label: "Contracts", num: true },
           { label: "Money in", num: true },
           { label: "Worth now", num: true, explain: WORDS.worthNow },
-          { label: "Gain or loss", num: true, explain: WORDS.result },
+          { label: "Profit/loss", num: true, explain: WORDS.result },
         ],
         fills.map((f) => [
           { text: fmtTs(f.fill_ts), cls: "e1-when" },

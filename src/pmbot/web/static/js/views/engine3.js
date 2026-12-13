@@ -139,7 +139,7 @@
     const top = el("div", "kpi-top");
     const name = el("span", "kpi-name");
     name.append(el("span", "kpi-label", "Practice profit"));
-    top.append(name, badge("Simulated", "sim"));
+    top.append(name, badge("Practice", "sim"));
     figure.append(
       top,
       el("div", `e3-hero-val ${toneCls(sh.pnl_usd)}`, fmtSignedUsd(sh.pnl_usd)),
@@ -493,13 +493,8 @@
     }
     renderLegend("leg-e3-pnl", [
       { label: "Bets we kept", value: `${fmtSignedUsd(sh.pnl_usd)} (${fmtPct(sh.roi_pct, true)})`, color: palette.good, tone: toneCls(sh.pnl_usd) },
-      { label: "Pulled bets, if we had left them", value: `${fmtSignedUsd(gh.pnl_usd)} (${fmtPct(gh.roi_pct, true)})`, color: palette.bad, tone: toneCls(gh.pnl_usd) },
+      { label: "Pulled bets, if we had left them", value: `${fmtSignedUsd(gh.pnl_usd)} (${fmtPct(gh.roi_pct, true)})`, color: palette.bad, tone: toneCls(gh.pnl_usd), dashed: true },
     ]);
-    const ghostSwatch = $("leg-e3-pnl").querySelectorAll(".leg-swatch")[1];
-    if (ghostSwatch) {
-      ghostSwatch.style.removeProperty("background");
-      ghostSwatch.classList.add("e3-swatch-dashed");
-    }
   };
 
   const sideWord = (side) => (side === "yes" ? "Yes" : side === "no" ? "No" : String(side || "--"));

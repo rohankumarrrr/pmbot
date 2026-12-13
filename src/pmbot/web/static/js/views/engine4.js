@@ -48,8 +48,6 @@
     kalshi: "Kalshi's best buy and sell prices for Yes, per $1 contract. 62¢ means the market gives Yes about a 62% chance.",
     mispricing: "How far Kalshi's price (the middle of its buy and sell prices) sat from our odds, in cents per $1 contract.",
     suggested: "Only for strong favorites, 85% or more by our odds: a waiting buy order a couple of cents below our odds. Blank means no bet.",
-    high: "The highest temperature the airport's official sensor has read so far today.",
-    forecast: "The highest temperature the National Weather Service forecast expects for the rest of today.",
   });
 
   const cityName = (icao) => CITY_BY_ICAO[icao] || icao;
@@ -92,7 +90,7 @@
     const settled = Number(bucket.settled || 0);
     const value = settled ? `${fmtNum(bucket.wins || 0)} of ${fmtNum(settled)}` : "None yet";
     const card = makeKpi(label, value, "", options);
-    const sub = el("div", "kpi-sub");
+    const sub = card.querySelector(".kpi-sub");
     if (!settled) {
       sub.textContent = "No settled markets in this group yet";
     } else {
@@ -101,7 +99,6 @@
         el("span", `e4-return ${toneCls(bucket.roi_pct)}`, fmtPct(bucket.roi_pct, true))
       );
     }
-    card.append(sub);
     return card;
   };
 
@@ -111,7 +108,7 @@
     host.append(
       accuracyTile("All suggested bets", acc.favorite_maker || {}, {
         explain: EXPLAIN.all,
-        badgeText: "Simulated",
+        badgeText: "Practice",
         badgeKind: "sim",
         hero: true,
       }),
@@ -252,8 +249,8 @@
         [
           { label: "Market" },
           { label: "City" },
-          { label: "High so far", num: true, explain: EXPLAIN.high },
-          { label: "Forecast high", num: true, explain: EXPLAIN.forecast },
+          { label: "High so far", num: true },
+          { label: "Forecast high", num: true },
           { label: "Status" },
           { label: "Our odds", num: true, explain: EXPLAIN.odds },
           { label: "Kalshi's price", num: true, explain: EXPLAIN.kalshi },

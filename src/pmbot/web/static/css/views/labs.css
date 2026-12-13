@@ -237,7 +237,7 @@
 }
 
 .labs-log-level.warn {
-  color: var(--warning);
+  color: var(--secondary);
 }
 
 .labs-log-level.error {

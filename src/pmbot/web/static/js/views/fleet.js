@@ -17,6 +17,7 @@
     fmtTs,
     toneCls,
     badge,
+    statusChip: plainStatusChip,
     explain,
     term,
     emptyState,
@@ -40,7 +41,6 @@
     name: "Old real-money bot",
     title: "Old real-money bot",
     meaning: () => "The bot that traded real money before this one. It no longer trades.",
-    tag: "Retired",
     retired: true,
   };
 
@@ -61,19 +61,16 @@
       name: "Twin",
       title: "Twin",
       meaning: () => "Practice. A copy of the old real-money bot at its size, with simulated fills.",
-      tag: "Practice · simulated",
     },
     demo: {
       name: "Demo exchange",
       title: "Demo exchange bot",
       meaning: () => "Practice. Trades on Kalshi's test exchange with fake money.",
-      tag: "Practice · fake money",
     },
     paper: {
       name: "Paper",
       title: "Paper bot",
-      meaning: (b) => `Practice. Fully simulated, starting from a pretend ${fmtUsd(b.initial_bankroll, 0)}.`,
-      tag: "Practice · simulated",
+      meaning: (b) => `Practice. Fully simulated, starting from a practice ${fmtUsd(b.initial_bankroll, 0)}.`,
     },
   };
 
@@ -223,13 +220,9 @@
         : meta.retired
           ? { word: "Retired", dot: "dot-dim" }
           : meta.real && bot.status === "running"
-            ? { word: "Trading", dot: "dot-good" }
+            ? { word: "Trading", dot: "dot-good dot-live" }
             : STATUS_WORDS[bot.status] || { word: humanize(bot.status), dot: "dot-dim" };
-    const chip = el("span", "fleet-state");
-    const dot = el("i", `dot ${info.dot}`);
-    if (meta.real && bot.status === "running") dot.classList.add("dot-live");
-    chip.append(dot, el("span", null, info.word));
-    return chip;
+    return plainStatusChip(info.word, info.dot);
   };
 
   const days = (hours) => (hours == null ? null : Number(hours) / 24);
@@ -310,21 +303,7 @@
 
     const badgeHost = $("fleet-selected-badges");
     badgeHost.textContent = "";
-    if (meta.retired) {
-      badgeHost.append(badge("Retired", "neutral"));
-    } else if (meta.real) {
-      badgeHost.append(
-        bot.status === "running"
-          ? badge("Trading", "good")
-          : bot.status === "halted"
-            ? badge("Halted", "bad")
-            : bot.status === "stale"
-              ? badge("Not updating", "warn")
-              : badge(STATUS_WORDS[bot.status]?.word || "Unknown", "neutral")
-      );
-    } else {
-      badgeHost.append(badge(meta.tag, "sim"));
-    }
+    badgeHost.append(meta.real || meta.retired ? statusChip(bot, meta) : badge("Practice", "sim"));
 
     const slot = $("fleet-callout");
     slot.textContent = "";
@@ -377,7 +356,7 @@
     const pace = bot.rewards_pace_est_day;
     const runDays = days(bot.uptime_hours);
 
-    const value = makeKpi("Value now", fmtUsd(bot.equity), " ", {
+    const value = makeKpi("Value now", fmtUsd(bot.equity), "", {
       explain: "Cash plus what the contracts it holds are worth at today's prices.",
     });
     startedLine(value.querySelector(".kpi-sub"), bot, metaFor(id, state.snapshot.fleet || {}));
@@ -389,11 +368,11 @@
         explain: "Contracts already bought, valued at today's prices. Each pays $1 if its side wins and $0 if not.",
       }),
       makeKpi(
-        "Waiting orders",
+        "Money in if filled",
         fmtUsd(bot.resting_at_risk),
-        `${fmtNum(bot.resting_quotes_count || 0)} to buy · ${fmtNum(bot.closing_offers_count || 0)} offers to sell`,
+        `${fmtNum(bot.resting_quotes_count || 0)} orders to buy · ${fmtNum(bot.closing_offers_count || 0)} offers to sell`,
         {
-          explain: "Orders on the board that haven't filled. The figure is the money they'd use if every buy filled. Offers to sell contracts we already hold use none.",
+          explain: "What the orders waiting on the board would spend if every buy filled: each order's price × its contracts. Nothing is spent until an order fills. Offers to sell contracts we already hold use none.",
         }
       ),
       makeKpi("Locked-in profit/loss", fmtSignedUsd(realized), "From bets that are finished", {
@@ -504,7 +483,7 @@
     const last = series[series.length - 1];
     renderLegend("leg-fleet-eq", [
       { label: "Value", value: fmtUsd(last.equity), color: palette.sky },
-      { label: "Cash", value: fmtUsd(last.cash), color: palette.orchid },
+      { label: "Cash", value: fmtUsd(last.cash), color: palette.orchid, dashed: true },
       { label: "Started with", value: fmtUsd(bot.initial_bankroll), color: palette.muted },
     ]);
   };
@@ -783,7 +762,7 @@
         { label: "Paid", num: true },
         { label: "Worth now", num: true, explain: "At today's market price. Where there's no reliable price, it's counted at what we paid." },
         { label: "Profit/loss", num: true },
-        { label: "Pays if right", num: true, explain: "Contracts × $1: what the position pays if its side wins." },
+        { label: "Pays if it wins", num: true, explain: "Contracts × $1: what the position pays if its side wins." },
       ],
       rows.map((p) => [
         marketCell(p.title, p.ticker),
@@ -825,12 +804,12 @@
         { label: "Contracts", num: true },
         { label: "Money in if filled", num: true, explain: "Price × contracts: what a buy uses if it fills. An offer to sell uses none." },
         {
-          label: "Pays or brings in",
+          label: "Pays if it wins",
           num: true,
           explain:
-            "A buy pays contracts × $1 if it fills and its side wins. An offer to sell is placed as a buy of the other side; a yes and a no pair off into $1, so it brings in $1 minus that price for each contract.",
+            "A buy pays contracts × $1 if it fills and its side wins. For an offer to sell, it's what the sale brings in: the offer is placed as a buy of the other side, and a yes and a no pair off into $1, so it brings in $1 minus that price for each contract.",
         },
-        { label: "Reward a day", num: true, explain: "Our expected share of the market's daily reward while this order waits. An estimate." },
+        { label: "Reward per day (estimate)", num: true, explain: "Our expected share of the market's daily reward while this order waits. An estimate." },
       ],
       rows.map((q) => {
         const contracts = Number(q.contracts || 0);
@@ -839,7 +818,7 @@
           const held = q.side === "yes" ? "no" : "yes";
           return [
             marketCell(q.title, q.ticker),
-            badge(`Sell our ${held}`, "sim"),
+            badge(`Sell our ${held}`, "neutral"),
             fmtCents(1 - price),
             fmtNum(contracts),
             fmtUsd(0),
@@ -1022,7 +1001,7 @@
   const renderRealKpis = (bot) => {
     const host = $("fleet-real-kpis");
     host.textContent = "";
-    const value = makeKpi("Value now", fmtUsd(bot.equity), " ", {
+    const value = makeKpi("Value now", fmtUsd(bot.equity), "", {
       explain: "Cash plus Kalshi's own value for the contracts it holds.",
     });
     startedLine(value.querySelector(".kpi-sub"), bot, BOTS.sbe_live);
@@ -1033,8 +1012,8 @@
       makeKpi("Cash", fmtUsd(bot.cash), "Not in any contract yet", {
         explain: "Money in the account that isn't in a contract. Waiting orders don't spend it until they fill.",
       }),
-      makeKpi("Waiting orders", fmtUsd(bot.resting_at_risk), `${plural(waiting, "order", "orders")} to buy${offers ? ` · ${plural(offers, "offer", "offers")} to sell` : ""}`, {
-        explain: "Orders on the board that haven't filled. The figure is the money they'd use if every buy filled.",
+      makeKpi("Money in if filled", fmtUsd(bot.resting_at_risk), `${plural(waiting, "order", "orders")} waiting to buy${offers ? ` · ${plural(offers, "offer", "offers")} to sell` : ""}`, {
+        explain: "What the orders waiting on the board would spend if every buy filled: each order's price × its contracts. Nothing is spent until an order fills.",
       }),
       makeKpi("Contracts held, worth now", fmtUsd(bot.open_value), "Kalshi's own value · not listed one by one", {
         explain: "Kalshi's own value for the contracts the account holds. The bot's records list fills but not when markets settle, so positions aren't listed one by one.",
@@ -1082,7 +1061,7 @@
     const last = series[series.length - 1];
     renderLegend("leg-fleet-real-eq", [
       { label: "Value", value: fmtUsd(last.equity), color: palette.good },
-      { label: "Cash", value: fmtUsd(last.cash), color: palette.sky },
+      { label: "Cash", value: fmtUsd(last.cash), color: palette.sky, dashed: true },
       { label: "Started with", value: fmtUsd(bot.initial_bankroll), color: palette.muted },
     ]);
   };
@@ -1219,10 +1198,10 @@
         { label: "Contracts", num: true },
         { label: "Money in if filled", num: true, explain: "Price × contracts: what a buy uses if it fills. An offer to sell uses none." },
         {
-          label: "Pays or brings in",
+          label: "Pays if it wins",
           num: true,
           explain:
-            "A buy pays contracts × $1 if it fills and its side wins. An offer to sell is placed as a buy of the other side; a yes and a no pair off into $1, so it brings in $1 minus that price for each contract.",
+            "A buy pays contracts × $1 if it fills and its side wins. For an offer to sell, it's what the sale brings in: the offer is placed as a buy of the other side, and a yes and a no pair off into $1, so it brings in $1 minus that price for each contract.",
         },
         { label: "Placed", num: true },
         { label: "Lapses", num: true, explain: "When the order lapses on Kalshi unless the bot renews it first." },
@@ -1236,7 +1215,7 @@
           return [
             marketCell(q.title, q.ticker),
             ENGINE_WORDS[q.engine] || humanize(q.engine),
-            badge(`Sell our ${held}`, "sim"),
+            badge(`Sell our ${held}`, "neutral"),
             fmtCents(1 - price),
             fmtNum(contracts),
             fmtUsd(0),

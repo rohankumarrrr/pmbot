@@ -38,7 +38,7 @@
 
   const LOG_LEVEL_WORDS = {
     info: "Info",
-    warn: "Warn",
+    warn: "Note",
     error: "Error",
   };
 

@@ -139,7 +139,7 @@
     host.append(
       makeKpi("Bundles we'd answer", fmtPct(e2.quoteable_pct), `${fmtNum(e2.dedup_quoted || 0)} of ${fmtNum(e2.dedup_evaluated || 0)} bundles we scored`, {
         explain: WORDS.answerRate,
-        badgeText: "Simulated",
+        badgeText: "Practice",
         badgeKind: "sim",
         hero: true,
       }),
@@ -364,7 +364,7 @@
     }
     host.append(list);
     if (cards.length > CARD_PREVIEW_COUNT) {
-      const more = el("button", "e2-more", expanded ? "Show fewer" : `Show all ${fmtNum(cards.length)} ${noun}`);
+      const more = el("button", "btn-quiet btn-more", expanded ? "Show fewer" : `Show all ${fmtNum(cards.length)} ${noun}`);
       more.type = "button";
       more.addEventListener("click", () => {
         if (expanded) expandedCardLists.delete(host.id);

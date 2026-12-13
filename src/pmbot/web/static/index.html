@@ -181,7 +181,7 @@
       <section class="view" id="view-orders">
         <div class="view-intro">
           <span class="view-intro-label">Orders</span>
-          <p>The orders each bot has waiting on Kalshi, and the bets it already holds: how much went in, and what it pays if it wins. Each contract pays $1 if its side wins. Only the accounts marked real money use your dollars, and only the first of those still trades; the rest are practice.</p>
+          <p>What each bot has waiting on Kalshi and what it already holds: how much went in, and what it pays if it wins. Each contract pays $1 if its side wins. Only the two real-money accounts use your dollars, and only the top one still trades. The rest are practice.</p>
         </div>
         <div id="ord-accounts" role="group" aria-label="Accounts"></div>
         <div class="ord-detail" id="ord-detail"></div>
@@ -189,11 +189,11 @@
 
       <section class="view" id="view-engine1">
         <div class="view-intro">
-          <div class="e1-intro-top">
+          <div class="view-intro-top">
             <span class="view-intro-label">Liquidity rewards</span>
-            <span class="badge badge-sim">Practice, pretend money</span>
+            <span class="badge badge-sim">Practice, no real money</span>
           </div>
-          <p>Kalshi pays traders to keep buy orders on the board. We earn a share of each market's daily reward while our orders wait, and we lose money when one fills and the price then moves against us. This is a practice run with a $500 pretend bankroll, so no real money is involved.</p>
+          <p>Kalshi pays traders to keep buy orders on the board. We earn a share of each market's daily reward while our orders wait, and we lose money when one fills and the price then moves against us. This is a practice run with a $500 practice bankroll, so no real money is involved.</p>
         </div>
 
         <div class="e1-lead">
@@ -277,7 +277,7 @@
 
       <section class="view" id="view-engine2">
         <div class="view-intro">
-          <div class="e2-intro-top">
+          <div class="view-intro-top">
             <span class="view-intro-label">Quote requests</span>
             <span class="badge badge-sim">Not trading yet</span>
           </div>
@@ -347,8 +347,11 @@
 
       <section class="view" id="view-engine3">
         <div class="view-intro">
-          <span class="view-intro-label">Crypto bets · Practice, no real money</span>
-          <p>Kalshi runs hourly markets on where Bitcoin, Ether and Solana will be. We estimate the real odds from how much the price is swinging, and bet when Kalshi's price looks wrong. Practice only: no real money.</p>
+          <div class="view-intro-top">
+            <span class="view-intro-label">Crypto bets</span>
+            <span class="badge badge-sim">Practice, no real money</span>
+          </div>
+          <p>Kalshi runs hourly markets on where Bitcoin, Ether and Solana will be. We estimate the real odds from how much the price is swinging, and bet when Kalshi's price looks wrong.</p>
         </div>
 
         <div class="toolbar-row e3-toolbar">
@@ -374,7 +377,7 @@
                 <h2>Practice profit over time</h2>
                 <div class="panel-sub">Running total as bets settle. The dashed line is what the bets our safety filter pulled would have made: below the solid line means the filter is cutting the worse bets.</div>
               </div>
-              <span class="badge badge-sim">Simulated</span>
+              <span class="badge badge-sim">Practice</span>
             </div>
             <div class="chart-legend" id="leg-e3-pnl"></div>
             <div class="tv-chart" id="chart-e3-pnl" style="height:340px"></div>
@@ -499,8 +502,11 @@
 
       <section class="view" id="view-engine4">
         <div class="view-intro">
-          <span class="view-intro-label">Weather bets · Practice, no real money</span>
-          <p>Kalshi has markets on each big city's high temperature for the day. We read live airport weather sensors and the forecast, and bet on outcomes that are already decided or nearly decided, like a day whose high has already passed the line. Practice only: no real money.</p>
+          <div class="view-intro-top">
+            <span class="view-intro-label">Weather bets</span>
+            <span class="badge badge-sim">Practice, no real money</span>
+          </div>
+          <p>Kalshi has markets on each big city's high temperature for the day. We read live airport weather sensors and the forecast, and bet on outcomes that are already decided or nearly decided, like a day whose high has already passed the line.</p>
         </div>
 
         <div class="section-head">
@@ -537,17 +543,19 @@
       <section class="view" id="view-fleet">
         <div class="view-intro">
           <span class="view-intro-label">Bots</span>
-          <p>The bots side by side. Only the real-money bot trades your money. The old real-money bot it replaced is retired, and the practice bots try the strategy with simulated or fake money so changes are tested before they touch yours.</p>
+          <p>The bots side by side. Only the real-money bot trades your money; the old one it replaced is retired. The practice bots run the same strategies with simulated orders or fake money, so changes are tested before they touch yours.</p>
         </div>
 
         <div class="fleet-picker" id="fleet-cards" role="group" aria-label="Choose a bot"></div>
 
         <div class="section-head">
           <div>
-            <h2 class="section-title" id="fleet-sel-title">Real-money bot</h2>
+            <div class="section-title-row">
+              <h2 class="section-title" id="fleet-sel-title">Real-money bot</h2>
+              <span class="fleet-head-badge" id="fleet-selected-badges"></span>
+            </div>
             <p class="section-sub" id="fleet-sel-sub"></p>
           </div>
-          <div class="fleet-head-badge" id="fleet-selected-badges"></div>
         </div>
 
         <div class="fleet-callout-slot" id="fleet-callout"></div>
@@ -731,10 +739,12 @@
 
         <div class="section-head">
           <div>
-            <h2 class="section-title">Real-time engine on the demo exchange</h2>
+            <div class="section-title-row">
+              <h2 class="section-title">Real-time engine on the demo exchange</h2>
+              <span class="badge badge-sim">Practice</span>
+            </div>
             <p class="section-sub">The newer, faster engine placing real orders on Kalshi's test exchange with fake money, to prove its order handling before it's trusted with yours.</p>
           </div>
-          <span class="badge badge-sim">Practice · fake money</span>
         </div>
 
         <div id="fleet-sbe-demo"></div>
@@ -811,7 +821,7 @@
           <div class="panel-head">
             <div>
               <h2>The bots' own log</h2>
-              <div class="panel-sub">The latest lines each practice bot wrote, newest at the bottom. Machine text, mostly useful when something breaks. Warn and Error are guessed from words like "cancel" or "fail", so treat them as a rough guide.</div>
+              <div class="panel-sub">The latest lines each practice bot wrote, newest at the bottom. Machine text, mostly useful when something breaks. Note and Error are guessed from words like "cancel" or "fail", so treat them as a rough guide: a cancelled order is routine.</div>
             </div>
             <div class="panel-actions">
               <div class="seg compact" id="labs-log-filter">

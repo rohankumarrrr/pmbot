@@ -2,10 +2,6 @@
   justify-content: space-between;
 }
 
-#view-engine3 .empty-state[hidden] {
-  display: none;
-}
-
 .e3-count {
   display: flex;
   flex-wrap: wrap;
@@ -113,13 +109,6 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
-}
-
-.e3-swatch-dashed {
-  width: 12px;
-  height: 2px;
-  border-radius: 1px;
-  background: repeating-linear-gradient(90deg, var(--error) 0 4px, transparent 4px 6px);
 }
 
 .e3-note {
@@ -395,8 +384,8 @@ td.e3-dim {
 .e3-card {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 12px 0;
+  gap: 6px;
+  padding: 14px 0;
   border-bottom: 1px solid var(--border);
 }
 

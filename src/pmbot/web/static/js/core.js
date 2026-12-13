@@ -83,7 +83,12 @@
     return `${pfx}${n.toFixed(1)}%`;
   };
 
-  const fmtCents = (p) => (p == null ? "--" : `${(Number(p) * 100).toFixed(1)}c`);
+  const fmtCents = (p) => {
+    if (p == null || Number.isNaN(Number(p))) return "--";
+    const cents = Number(p) * 100;
+    const whole = Math.round(cents);
+    return Math.abs(cents - whole) < 0.05 ? `${whole}¢` : `${cents.toFixed(1)}¢`;
+  };
 
   const fmtPrice = (v) => {
     if (v == null) return "--";
@@ -141,6 +146,12 @@
   });
 
   const badge = (text, kind = "neutral") => el("span", `badge badge-${BADGE_KINDS[kind] || "neutral"}`, text);
+
+  const statusChip = (word, dotCls = "dot-dim") => {
+    const chip = el("span", "status-chip");
+    chip.append(el("i", `dot ${dotCls}`), el("span", null, word));
+    return chip;
+  };
 
   const explain = (text, label) => {
     const dot = el("button", "explain-dot", "?");
@@ -297,9 +308,15 @@
     host.textContent = "";
     for (const item of items) {
       const wrap = el("span", "leg-item");
-      const sw = el("span", "leg-swatch");
-      sw.style.background = item.color;
-      wrap.append(sw, el("span", "leg-label", item.label), el("span", `leg-val ${item.tone || ""}`.trim(), item.value));
+      if (item.color) {
+        const sw = el("span", item.dashed ? "leg-swatch dashed" : "leg-swatch");
+        if (item.dashed) sw.style.borderTopColor = item.color;
+        else sw.style.background = item.color;
+        wrap.append(sw);
+      }
+      wrap.append(el("span", "leg-label", item.label));
+      if (item.explain) wrap.append(explain(item.explain, item.label));
+      wrap.append(el("span", `leg-val ${item.tone || ""}`.trim(), item.value));
       host.append(wrap);
     }
   };
@@ -314,7 +331,7 @@
     if (options.badgeText) top.append(badge(options.badgeText, options.badgeKind || "neutral"));
     const tone = options.tone === "up" || options.tone === "dn" ? options.tone : "";
     card.append(top, el("div", `kpi-val ${tone}`.trim(), value));
-    if (sub) card.append(el("div", "kpi-sub", sub));
+    if (sub != null) card.append(el("div", "kpi-sub", sub));
     return card;
   };
 
@@ -454,6 +471,7 @@
     fmtClock,
     toneCls,
     badge,
+    statusChip,
     explain,
     term,
     sectionHead,

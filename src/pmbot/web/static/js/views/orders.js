@@ -3,7 +3,7 @@
 
   const PM = window.PM;
   const ENGINE_WORDS = PM.engineWords;
-  const { state, $, el, fmtUsd, fmtSignedUsd, toneCls, badge, term, emptyState } = PM;
+  const { state, $, el, fmtUsd, fmtSignedUsd, toneCls, badge, statusChip, term, emptyState } = PM;
 
   const DAY = 86400;
   const FILLS_PREVIEW = 8;
@@ -12,10 +12,8 @@
 
   const TEXT = {
     side: "Which answer the order bets on. A Yes contract pays $1 if the answer turns out to be yes; a No contract pays $1 if it turns out no.",
-    price: "Each contract pays $1 if this side wins. We pay the price when the order fills.",
-    contracts: "How many contracts this order still wants to buy.",
     moneyIn: "What we'd pay if this order fills: the price × the contracts.",
-    paysIfWins: "Each contract pays $1 if its side wins, so this is the contracts × $1.",
+    paysIfWins: "Each contract pays $1 if its side wins, so this is the contracts × $1. It only pays once the order has filled.",
     profit: "What we'd gain if it fills and this side wins: $1 minus the price, for each contract, before any fee.",
     reward: "Kalshi pays traders for keeping orders on the board. This is the bot's own estimate of what this order earns per day while it waits. What Kalshi actually pays can differ.",
     sellSide: "We already hold these contracts. This order offers to sell them.",
@@ -28,7 +26,6 @@
     closes: "When the market stops trading. It pays out once the result is known.",
     queue: "When this order was placed, this many contracts at the same price were already waiting ahead of it. They get filled first.",
     pool: "What Kalshi pays per day to everyone keeping orders in this market, shared between them. This is the whole market's pool, not our share.",
-    strategy: "Which of the bot's strategies placed the order: liquidity rewards (getting paid to keep orders on the board) or weather (bets on a city's high temperature late in the day).",
     expires: "Each order lapses on its own at this time unless the bot renews it, so nothing is left on the board if the bot stops.",
     kalshiWorth: "Kalshi's own value for the contracts the account holds, read by the bot at each check. It's the figure the bot's safety stops use.",
   };
@@ -69,7 +66,6 @@
       name: "Twin",
       kind: "Practice",
       about: "a copy of the old real-money bot at its size",
-      badge: ["Practice", "sim"],
       fillsSub: "Simulated: orders that would have been filled at the old real-money bot's size.",
     },
     {
@@ -77,15 +73,13 @@
       name: "Demo exchange",
       kind: "Practice",
       about: "Kalshi's demo site, fake money",
-      badge: ["Demo exchange, fake money", "sim"],
       fillsSub: "Fills on Kalshi's demo exchange, with fake money.",
     },
     {
       id: "paper",
       name: "Paper",
       kind: "Practice",
-      about: "simulated orders, pretend money",
-      badge: ["Simulated", "sim"],
+      about: "simulated orders, no real money",
       fillsSub: "Simulated: orders that would have been filled.",
     },
   ];
@@ -94,9 +88,8 @@
     id: "shadow",
     name: "Shadow engine",
     kind: "Practice",
-    about: "pretend orders against live prices",
-    badge: ["Practice", "sim"],
-    fillsSub: "Simulated: pretend orders that live prices would have filled, marked at today's prices.",
+    about: "simulated orders against live prices",
+    fillsSub: "Simulated orders that live prices would have filled, marked at today's prices.",
   };
 
   const num = (v) => (v == null || Number.isNaN(Number(v)) ? null : Number(v));
@@ -313,11 +306,7 @@
   const ordersProfitIfWin = (a) => sumOf(a.orders, (q) => (q.contracts || 0) * (1 - (q.price || 0)));
   const positionsPaysIfRight = (a) => sumOf(a.positions || [], (p) => p.contracts);
 
-  const statusChip = (s) => {
-    const chip = el("span", "ord-state");
-    chip.append(el("i", `dot dot-${s.dot}`), el("span", null, s.word));
-    return chip;
-  };
+  const accountStatus = (a) => statusChip(a.status.word, `dot-${a.status.dot}${a.real && !a.retired && a.status.dot === "good" ? " dot-live" : ""}`);
 
   const fig = (value, words) => {
     const node = el("span", "ord-fig");
@@ -328,7 +317,7 @@
   const tileFigures = (a) => {
     const figs = el("span", "ord-acct-figs");
     const orders = el("span", "ord-acct-line");
-    orders.append(fig(fmtCount(a.ordersCount), a.ordersCount === 1 ? "order waiting" : "orders waiting"), fig(fmtUsd(a.moneyIn), "in if they fill"));
+    orders.append(fig(fmtCount(a.ordersCount), a.ordersCount === 1 ? "order waiting" : "orders waiting"), fig(fmtUsd(a.moneyIn), "in if filled"));
     const held = el("span", "ord-acct-line");
     if (a.retired) {
       const only = el("span", "ord-acct-line");
@@ -363,10 +352,7 @@
     tile.setAttribute("aria-pressed", selected ? "true" : "false");
     if (a.retired) tile.dataset.explain = `The bot that traded real money before this one. It's halted. ${OLD_BOT_NOTE}`;
     const head = el("span", "ord-acct-head");
-    head.append(el("span", "ord-acct-name", a.name));
-    if (a.lit) head.append(badge(a.halted ? "Live halted" : a.status.word, a.halted ? "bad" : a.status.dot === "good" ? "good" : a.status.dot === "warn" ? "warn" : "neutral"));
-    else if (a.retired) head.append(badge("Retired", "neutral"));
-    else head.append(statusChip(a.status));
+    head.append(el("span", "ord-acct-name", a.name), accountStatus(a));
     const kind = el("span", "ord-acct-kind", a.kind);
     if (a.about) kind.append(el("span", "ord-acct-about", ` · ${a.about}`));
     tile.append(head, kind);
@@ -426,9 +412,9 @@
     if (a.perOrderRewards === false) {
       return sumGroup("Orders waiting to fill", [
         stat("Orders waiting", fmtCount(a.ordersCount), a.closingCount ? `Plus ${counted(a.closingCount, "offer", "offers")} to sell` : null),
-        stat("Money in if they all fill", fmtUsd(a.moneyIn), null, { explain: "What these orders would cost if every one filled: each order's price × its contracts, added up. Offers to sell don't count, since they put no new money in." }),
-        stat("Pays if they all fill and win", fmtUsd(ordersPaysIfWin(a)), paysSub, { explain: "Each contract pays $1 if its side wins, so this is all the contracts in these orders × $1. It only happens if every order fills and every one wins." }),
-        stat("Profit if they all fill and win", fmtUsd(ordersProfitIfWin(a)), "Before any fee", { explain: "What every order would gain if it filled and its side won: $1 minus the price, for each contract, added up." }),
+        stat("Money in if filled", fmtUsd(a.moneyIn), null, { explain: "What these orders would cost if every one filled: each order's price × its contracts, added up. Nothing is spent until an order fills. Offers to sell don't count, since they put no new money in." }),
+        stat("Pays if all fill and win", fmtUsd(ordersPaysIfWin(a)), paysSub, { explain: "Each contract pays $1 if its side wins, so this is all the contracts in these orders × $1. It only happens if every order fills and every one wins." }),
+        stat("Profit if all fill and win", fmtUsd(ordersProfitIfWin(a)), "Before any fee", { explain: "What every order would gain if it filled and its side won: $1 minus the price, for each contract, added up." }),
       ]);
     }
     const rewardSub = a.rewardsFromList
@@ -441,8 +427,8 @@
       : "The shadow engine's estimate of what it has earned per day from Kalshi's liquidity rewards, averaged since it started. Practice only: nothing is paid.";
     return sumGroup("Orders waiting to fill", [
       stat("Orders waiting", fmtCount(a.ordersCount), a.closingCount ? `Plus ${counted(a.closingCount, "offer", "offers")} to sell` : null),
-      stat("Money in if they all fill", fmtUsd(a.moneyIn), null, { explain: "What these orders would cost if every one filled: each order's price × its contracts, added up. Offers to sell don't count, since they put no new money in." }),
-      stat("Pays if they all fill and win", fmtUsd(ordersPaysIfWin(a)), paysSub, { explain: "Each contract pays $1 if its side wins, so this is all the contracts in these orders × $1. It only happens if every order fills and every one wins." }),
+      stat("Money in if filled", fmtUsd(a.moneyIn), null, { explain: "What these orders would cost if every one filled: each order's price × its contracts, added up. Nothing is spent until an order fills. Offers to sell don't count, since they put no new money in." }),
+      stat("Pays if all fill and win", fmtUsd(ordersPaysIfWin(a)), paysSub, { explain: "Each contract pays $1 if its side wins, so this is all the contracts in these orders × $1. It only happens if every order fills and every one wins." }),
       stat("Rewards per day (estimate)", a.rewardsDay == null ? "Not known" : fmtUsd(a.rewardsDay), rewardSub, { explain: rewardExplain }),
     ]);
   };
@@ -458,9 +444,9 @@
     }
     if (a.shadow) {
       return sumGroup("Simulated fills", [
-        stat("Fills so far", fmtCount(a.fillsCount), "Pretend orders live prices would have filled"),
-        stat("Paid for them", fmtUsd(a.fillsPaid), null, { explain: "What the filled pretend orders would have cost: price × contracts." }),
-        stat("Up/down (estimate)", fmtSignedUsd(a.fillsUpDown), "Marked at today's prices", { tone: toneCls(a.fillsUpDown), explain: "What those contracts are worth at today's market prices minus what they cost. An estimate; practice only." }),
+        stat("Fills so far", fmtCount(a.fillsCount), "Simulated orders live prices would have filled"),
+        stat("Paid for them", fmtUsd(a.fillsPaid), null, { explain: "What the filled simulated orders would have cost: price × contracts." }),
+        stat("Profit/loss (estimate)", fmtSignedUsd(a.fillsUpDown), "Marked at today's prices", { tone: toneCls(a.fillsUpDown), explain: "What those contracts are worth at today's market prices minus what they cost. An estimate; practice only." }),
       ]);
     }
     const listed = (a.positions || []).length;
@@ -471,23 +457,20 @@
       stat("Positions held", fmtCount(a.positionsCount), null),
       stat("Paid", fmtUsd(a.paid), null, { explain: TEXT.paid }),
       stat("Worth now", fmtUsd(a.worth), a.upDown == null ? null : `${fmtSignedUsd(a.upDown)} since bought`, { explain: TEXT.worth, subTone: toneCls(a.upDown) }),
-      stat("Pays if right", paysValue, paysSub, { explain: "Each contract pays $1 if its side wins, so this is all the contracts held × $1." }),
+      stat("Pays if all win", paysValue, paysSub, { explain: "Each contract pays $1 if its side wins, so this is all the contracts held × $1." }),
     ]);
   };
 
   const detailHead = (a) => {
     const head = el("div", "section-head ord-detail-head");
     const words = el("div");
-    const title = el("div", "ord-detail-title");
-    title.append(el("h2", "section-title", a.lit ? "Real money account" : a.name));
-    if (a.lit) title.append(badge(a.halted ? "Live halted" : a.status.word, a.halted ? "bad" : a.status.dot === "good" ? "good" : a.status.dot === "warn" ? "warn" : "neutral"));
-    else if (a.retired) title.append(badge("Retired", "neutral"));
-    else title.append(badge(a.badge[0], a.badge[1]));
+    const title = el("div", "section-title-row");
+    title.append(el("h2", "section-title", a.lit ? "Real money account" : a.name), a.real ? accountStatus(a) : badge("Practice", "sim"));
     words.append(title);
     const writtenDown = a.source === WRITTEN_DOWN ? " These are the last figures written down, not a live read of the account." : "";
     const started = a.startedWith != null && a.startedTs ? ` Started with ${fmtUsd(a.startedWith)} on ${calendarDay(a.startedTs)}.` : "";
     const sub = a.shadow
-      ? "Practice. The liquidity-rewards strategy run with pretend orders against Kalshi's live prices. No money is used, and its figures are estimates."
+      ? "Practice. The liquidity-rewards strategy run with simulated orders against Kalshi's live prices. No money is used, and its figures are estimates."
       : a.retired
         ? `The bot that traded real money before this one. It's halted and no longer trading. Worth ${fmtUsd(a.equity)} now, of which ${fmtUsd(a.cash)} is cash. ${OLD_BOT_NOTE}${writtenDown}`
         : a.real
@@ -569,12 +552,13 @@
   const MARKET_COL = { label: "Market", market: true };
 
   const metaParts = (...parts) => {
-    const out = [];
-    for (const part of parts.filter(Boolean)) {
-      if (out.length) out.push(el("span", "ord-meta-sep", "·"));
-      out.push(part instanceof Node ? part : el("span", null, part));
-    }
-    return out;
+    const kept = parts.filter(Boolean);
+    return kept.map((part, i) => {
+      const node = el("span", "ord-meta-part");
+      node.append(part instanceof Node ? part : document.createTextNode(part));
+      if (i < kept.length - 1) node.append(el("span", "ord-meta-sep", "·"));
+      return node;
+    });
   };
 
   const lapsesWords = (q) => (q.expires ? `lapses ${until(q.expires).replace(/^In /, "in ").replace(/^Closed /, "")}` : null);
@@ -590,8 +574,9 @@
     );
 
   const closingMeta = (q) => {
-    const parts = metaParts(el("span", null, "Selling our"), sidePill(otherSide(q.side)), `${fmtEach(1 - (q.price || 0))} each`, counted(q.contracts, "contract", "contracts"), `placed ${ago(q.placed)}`);
-    parts.splice(1, 1);
+    const selling = el("span", "ord-meta-lead");
+    selling.append(document.createTextNode("Selling our"), sidePill(otherSide(q.side)));
+    const parts = metaParts(selling, `${fmtEach(1 - (q.price || 0))} each`, counted(q.contracts, "contract", "contracts"), `placed ${ago(q.placed)}`);
     parts.push(el("span", "ord-meta-note", `Kalshi order: buy ${sideWord(q.side)} at ${fmtEach(q.price)}`));
     return parts;
   };
@@ -605,7 +590,7 @@
     return parts;
   };
 
-  const strategyCol = { label: "Strategy", fold: true, explain: TEXT.strategy, cell: (q) => ({ text: ENGINE_WORDS[q.engine] || q.engine || "--" }) };
+  const strategyCol = { label: "Strategy", fold: true, cell: (q) => ({ text: ENGINE_WORDS[q.engine] || q.engine || "--" }) };
 
   const expiresCol = { label: "Lapses", fold: true, num: true, explain: TEXT.expires, cell: (q) => ({ text: q.expires ? until(q.expires).replace(/^In /, "in ") : "--" }) };
 
@@ -614,15 +599,15 @@
       MARKET_COL,
       ...(a.perOrderRewards === false ? [strategyCol] : []),
       { label: "Side", fold: true, explain: TEXT.side, cell: (q) => sidePill(q.side) },
-      { label: "Price", fold: true, num: true, explain: TEXT.price, cell: (q) => ({ text: `${fmtEach(q.price)} each` }) },
-      { label: "Contracts", fold: true, num: true, explain: TEXT.contracts, cell: (q) => ({ text: fmtCount(q.contracts) }) },
+      { label: "Price", fold: true, num: true, cell: (q) => ({ text: `${fmtEach(q.price)} each` }) },
+      { label: "Contracts", fold: true, num: true, cell: (q) => ({ text: fmtCount(q.contracts) }) },
       { label: "Money in if filled", num: true, explain: TEXT.moneyIn, cell: (q) => ({ text: fmtUsd(q.atRisk) }) },
-      { label: "Pays if it fills and wins", num: true, explain: TEXT.paysIfWins, cell: (q) => ({ text: fmtUsd(q.contracts) }) },
-      { label: "Profit if right", num: true, explain: TEXT.profit, cell: (q) => ({ text: fmtUsd((q.contracts || 0) * (1 - (q.price || 0))) }) },
+      { label: "Pays if it wins", num: true, explain: TEXT.paysIfWins, cell: (q) => ({ text: fmtUsd(q.contracts) }) },
+      { label: "Profit if it wins", num: true, explain: TEXT.profit, cell: (q) => ({ text: fmtUsd((q.contracts || 0) * (1 - (q.price || 0))) }) },
     ];
     if (a.shadow) {
       cols.push(
-        { label: "Contracts ahead of ours in line", num: true, explain: TEXT.queue, cell: (q) => ({ text: fmtCount(q.queue) }) },
+        { label: "Ahead of us in line", num: true, explain: TEXT.queue, cell: (q) => ({ text: fmtCount(q.queue) }) },
         { label: "Market's reward pool per day", num: true, explain: TEXT.pool, cell: (q) => ({ text: q.pool == null ? "Not known" : fmtUsd(q.pool) }) },
       );
     } else if (a.perOrderRewards) {
@@ -668,8 +653,8 @@
       explain: TEXT.worth,
       cell: (p) => (p.priced ? { text: fmtUsd(p.value) } : { text: "No price right now", tone: "ord-quiet", sub: `Counted at ${fmtUsd(p.cost)} paid` }),
     },
-    { label: "Up/down", num: true, explain: TEXT.upDown, cell: (p) => (p.priced ? { text: fmtSignedUsd(p.pnl), tone: toneCls(p.pnl) } : { text: "--", tone: "ord-quiet" }) },
-    { label: "Pays if right", num: true, explain: TEXT.paysIfRight, cell: (p) => ({ text: fmtUsd(p.contracts) }) },
+    { label: "Profit/loss", num: true, explain: TEXT.upDown, cell: (p) => (p.priced ? { text: fmtSignedUsd(p.pnl), tone: toneCls(p.pnl) } : { text: "--", tone: "ord-quiet" }) },
+    { label: "Pays if it wins", num: true, explain: TEXT.paysIfRight, cell: (p) => ({ text: fmtUsd(p.contracts) }) },
     { label: "Market closes", fold: true, num: true, explain: TEXT.closes, cell: (p) => ({ text: until(p.closes), sub: p.closes ? calendarDay(p.closes) : null }) },
   ];
 
@@ -706,18 +691,18 @@
         ],
       );
     }
-    if (a.halted) return calm("No orders waiting. This practice bot is paused.", [a.haltedReason ? `Reason given: ${a.haltedReason}` : null]);
+    if (a.halted) return calm("No orders waiting. This practice bot is halted.", [a.haltedReason ? `Reason given: ${a.haltedReason}` : null]);
     return emptyState("No orders waiting right now.");
   };
 
   const ordersPanel = (a) => {
     const panel = el("article", "panel ord-panel");
     const sub = a.shadow
-      ? "Pretend bids the shadow engine keeps against Kalshi's live order book. No money is used."
+      ? "Practice bids the shadow engine keeps against Kalshi's live order book. No money is used."
       : a.real
         ? "Bids on Kalshi's board with real dollars. Nothing is spent until someone sells to us; then we own the contracts."
         : "Practice bids. Nothing is spent until an order fills; then the bot owns the contracts.";
-    panel.append(panelHead("Orders waiting to fill", sub, showing(a.orders.length, a.ordersCount, "order")));
+    panel.append(panelHead("Orders waiting on the board", sub, showing(a.orders.length, a.ordersCount, "order")));
     if (a.pastExpiry) {
       panel.append(
         el("p", "ord-quiet-note", `${counted(a.pastExpiry, "order record is", "order records are")} left out: still marked waiting in the bot's records, but past the time Kalshi lapses them.`),
@@ -771,7 +756,7 @@
       return panel;
     }
     if (a.shadow) {
-      panel.append(panelHead("Positions held", "The shadow engine doesn't keep a list of positions. It tracks its pretend fills instead: their totals are at the top, and the latest are below."));
+      panel.append(panelHead("Positions held", "The shadow engine doesn't keep a list of positions. It tracks its simulated fills instead: their totals are at the top, and the latest are below."));
       return panel;
     }
     const listed = a.positions.length;
@@ -803,7 +788,7 @@
         calm(`${counted(a.positionsCount, "position", "positions")} held.`, lines, [
           ["Paid", fmtUsd(a.paid)],
           ["Worth now", fmtUsd(a.worth)],
-          ["Up/down", fmtSignedUsd(a.upDown), toneCls(a.upDown)],
+          ["Profit/loss", fmtSignedUsd(a.upDown), toneCls(a.upDown)],
         ]),
       );
       return panel;
@@ -843,7 +828,7 @@
     for (const f of shown) list.append(fillRow(f));
     panel.append(list);
     if (a.fills.length > FILLS_PREVIEW) {
-      const more = el("button", "ord-more", ui.allFills ? "Show fewer" : `Show all ${fmtCount(a.fills.length)}`);
+      const more = el("button", "btn-quiet btn-more", ui.allFills ? "Show fewer" : `Show all ${fmtCount(a.fills.length)}`);
       more.type = "button";
       more.dataset.action = "fills-toggle";
       panel.append(more);
