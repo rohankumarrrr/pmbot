@@ -82,8 +82,8 @@ class LiveSBEConfig:
     key_dir: str = DEFAULT_LIVE_KEY_DIR
     bankroll_usd: float = 500.0
     capital_fraction: float = 0.70
-    max_quote_usd: float = 25.0
-    min_free_cash_usd: float = 50.0
+    max_quote_usd: float | None = None
+    min_free_cash_usd: float | None = None
     # Hard Gate 2 risk limits
     max_drawdown: float = 0.20
     daily_loss_limit: float = 0.08
@@ -101,7 +101,7 @@ class LiveSBEConfig:
     max_closing_offers: int = 6
     weather_max_quotes: int = 6
     crypto_max_quotes: int = 4
-    contracts_per_side: int = 25
+    contracts_per_side: int = 50
     min_contracts: int = 2
     # Engine 1 strictly NO-only / high-hurdle YES + quietness
     prefer_no_side: bool = True
@@ -152,6 +152,13 @@ class LiveSBEConfig:
         "KXHIGHTDC",
         "KXHIGHTHOU",
     )
+
+    def __post_init__(self) -> None:
+        if self.max_quote_usd is None or self.max_quote_usd <= 0.0:
+            # Cap single-quote exposure at 6% of bankroll (<= $25), staying safely below the 8% daily-loss halt.
+            self.max_quote_usd = min(25.0, max(5.0, round(self.bankroll_usd * 0.06, 2)))
+        if self.min_free_cash_usd is None or self.min_free_cash_usd < 0.0:
+            self.min_free_cash_usd = max(25.0, round(self.bankroll_usd * 0.20, 2))
 
 
 class LiveRiskGuard:

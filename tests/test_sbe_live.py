@@ -282,3 +282,157 @@ def test_reconcile_uses_exchange_portfolio_value_mtm_across_restart_and_crash(tm
             await live.aclose()
 
     asyncio.run(scenario())
+
+
+def test_live_config_250_scaling_and_prod_lip_program_selection(tmp_path):
+    """Verify $250 proportional caps and real active LIP program selection on PROD."""
+    import time
+
+    cfg_250 = LiveSBEConfig(env="demo", db_path=str(tmp_path / "s250.sqlite"), bankroll_usd=250.0)
+    assert cfg_250.max_quote_usd == pytest.approx(15.0)
+    assert cfg_250.min_free_cash_usd == pytest.approx(50.0)
+
+    cfg_500 = LiveSBEConfig(env="demo", db_path=str(tmp_path / "s500.sqlite"), bankroll_usd=500.0)
+    assert cfg_500.max_quote_usd == pytest.approx(25.0)
+    assert cfg_500.min_free_cash_usd == pytest.approx(100.0)
+
+    now = time.time()
+    import datetime as dt
+
+    start_iso = dt.datetime.fromtimestamp(now - 2 * 86400, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    end_iso = dt.datetime.fromtimestamp(now + 10 * 86400, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    close_iso = dt.datetime.fromtimestamp(now + 20 * 86400, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    pem = _pem()
+
+    class StubProdClient(KalshiClient):
+        def get(self, path: str, **params):
+            if path == "/incentive_programs":
+                return {
+                    "incentive_programs": [
+                        {
+                            "id": "p-good",
+                            "market_ticker": "KXGOOD-26DEC-A",
+                            "series_ticker": "KXGOOD",
+                            "incentive_type": "liquidity",
+                            "period_reward": 5000000,  # $500 -> ~$26/day reward pool
+                            "target_size_fp": "100",
+                            "discount_factor_bps": 9000,
+                            "start_date": start_iso,
+                            "end_date": end_iso,
+                        },
+                        {
+                            "id": "p-sports",
+                            "market_ticker": "KXSPORT-26DEC-A",
+                            "series_ticker": "KXSPORT",
+                            "incentive_type": "liquidity",
+                            "period_reward": 500000,
+                            "target_size_fp": "100",
+                            "discount_factor_bps": 9000,
+                            "start_date": start_iso,
+                            "end_date": end_iso,
+                        },
+                    ]
+                }
+            if path == "/markets":
+                return {
+                    "markets": [
+                        {
+                            "ticker": "KXGOOD-26DEC-A",
+                            "event_ticker": "KXGOOD-26DEC",
+                            "status": "active",
+                            "exchange_index": 0,
+                            "yes_bid_dollars": "0.20",
+                            "yes_ask_dollars": "0.24",
+                            "yes_bid_size_fp": "50",
+                            "yes_ask_size_fp": "50",
+                            "last_price_dollars": "0.22",
+                            "previous_price_dollars": "0.22",
+                            "volume_fp": "200",
+                            "volume_24h_fp": "50",
+                            "open_interest_fp": "100",
+                            "open_time": start_iso,
+                            "close_time": close_iso,
+                            "expected_expiration_time": close_iso,
+                        },
+                        {
+                            "ticker": "KXSPORT-26DEC-A",
+                            "event_ticker": "KXSPORT-26DEC",
+                            "status": "active",
+                            "exchange_index": 0,
+                            "yes_bid_dollars": "0.40",
+                            "yes_ask_dollars": "0.44",
+                            "yes_bid_size_fp": "50",
+                            "yes_ask_size_fp": "50",
+                            "last_price_dollars": "0.42",
+                            "previous_price_dollars": "0.42",
+                            "volume_fp": "200",
+                            "volume_24h_fp": "50",
+                            "open_interest_fp": "100",
+                            "open_time": start_iso,
+                            "close_time": close_iso,
+                            "expected_expiration_time": close_iso,
+                        },
+                    ]
+                }
+            return {}
+
+        def request(self, method: str, path: str, **kwargs):
+            if path == "/markets/orderbooks":
+                return {
+                    "orderbooks": [
+                        {
+                            "ticker": "KXGOOD-26DEC-A",
+                            "orderbook_fp": {
+                                "yes_dollars": [["0.20", "150.0"]],
+                                "no_dollars": [["0.76", "150.0"]],
+                            },
+                        },
+                        {
+                            "ticker": "KXSPORT-26DEC-A",
+                            "orderbook_fp": {
+                                "yes_dollars": [["0.40", "150.0"]],
+                                "no_dollars": [["0.56", "150.0"]],
+                            },
+                        },
+                    ]
+                }
+            return {}
+
+        def series_list(self):
+            return [
+                {"ticker": "KXGOOD", "category": "Economics", "fee_type": "quadratic", "fee_multiplier": 1.0},
+                {"ticker": "KXSPORT", "category": "Sports", "fee_type": "quadratic", "fee_multiplier": 1.0},
+            ]
+
+    async def scenario() -> None:
+        sc = StubProdClient(PROD, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(PROD, key_id="k", private_key_pem=pem)
+        cfg = LiveSBEConfig(
+            env="prod",
+            confirm_live=True,
+            db_path=str(tmp_path / "prod_lip.sqlite"),
+            bankroll_usd=250.0,
+        )
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            inner = live.build_execution_runner()
+            assert inner._allow_prod is True
+            programs, cands = inner._select_prod_lip_candidates_sync()
+            assert "KXGOOD-26DEC-A" in programs
+            # Sports excluded; cheap YES (< 0.35) rejected by Bartlett-O'Hara optimism tax; NO passes!
+            assert len(cands) == 1
+            ticker, side, price, qty, score, queue_ahead = cands[0]
+            assert ticker == "KXGOOD-26DEC-A"
+            assert side == "no"
+            assert price == pytest.approx(0.76)
+            assert qty * price <= 15.0 + 1e-6
+            assert queue_ahead >= 0.0
+
+            # Pre-entry quietness blocks ticker if traded within min_entry_quiet_s
+            inner._last_trade_ts["KXGOOD-26DEC-A"] = now - 30.0
+            _, cands_busy = inner._select_prod_lip_candidates_sync()
+            assert cands_busy == []
+        finally:
+            await live.aclose()
+
+    asyncio.run(scenario())

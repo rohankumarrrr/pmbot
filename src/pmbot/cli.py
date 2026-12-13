@@ -205,6 +205,7 @@ def cmd_sbe_live(args, cfg) -> None:
         db_path=args.db,
         key_dir=args.key_dir,
         bankroll_usd=args.bankroll,
+        max_quote_usd=args.max_quote if args.max_quote > 0 else None,
         enable_lip=not args.no_lip,
         enable_crypto=not args.no_crypto,
         enable_weather=not args.no_weather,
@@ -335,6 +336,7 @@ def main() -> None:
     sl.add_argument("--db", default="data/sbe_live.sqlite")
     sl.add_argument("--key-dir", default="~/.config/pmbot/demo")
     sl.add_argument("--bankroll", type=float, default=500.0)
+    sl.add_argument("--max-quote", type=float, default=0.0, help="per-quote USD cap (0 = auto 6%% of bankroll, max $25)")
     sl.add_argument("--no-lip", action="store_true")
     sl.add_argument("--no-crypto", action="store_true")
     sl.add_argument("--no-weather", action="store_true")

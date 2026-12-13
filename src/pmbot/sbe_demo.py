@@ -38,7 +38,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
-from . import lp
+from . import catalog, lp
+from .config import Config
 from .engines import crypto_pricer, rfq_pricer, weather_anchor
 from .kalshi import sbe
 from .kalshi.async_exec import (
@@ -154,6 +155,14 @@ class DemoGateConfig:
     max_volume_24h: float = 2000.0
     max_day_move: float = 0.08
     min_entry_quiet_s: float = 300.0
+    # Engine 1 production LIP program filters (used when allow_prod=True)
+    lp_min_expected_payout: float = 1.5
+    lp_min_yield_day: float = 0.005
+    lp_min_hours_to_close: float = 48.0
+    lp_min_hours_left_in_program: float = 6.0
+    lp_max_markets_per_family: int = 2
+    lp_exclude_categories: tuple[str, ...] = ("Sports", "Crypto", "Mentions")
+    lp_yes_min_price: float = 0.35
     # Engine 3 replay-validated gates
     crypto_assets: tuple[str, ...] = ("BTC",)
     crypto_min_rvol: float = 0.80
@@ -719,7 +728,12 @@ class SBEDemoGateRunner:
 
         self.store = store or DemoGateStore(cfg.db_path)
         self.books = BookManager()
-        self.shield = ToxicFlowShield(cfg.shield, in_book=True)
+        self._prod_lp_cfg = self._build_prod_lp_cfg()
+        self.shield = ToxicFlowShield(
+            cfg.shield,
+            self._prod_lp_cfg if self._allow_prod else None,
+            in_book=True,
+        )
         self.cf_buffers: dict[str, crypto_pricer.TickBuffer] = {
             idx: crypto_pricer.TickBuffer(idx)  # type: ignore[arg-type]
             for idx in ("BRTI", "ETHUSD_RTI", "SOLUSD_RTI")
@@ -853,6 +867,7 @@ class SBEDemoGateRunner:
         spot_at_place: float = 0.0,
         delta_cancel_usd: float = math.inf,
         adverse_sign: int = 1,
+        initial_queue_ahead: float = 0.0,
     ) -> _LiveOrder | None:
         if not closing and self.risk_guard is not None and self.risk_guard.halted_reason:
             return None
@@ -930,7 +945,7 @@ class SBEDemoGateRunner:
                     side=side,
                     price=price,
                     contracts=contracts,
-                    initial_queue_ahead=0.0,
+                    initial_queue_ahead=float(initial_queue_ahead),
                     placed_ts=now_ts,
                     closing=closing,
                 )
@@ -1063,6 +1078,139 @@ class SBEDemoGateRunner:
         candidates.sort(key=lambda x: -x[4])
         return candidates
 
+    def _build_prod_lp_cfg(self) -> Any:
+        return Config(
+            {
+                "enabled": True,
+                "capital_fraction": 1.0,
+                "contracts_per_side": self.cfg.contracts_per_side,
+                "min_contracts": self.cfg.min_contracts,
+                "max_at_risk_per_quote": self.cfg.max_quote_usd,
+                "max_quotes": self.cfg.max_lp_quotes,
+                "min_yield_day": self.cfg.lp_min_yield_day,
+                "fill_prob_day": 0.18,
+                "fill_return": [[0.15, -0.45], [0.50, -0.35], [0.85, -0.25], [1.01, 0.02]],
+                "min_expected_payout": self.cfg.lp_min_expected_payout,
+                "enter_after_cycles": 1,
+                "offer_out_positions": True,
+                "skip_held_markets": self.cfg.skip_held_markets,
+                "keep_committed_while_accrued": True,
+                "stay_until_payout": True,
+                "exclude_categories": list(self.cfg.lp_exclude_categories),
+                "exclude_families": [],
+                "min_bid_price": self.cfg.min_bid_price,
+                "max_markets_per_family": self.cfg.lp_max_markets_per_family,
+                "family_prefix_len": self.cfg.shield.family_prefix_len,
+                "exchange_indexes": [0],
+                "min_hours_to_close": self.cfg.lp_min_hours_to_close,
+                "min_hours_left_in_program": self.cfg.lp_min_hours_left_in_program,
+                "max_day_move": self.cfg.max_day_move,
+                "max_volume_24h": self.cfg.max_volume_24h,
+                "requote_ticks": 1,
+            }
+        )
+
+    def _select_prod_lip_candidates_sync(
+        self,
+    ) -> tuple[dict[str, lp.Program], list[tuple[str, str, float, float, float, float]]]:
+        """Select active Kalshi PROD LIP programs meeting the $1 payout floor + NO optimism-tax hurdle."""
+        programs = lp.load_programs(self.client)
+        if not programs:
+            return {}, []
+        series = {s["ticker"]: s for s in self.client.series_list()}
+        quotes: dict[str, catalog.Quote] = {}
+        tickers_by_reward = sorted(programs.keys(), key=lambda t: -programs[t].reward_day)[:2000]
+        for i in range(0, len(tickers_by_reward), 200):
+            chunk = tickers_by_reward[i : i + 200]
+            data = self.client.get("/markets", tickers=",".join(chunk), limit=len(chunk))
+            for m in data.get("markets") or []:
+                t = m.get("ticker", "")
+                if t not in programs or m.get("status") not in ("active", "open"):
+                    continue
+                ev_t = m.get("event_ticker") or ""
+                st = programs[t].series_ticker or ev_t.split("-", 1)[0]
+                s_info = series.get(st) or {}
+                ranges = [
+                    (dollars(r.get("start")), dollars(r.get("end")), dollars(r.get("step")))
+                    for r in (m.get("price_ranges") or [])
+                ]
+                quotes[t] = catalog.Quote(
+                    ticker=t,
+                    event_ticker=ev_t,
+                    series_ticker=st,
+                    category=s_info.get("category") or "",
+                    fee_type=s_info.get("fee_type") or "quadratic",
+                    fee_multiplier=float(s_info.get("fee_multiplier") or 1.0),
+                    title=m.get("title") or "",
+                    yes_sub_title=m.get("yes_sub_title") or "",
+                    mutually_exclusive=False,
+                    n_event_markets=1,
+                    yes_bid=dollars(m.get("yes_bid_dollars")),
+                    yes_ask=dollars(m.get("yes_ask_dollars")),
+                    yes_bid_size=count(m.get("yes_bid_size_fp")),
+                    yes_ask_size=count(m.get("yes_ask_size_fp")),
+                    last_price=dollars(m.get("last_price_dollars")),
+                    volume=count(m.get("volume_fp")),
+                    volume_24h=count(m.get("volume_24h_fp")),
+                    open_interest=count(m.get("open_interest_fp")),
+                    open_ts=catalog.ts(m.get("open_time")),
+                    close_ts=catalog.ts(m.get("close_time")),
+                    expected_expiration_ts=catalog.ts(m.get("expected_expiration_time")),
+                    can_close_early=bool(m.get("can_close_early")),
+                    rules="",
+                    price_ranges=ranges,
+                    previous_price=catalog.day_ago_price(m),
+                    exchange_index=int(m.get("exchange_index") or 0),
+                )
+        now_ts = time.time()
+        lp_cfg = self._prod_lp_cfg
+        eligible = [
+            t
+            for t, p in programs.items()
+            if t in quotes and not lp.market_reasons(p, quotes[t], lp_cfg, now_ts)
+        ]
+        if not eligible:
+            return programs, []
+        books = lp.fetch_books(self.client, sorted(eligible))
+        held_map: dict[tuple[str, str], float] = {}
+        for t, qty in self.net_positions.items():
+            if qty >= 0.5:
+                held_map[(t, "yes")] = qty
+            elif qty <= -0.5:
+                held_map[(t, "no")] = abs(qty)
+        ranked = lp.rank(
+            programs,
+            quotes,
+            books,
+            lp_cfg,
+            self.cfg.bankroll_usd,
+            now_ts,
+            held=held_map,
+        )
+        out: list[tuple[str, str, float, float, float, float]] = []
+        for sq in ranked:
+            if sq.closing:
+                continue
+            last_tr = self._last_trade_ts.get(sq.ticker)
+            if last_tr is not None and (now_ts - last_tr) < self.cfg.min_entry_quiet_s:
+                continue
+            net_y = sq.net_yield_day(lp_cfg)
+            if sq.side == "yes" and self.cfg.prefer_no_side:
+                if sq.price < self.cfg.lp_yes_min_price:
+                    continue
+                if net_y < self.cfg.lp_min_yield_day * self.cfg.yes_yield_multiplier:
+                    continue
+            if sq.price < self.cfg.min_bid_price or sq.price > self.cfg.max_bid_price:
+                continue
+            max_c = int(self.cfg.max_quote_usd / max(sq.price, 0.01))
+            qty = min(int(sq.contracts), self.cfg.contracts_per_side, max_c)
+            if qty < self.cfg.min_contracts:
+                continue
+            score = net_y + (0.005 if sq.side == "no" else 0.0)
+            out.append((sq.ticker, sq.side, round(sq.price, 4), float(qty), score, float(sq.queue_ahead)))
+        out.sort(key=lambda x: -x[4])
+        return programs, out
+
     async def _lp_refresh_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             try:
@@ -1076,16 +1224,28 @@ class SBEDemoGateRunner:
                 budget_headroom = max(0.0, self.cfg.bankroll_usd - total_exposure)
                 deployable = min(cash_headroom, budget_headroom)
                 if len(active_lp) < self.cfg.max_lp_quotes and deployable >= 0.50:
-                    cands = await asyncio.to_thread(self._select_demo_lip_candidates_sync)
+                    if self._allow_prod:
+                        programs, cands = await asyncio.to_thread(self._select_prod_lip_candidates_sync)
+                        for prog in programs.values():
+                            self.shield.set_program(prog)
+                    else:
+                        demo_cands = await asyncio.to_thread(self._select_demo_lip_candidates_sync)
+                        cands = [(t, s, p, q, sc, 0.0) for t, s, p, q, sc in demo_cands]
                     held_tickers = {o.ticker for o in self.live_orders.values()}
                     if self.cfg.skip_held_markets:
                         held_tickers |= {t for t, qty in self.net_positions.items() if abs(qty) >= 0.5}
+                    fam_counts: dict[str, set[str]] = collections.defaultdict(set)
+                    for o in active_lp:
+                        fam_counts[self.shield.family_of(o.ticker)].add(o.ticker)
                     new_tickers: list[str] = []
                     spent_this_pass = 0.0
-                    for ticker, side, price, qty, _ in cands:
+                    for ticker, side, price, qty, _, queue_ahead in cands:
                         if len(active_lp) >= self.cfg.max_lp_quotes:
                             break
                         if ticker in held_tickers or self.shield.is_ticker_cooling(ticker) or self.shield.is_family_cooling(ticker):
+                            continue
+                        fam = self.shield.family_of(ticker)
+                        if self._allow_prod and ticker not in fam_counts[fam] and len(fam_counts[fam]) >= self.cfg.lp_max_markets_per_family:
                             continue
                         risk = price * qty
                         if spent_this_pass + risk > deployable:
@@ -1098,10 +1258,12 @@ class SBEDemoGateRunner:
                             contracts=qty,
                             closing=False,
                             exchange_index=0,
+                            initial_queue_ahead=queue_ahead,
                         )
                         if lo is not None:
                             active_lp.append(lo)
                             held_tickers.add(ticker)
+                            fam_counts[fam].add(ticker)
                             spent_this_pass += risk
                             if ticker not in self._subscribed_tickers:
                                 new_tickers.append(ticker)
