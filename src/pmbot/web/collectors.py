@@ -1839,6 +1839,15 @@ def collect_sbe_live(
                    ORDER BY id DESC
                    LIMIT 15"""
             )
+            try:
+                accrual_rows = db.query(
+                    """SELECT ticker, COALESCE(SUM(delta_usd), 0.0) AS accrued_usd, MAX(ts) AS last_ts
+                       FROM sbe_lp_accruals
+                       GROUP BY ticker
+                       ORDER BY accrued_usd DESC"""
+                )
+            except sqlite3.OperationalError:
+                accrual_rows = []
     except sqlite3.Error as exc:
         return {**identity, "available": False, "error": sanitize_text(repr(exc))}
 
@@ -1920,9 +1929,24 @@ def collect_sbe_live(
         else None
     )
     drift = reconcile_latest["drift"] if reconcile_latest else None
+    est_rewards_total = round(sum(float(r["accrued_usd"] or 0.0) for r in accrual_rows), 4)
+    payable_rows = [r for r in accrual_rows if float(r["accrued_usd"] or 0.0) >= 1.0]
+    payable_subtotal = round(sum(float(r["accrued_usd"] or 0.0) for r in payable_rows), 4)
     return {
         **identity,
         "available": True,
+        "estimated_rewards": est_rewards_total,
+        "payable_markets_count": len(payable_rows),
+        "payable_subtotal_est_usd": payable_subtotal,
+        "accrued_markets": [
+            {
+                "ticker": str(r["ticker"]),
+                "accrued_est_usd": round(float(r["accrued_usd"] or 0.0), 4),
+                "payable": float(r["accrued_usd"] or 0.0) >= 1.0,
+                "last_ts": int(r["last_ts"]),
+            }
+            for r in accrual_rows[:25]
+        ],
         "status": status,
         "halted_reason": sanitize_text(str(halted_reason)) if halted_reason else None,
         "consistency": None if drift is None else ("CONSISTENT" if drift == 0 else f"DRIFT:{drift}"),

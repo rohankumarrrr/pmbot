@@ -126,6 +126,15 @@ CREATE TABLE IF NOT EXISTS sbe_demo_events (
     kind TEXT NOT NULL,
     detail TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS sbe_lp_accruals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts REAL NOT NULL,
+    ticker TEXT NOT NULL,
+    accrued_usd REAL NOT NULL,
+    delta_usd REAL NOT NULL,
+    active_quotes INTEGER NOT NULL
+);
 """
 
 
@@ -406,6 +415,25 @@ class DemoGateStore:
 
     def existing_fill_ids(self) -> set[str]:
         return {str(r[0]) for r in self.con.execute("SELECT fill_id FROM sbe_demo_fills").fetchall()}
+
+    def insert_lp_accrual(
+        self,
+        ts: float,
+        ticker: str,
+        total_usd: float,
+        delta_usd: float,
+        active_quotes: int,
+    ) -> None:
+        self.con.execute(
+            "INSERT INTO sbe_lp_accruals (ts, ticker, accrued_usd, delta_usd, active_quotes) VALUES (?, ?, ?, ?, ?)",
+            [ts, ticker, total_usd, delta_usd, active_quotes],
+        )
+
+    def load_accrued_by_ticker(self) -> dict[str, float]:
+        rows = self.con.execute(
+            "SELECT ticker, COALESCE(SUM(delta_usd), 0.0) AS total FROM sbe_lp_accruals GROUP BY ticker"
+        ).fetchall()
+        return {str(r["ticker"]): round(float(r["total"]), 6) for r in rows if float(r["total"]) > 0.0}
 
     def load_inventory_from_fills(self) -> tuple[dict[str, float], dict[str, float]]:
         """Return (signed_yes_contracts_by_ticker, open_cost_usd_by_ticker) from persisted fills."""
@@ -750,6 +778,8 @@ class SBEDemoGateRunner:
         loaded_pos, loaded_cost = self.store.load_inventory_from_fills()
         self.net_positions: dict[str, float] = collections.defaultdict(float, loaded_pos)
         self.open_inventory_cost: dict[str, float] = dict(loaded_cost)
+        self._base_accrued_by_ticker: dict[str, float] = self.store.load_accrued_by_ticker()
+        self._last_accrued_by_ticker: dict[str, float] = dict(self._base_accrued_by_ticker)
         self._subscribed_tickers: set[str] = set()
         self._pending_cancel_cids: set[str] = set()
         self._cancel_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
@@ -936,20 +966,24 @@ class SBEDemoGateRunner:
                 "closing": int(closing),
             }
         if engine == "lip":
-            self.shield.register_quote(
-                TrackedQuote(
-                    client_order_id=coid,
-                    exchange_order_id=ex_id,
-                    ticker=ticker,
-                    family=self.shield.family_of(ticker),
-                    side=side,
-                    price=price,
-                    contracts=contracts,
-                    initial_queue_ahead=float(initial_queue_ahead),
-                    placed_ts=now_ts,
-                    closing=closing,
-                )
+            tq = TrackedQuote(
+                client_order_id=coid,
+                exchange_order_id=ex_id,
+                ticker=ticker,
+                family=self.shield.family_of(ticker),
+                side=side,
+                price=price,
+                contracts=contracts,
+                initial_queue_ahead=float(initial_queue_ahead),
+                placed_ts=now_ts,
+                closing=closing,
             )
+            self.shield.register_quote(tq)
+            if not closing:
+                book = self.books.get(ticker)
+                prog = self.shield._programs.get(ticker)
+                if book is not None and prog is not None:
+                    self.shield.accrual.update(tq, book, prog, self.shield.tick_for(ticker), now_ts)
         self.store.upsert_order(
             client_order_id=coid,
             exchange_order_id=ex_id,
@@ -1164,10 +1198,11 @@ class SBEDemoGateRunner:
                 )
         now_ts = time.time()
         lp_cfg = self._prod_lp_cfg
+        committed_tickers = {t for t, v in self._last_accrued_by_ticker.items() if v > 0.01}
         eligible = [
             t
             for t, p in programs.items()
-            if t in quotes and not lp.market_reasons(p, quotes[t], lp_cfg, now_ts)
+            if t in quotes and not lp.market_reasons(p, quotes[t], lp_cfg, now_ts, committed=t in committed_tickers)
         ]
         if not eligible:
             return programs, []
@@ -1185,6 +1220,8 @@ class SBEDemoGateRunner:
             lp_cfg,
             self.cfg.bankroll_usd,
             now_ts,
+            accrued=dict(self._last_accrued_by_ticker),
+            committed=committed_tickers,
             held=held_map,
         )
         out: list[tuple[str, str, float, float, float, float]] = []
@@ -1715,7 +1752,15 @@ class SBEDemoGateRunner:
             return
         self.events_total += 1
 
-        if isinstance(item, sbe.OrderbookDelta):
+        if isinstance(item, sbe.OrderbookSnapshot):
+            book = self.books.get(item.market_ticker)
+            if book is not None:
+                actions = self.shield.on_snapshot(item, book, now=now_ts)
+                for act in actions:
+                    if isinstance(act, (CancelAction, RequoteAction)):
+                        self._enqueue_cancel(act.client_order_id, act.reason)
+
+        elif isinstance(item, sbe.OrderbookDelta):
             book = self.books.get(item.market_ticker)
             if book is not None:
                 actions = self.shield.on_delta(item, book, now=now_ts)
@@ -1912,17 +1957,42 @@ class SBEDemoGateRunner:
             "shard0_bal": self._shard_balances.get(0, 0.0),
             "shard2_bal": self._shard_balances.get(2, 0.0),
             "exchange_portfolio_value_usd": self._exchange_portfolio_value_usd,
+            "lp_accrued_est_usd": round(sum(self._last_accrued_by_ticker.values()), 4),
+            "lp_payable_mkts": sum(1 for v in self._last_accrued_by_ticker.values() if v >= 1.0),
             "order_group_id": self.order_group_id,
         }
+
+    def flush_accruals(self, now_ts: float | None = None) -> tuple[float, int]:
+        ts = time.time() if now_ts is None else float(now_ts)
+        active_lp_cids = [coid for coid, lo in self.live_orders.items() if lo.engine == "lip" and not lo.closing]
+        for coid in active_lp_cids:
+            self.shield.accrual.flush(coid, ts)
+        snaps = self.shield.accrual.snapshots_by_ticker()
+        wrote = False
+        for ticker, sess_usd in snaps.items():
+            total_usd = self._base_accrued_by_ticker.get(ticker, 0.0) + sess_usd
+            prev = self._last_accrued_by_ticker.get(ticker, 0.0)
+            delta = total_usd - prev
+            if delta > 1e-6:
+                self.store.insert_lp_accrual(ts, ticker, total_usd, delta, len(active_lp_cids))
+                self._last_accrued_by_ticker[ticker] = total_usd
+                wrote = True
+        if wrote:
+            self.store.commit()
+        total_est = round(sum(self._last_accrued_by_ticker.values()), 4)
+        payable_cnt = sum(1 for v in self._last_accrued_by_ticker.values() if v >= 1.0)
+        return total_est, payable_cnt
 
     async def _heartbeat_loop(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.heartbeat_s)
+            self.flush_accruals()
             print(json.dumps({"sbe_demo_heartbeat": self.heartbeat_dict()}), flush=True)
 
     async def shutdown_own_orders(self) -> None:
         """Cancel ONLY our own prefixed orders / owned order groups on clean exit."""
+        self.flush_accruals()
         gids = set(self._shard_order_groups.values())
         if self.order_group_id:
             gids.add(self.order_group_id)

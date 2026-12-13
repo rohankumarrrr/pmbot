@@ -436,3 +436,90 @@ def test_live_config_250_scaling_and_prod_lip_program_selection(tmp_path):
             await live.aclose()
 
     asyncio.run(scenario())
+
+
+def test_sbe_live_persists_lp_accruals_across_restarts_and_collect_sbe_live(tmp_path):
+    """Verify OrderbookSnapshot accrual tracking, SQLite persistence across restarts, and dashboard telemetry."""
+    from pmbot import lp
+    from pmbot.kalshi import sbe
+    from pmbot.web.collectors import collect_sbe_live
+
+    import time
+
+    pem = _pem()
+    db_file = tmp_path / "live_accrual.sqlite"
+    t0 = time.time()
+    prog = lp.Program(
+        ticker="KXSUEZ-TEST",
+        series_ticker="KXSUEZ",
+        reward_day=100.0,
+        target=100.0,
+        discount=0.9,
+        start_ts=t0 - 3600.0,
+        end_ts=t0 + 5 * 86400.0,
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/portfolio/events/orders"):
+            return httpx.Response(201, json={"order": {"order_id": "ex-acc-1", "status": "resting"}})
+        return httpx.Response(200, json={"orders": []})
+
+    async def phase1() -> float:
+        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = LiveSBEConfig(env="demo", db_path=str(db_file), bankroll_usd=250.0)
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            inner = live.build_execution_runner()
+            inner.shield.set_program(prog)
+            # Place live LIP quote and deliver an SBE OrderbookSnapshot
+            lo = await inner._place_live_order(
+                engine="lip",
+                ticker="KXSUEZ-TEST",
+                side="no",
+                price=0.20,
+                contracts=50.0,
+                closing=False,
+                exchange_index=0,
+            )
+            assert lo is not None
+            snap = sbe.OrderbookSnapshot(
+                sid=1,
+                seq=1,
+                sending_ts_ms=int(t0 * 1000),
+                request_id=0,
+                market_ticker="KXSUEZ-TEST",
+                market_id="m1",
+                yes_levels=[(0.78, 150.0)],
+                no_levels=[(0.20, 150.0)],
+                clock=1,
+            )
+            inner.books.apply_snapshot(snap)
+            inner.handle_main_event(snap)
+            # Advance 1 hour and flush accruals -> should record positive estimated LIP reward!
+            total, payable = inner.flush_accruals(now_ts=lo.placed_ts + 3600.0)
+            assert total > 0.5
+            assert inner.heartbeat_dict()["lp_accrued_est_usd"] == pytest.approx(total)
+            return total
+        finally:
+            await live.aclose()
+
+    accrued_1 = asyncio.run(phase1())
+
+    # Restart with fresh runner on same DB -> base accrual must be loaded without double counting!
+    sc2 = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
+    ex2 = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+    live2 = SBELiveRunner(LiveSBEConfig(env="demo", db_path=str(db_file), bankroll_usd=250.0), sync_client=sc2, executor=ex2)
+    try:
+        inner2 = live2.build_execution_runner()
+        assert inner2._last_accrued_by_ticker["KXSUEZ-TEST"] == pytest.approx(accrued_1, rel=1e-4)
+        total2, _ = inner2.flush_accruals()
+        assert total2 == pytest.approx(accrued_1, rel=1e-4)
+    finally:
+        asyncio.run(live2.aclose())
+
+    # Verify collect_sbe_live surfaces estimated_rewards & accrued_markets cleanly
+    snap_dict = collect_sbe_live(tmp_path, live_db=db_file)
+    assert snap_dict["available"] is True
+    assert snap_dict["estimated_rewards"] == pytest.approx(accrued_1, rel=1e-3)
+    assert snap_dict["accrued_markets"][0]["ticker"] == "KXSUEZ-TEST"
