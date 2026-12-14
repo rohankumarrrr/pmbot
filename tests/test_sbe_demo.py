@@ -571,8 +571,10 @@ def test_pre_entry_quietness_filter_and_weather_execution_selector():
         remaining_hours=2.5,
         sigma_f=1.2,
         signals=[
-            _wsig("WTH-OPEN", "open", "no", 0.90, 0.030),
-            _wsig("WTH-DEAD", "dead", "no", 0.98, 0.020),
+            _wsig("WTH-OPEN", "open", "no", 0.90, 0.030, yb=0.08, ya=0.11),
+            _wsig("WTH-DEAD", "dead", "no", 0.98, 0.020, yb=0.01, ya=0.03),
+            # Finished dead book (YES 0.00/0.01 => NO bid 0.99 > our 0.98 bid): must skip to avoid dead capital lockup
+            _wsig("WTH-BEHIND-99", "dead", "no", 0.98, 0.020, yb=0.00, ya=0.01),
             _wsig("WTH-LOWEV", "dead", "no", 0.98, 0.003),
             # ASOS sensor glitch: model claims locked YES (0.99) while live market trades at 0.30!
             _wsig("WTH-GLITCH", "locked", "yes", 0.95, 0.040, yb=0.29, ya=0.31),

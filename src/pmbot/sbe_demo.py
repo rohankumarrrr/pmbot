@@ -696,12 +696,17 @@ def select_weather_execution_candidates(
     min_bid: float = 0.80,
     max_bid: float = 0.98,
     max_market_disagreement: float = 0.25,
+    max_ticks_behind_best_bid: int = 0,
 ) -> list[tuple[weather_anchor.WeatherSignal, str, float, float]]:
     """Select late-day Engine 4 ASOS favorite_maker orders (hard bounds first, then EV).
 
-    Includes a sensor-glitch sanity guard: refuses to quote if a two-sided live market
-    mid disagrees violently with `fair_prob` (`> max_market_disagreement`), preventing
-    real-money exposure to ASOS sensor spikes or contested NWS CLI revisions.
+    Includes two live capital-protection guards:
+      1. Sensor-glitch sanity guard: refuses to quote if a two-sided live market mid
+         disagrees violently with `fair_prob` (`> max_market_disagreement`).
+      2. Top-of-book competitiveness guard: skips markets where the existing best bid on
+         our favorite side already exceeds our bid (e.g., `NO @ 0.98` sitting behind
+         resting `NO @ 0.99` bids on a finished `0.00/0.01` book), preventing dead
+         capital lockup that starves Engine 1 LIP.
     """
     ranked: list[tuple[int, float, weather_anchor.WeatherSignal, str, float]] = []
     for rep in reports:
@@ -727,6 +732,13 @@ def select_weather_execution_candidates(
             elif side == "no" and sig.market_bid > 0.0 and price >= (1.0 - sig.market_bid) - 1e-9:
                 price = round(1.0 - sig.market_bid - 0.01, 4)
             if price < min_bid or price > max_bid:
+                continue
+            # Require top-of-book competitiveness (never lock up cash behind a 0.99 dead-book bid)
+            if side == "yes":
+                fav_best_bid = sig.market_bid
+            else:
+                fav_best_bid = round(1.0 - sig.market_ask, 4) if 0.0 < sig.market_ask < 1.0 else 0.0
+            if fav_best_bid > price + max_ticks_behind_best_bid * 0.01 + 1e-9:
                 continue
             priority = 2 if sig.hard_bound_state in ("dead", "locked") else 1
             ranked.append((priority, sig.favorite_ev_per_contract, sig, side, price))
@@ -1432,6 +1444,36 @@ class SBEDemoGateRunner:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.crypto_refresh_s)
 
+    def _cancel_stale_weather_orders(self, reports: Sequence[weather_anchor.WeatherEventReport]) -> int:
+        """Cancel resting `wth` orders that fell behind top-of-book or past climate-day close."""
+        sig_by_ticker: dict[str, tuple[weather_anchor.WeatherEventReport, weather_anchor.WeatherSignal]] = {}
+        for rep in reports:
+            for sig in rep.signals:
+                sig_by_ticker[sig.ticker] = (rep, sig)
+        cancelled = 0
+        for lo in list(self.live_orders.values()):
+            if lo.engine != "wth" or lo.closing or lo.client_order_id in self._pending_cancel_cids:
+                continue
+            pair = sig_by_ticker.get(lo.ticker)
+            if pair is None:
+                self._enqueue_cancel(lo.client_order_id, "wth_closed")
+                cancelled += 1
+                continue
+            rep, sig = pair
+            if rep.remaining_hours <= 0.0:
+                self._enqueue_cancel(lo.client_order_id, "wth_closed")
+                cancelled += 1
+                continue
+            fav_best_bid = (
+                sig.market_bid
+                if lo.side == "yes"
+                else (round(1.0 - sig.market_ask, 4) if 0.0 < sig.market_ask < 1.0 else 0.0)
+            )
+            if fav_best_bid > lo.price + 1e-9:
+                self._enqueue_cancel(lo.client_order_id, "wth_behind_book")
+                cancelled += 1
+        return cancelled
+
     async def _weather_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
         """Engine 4 late-day ASOS weather maker execution on Kalshi Demo (shard 0)."""
         while not stop_event.is_set():
@@ -1446,6 +1488,7 @@ class SBEDemoGateRunner:
                         series_tickers=self.cfg.weather_series,
                         include_lip=False,
                     )
+                    self._cancel_stale_weather_orders(reports)
                     cands = select_weather_execution_candidates(
                         reports,
                         max_remaining_hours=self.cfg.weather_max_remaining_hours,

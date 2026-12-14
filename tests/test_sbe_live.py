@@ -728,3 +728,71 @@ def test_post_sweep_closing_offer_avoids_air_pocket_and_reprices(tmp_path):
             await live.aclose()
 
     asyncio.run(scenario())
+
+
+def test_weather_cancels_stale_behind_book_orders(tmp_path):
+    """Resting Engine 4 weather bids that fall behind a 0.99 dead book must cancel to free LIP capital."""
+    import datetime as dt
+    from pmbot.engines import weather_anchor
+
+    pem = _pem()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/portfolio/events/orders"):
+            return httpx.Response(201, json={"order": {"order_id": "ex-wth-1", "status": "resting"}})
+        return httpx.Response(200, json={"orders": []})
+
+    async def scenario() -> None:
+        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "wth_stale.sqlite"), bankroll_usd=250.0)
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            inner = live.build_execution_runner()
+            lo = await inner._place_live_order(
+                engine="wth", ticker="KXHIGHNY-26DEC13-T53", side="no", price=0.98, contracts=15.0
+            )
+            assert lo is not None
+            # Market is now dead at YES 0.00 / 0.01 (NO best bid = 0.99 > our 0.98 bid)
+            rep = weather_anchor.WeatherEventReport(
+                event_ticker="KXHIGHNY-26DEC13",
+                series_ticker="KXHIGHNY",
+                icao="KNYC",
+                target_date=dt.date(2026, 12, 13),
+                observed_max_f=56.0,
+                observed_min_f=42.0,
+                forecast_rem_max_f=50.0,
+                forecast_rem_min_f=44.0,
+                remaining_hours=2.0,
+                sigma_f=1.0,
+                signals=[
+                    weather_anchor.WeatherSignal(
+                        ticker="KXHIGHNY-26DEC13-T53",
+                        event_ticker="KXHIGHNY-26DEC13",
+                        series_ticker="KXHIGHNY",
+                        icao="KNYC",
+                        strike_type="greater",
+                        floor_strike=53.0,
+                        cap_strike=None,
+                        fair_prob=0.0,
+                        market_bid=0.0,
+                        market_ask=0.01,
+                        edge_vs_mid=-0.005,
+                        hard_bound_state="dead",
+                        is_stale_quote=False,
+                        favorite_side="no",
+                        favorite_maker_bid=0.98,
+                        favorite_ev_per_contract=0.02,
+                        lip_reward_day=0.0,
+                    )
+                ],
+            )
+            n = inner._cancel_stale_weather_orders([rep])
+            assert n == 1
+            coid, reason = inner._cancel_queue.get_nowait()
+            assert coid == lo.client_order_id
+            assert reason == "wth_behind_book"
+        finally:
+            await live.aclose()
+
+    asyncio.run(scenario())
