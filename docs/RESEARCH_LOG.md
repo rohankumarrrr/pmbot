@@ -192,3 +192,28 @@ Every logged item must state **(a) Source**, **(b) Verified Finding**, **(c) Con
 - ***"Settlement Manipulation in Prediction Markets"* (`arXiv:2606.31675`, June 2026):** Models adverse selection and spot-reference manipulation near binary settlement when underlying index venues are tradable — providing direct theoretical grounding for our Engine 3 near-expiry pin-risk gate (`tau <= 1800s & |z| <= 2.0`). **Status:** `validated`.
 - **Practitioner Weather Bots & Live-Verified 51-Member AI Ensemble (`ecmwf_aifs025`):** Leading open-source Kalshi weather builders (`weatheredge-bot`, `weatherbots`, `polymarket-kalshi-weather-bot`) are combining physics NWP ensembles (`ECMWF IFS 51` + `NOAA GEFS 31`) with **ECMWF's AI Forecasting System Ensemble (`AIFS-ENS`)** and rolling NWS CLI Brier-score weighting.
   - **Live-verified zero-auth endpoint:** Confirmed `https://ensemble-api.open-meteo.com/v1/ensemble?...&models=ecmwf_aifs025` returns **HTTP `200` with `51` live AI ensemble members** (and `icon_seamless` returns `40` members), unlocking a **133-member physics+AI weather ensemble (`51 IFS + 51 AIFS + 31 GEFS`)** for early-day calibration. **Status:** `queued` (wire `ecmwf_aifs025` into `sbe_shadow.py` next engineering pass; keep live Engine 4 locked to `<= 6h` ASOS anchor where shadow holds `914/916` = `99.8%` and live Demo weather fills settled `2/2` = `100%` WIN).
+
+
+---
+
+## 2026-12-14 (Day 7 — Kalshi V2 `/amend` Total-Count Queue Semantics, Rothera/State Preemption Battles, Feil-Nendel `arXiv:2607.17991` Verification, & Live-Verified 164-Member 4-System Weather Grand Ensemble with NOAA `ncep_aigefs025`)
+
+### 1. Kalshi API Semantics: V2 Order Amend (`count` = Total Max Fillable Quantity)
+- **Kalshi V2 `POST /portfolio/events/orders/{id}/amend` queue & count rule:** Confirmed from Kalshi API docs (and live production `400 invalid_amend_quantity_for_order` rejections on partially filled closing orders) that `count` on `/amend` represents the order's **total** max fillable quantity (`filled + remaining`), *not* remaining unfilled contracts. Amending only `expiration_time` with unchanged total `count` strictly preserves queue priority; sending `remaining` after a partial fill requests a total size below already-filled contracts and fails with `400`. Submitting an identical payload returns `400 AMEND_ORDER_NO_OP`.
+  - **Action (`implemented`):** Fixed `_lease_renew_loop()` via `_renew_due_leases_once()` in `src/pmbot/sbe_demo.py` to pass `lo.contracts` instead of `lo.remaining` to `extend_lease()`, with regression test in `tests/test_sbe_live.py`.
+
+### 2. Prediction-Market Ecosystem & Regulatory Landscape
+- **Market Concentration & Retail Distribution:** Kalshi commands ~75% of regulated U.S. event-contract volume (Kalshi + Polymarket >95% of peak Q4 volume); **Robinhood** now routes retail event-contract flow across **KalshiEX**, **ForecastEx**, and **Rothera** (co-owned by Robinhood and Susquehanna).
+- **Escalating State Pushback vs. Federal Preemption:** State regulators and attorneys general (Michigan, Kentucky, Illinois, North Carolina, Nevada) are actively pushing state sportsbook licensing/taxation and jurisdiction blocks on sports event contracts, moving toward Supreme Court preemption review.
+  - **Action (`validated`):** Reinforces our strict Engine 1 LIP category exclusion (`Sports`, `Crypto`, `Mentions`) and focus on economics, climate/weather, shipping, and macro binary markets insulated from state sportsbook actions.
+
+### 3. Academic Microstructure (`arXiv:2607.17991`)
+- **Feil & Nendel — *"Optimal Market Making in Prediction Markets"* (`arXiv:2607.17991`, July 2026):** Formalizes binary-contract stochastic optimal control balancing mark-to-market inventory risk and terminal settlement risk in latent belief (logit) space via an HJB fixed-point solution, proving substantial downside protection while preserving myopic expected profit.
+  - **Action (`validated`):** Directly underpins our logit-space passive closing-offer layer (`compute_logit_closing_offer` + `compute_safe_closing_offer` post-sweep air-pocket guard), which already produced profitable live round-trip closes while blocking air-pocket dumps.
+
+### 4. Weather Alpha & Live-Verified 164-Member 4-System Physics + Dual-AI Grand Ensemble
+- **NOAA Operational `AIGEFS` (31 GraphCast AI Members) & AI Under-Dispersion Warning:** Top quantitative weather-market desks now pool **four independent ensemble systems** (**164 total members**: `ECMWF IFS 51` + `ECMWF AIFS 51` + `NOAA GEFS 31` + `NOAA AIGEFS 31`), using cross-system consensus (3/4 or 4/4 agreement) as a volatility filter while empirically calibrating AI outputs because machine-learning ensembles (`AIFS`/`AIGEFS`) exhibit **under-dispersion** (overconfident tight spread) beyond 24h lead times.
+- **Live-verified zero-auth Open-Meteo endpoint:** Confirmed directly via HTTP `200`:
+  - `ncep_aigefs025`: **31 live NOAA GraphCast AI ensemble members** (parsed natively by `fetch_open_meteo_ensembles()`).
+  - Also verified `icon_seamless` (40 members) and `gem_global` (21 members) available if ever needed.
+  - **Action (`implemented`):** Upgraded `src/pmbot/sbe_shadow.py` from 133 to **164 physics+dual-AI ensemble members** (`ecmwf_ifs025` 51 + `ecmwf_aifs025` 51 + `gfs025` 31 + `ncep_aigefs025` 31) to gather matched empirical Brier/dispersion calibration data against NWS CLI settlements before enabling any early-day weather quoting (live Engine 4 stays locked to `<= 6h` ASOS anchor, now `1,016/1,018` = `99.8%` in shadow).
