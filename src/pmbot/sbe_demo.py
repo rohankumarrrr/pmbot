@@ -1543,34 +1543,47 @@ class SBEDemoGateRunner:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.weather_refresh_s)
 
+    async def _renew_due_leases_once(self, now_ts: float | None = None) -> int:
+        """Extend leases for resting orders nearing expiry.
+
+        Kalshi's V2 `/amend` expects `count` to be the order's *total* max fillable
+        quantity (`filled + remaining == lo.contracts`), not `lo.remaining`; passing
+        `lo.remaining` after a partial fill returns `400 invalid_amend_quantity_for_order`.
+        Sending unchanged `lo.contracts` preserves queue priority.
+        """
+        ts = time.time() if now_ts is None else float(now_ts)
+        renewed = 0
+        for lo in list(self.live_orders.values()):
+            if not lo.exchange_order_id or lo.client_order_id in self._pending_cancel_cids:
+                continue
+            if (lo.expires_ts - ts) <= self.cfg.lease_renew_before_s:
+                new_exp = int(ts + self.cfg.order_lease_s)
+                book_side = "bid" if lo.side == "yes" else "ask"
+                try:
+                    await self.executor.extend_lease(
+                        lo.exchange_order_id,
+                        lo.ticker,
+                        book_side,  # type: ignore[arg-type]
+                        lo.contracts,
+                        new_exp,
+                    )
+                    lo.expires_ts = float(new_exp)
+                    self.leases_renewed += 1
+                    renewed += 1
+                    self.store.update_order_expiry(lo.client_order_id, float(new_exp))
+                    self.store.commit()
+                except Exception as exc:
+                    self.store.log_event(
+                        "lease_renew_failed",
+                        {"coid": lo.client_order_id, "ticker": lo.ticker, "err": str(exc)[:250]},
+                    )
+                    self.store.commit()
+        return renewed
+
     async def _lease_renew_loop(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             try:
-                now_ts = time.time()
-                for lo in list(self.live_orders.values()):
-                    if not lo.exchange_order_id or lo.client_order_id in self._pending_cancel_cids:
-                        continue
-                    if (lo.expires_ts - now_ts) <= self.cfg.lease_renew_before_s:
-                        new_exp = int(now_ts + self.cfg.order_lease_s)
-                        book_side = "bid" if lo.side == "yes" else "ask"
-                        try:
-                            await self.executor.extend_lease(
-                                lo.exchange_order_id,
-                                lo.ticker,
-                                book_side,  # type: ignore[arg-type]
-                                lo.remaining,
-                                new_exp,
-                            )
-                            lo.expires_ts = float(new_exp)
-                            self.leases_renewed += 1
-                            self.store.update_order_expiry(lo.client_order_id, float(new_exp))
-                            self.store.commit()
-                        except Exception as exc:
-                            self.store.log_event(
-                                "lease_renew_failed",
-                                {"coid": lo.client_order_id, "ticker": lo.ticker, "err": str(exc)[:250]},
-                            )
-                            self.store.commit()
+                await self._renew_due_leases_once()
             except Exception as exc:
                 self.store.log_event("lease_loop_error", repr(exc))
                 self.store.commit()

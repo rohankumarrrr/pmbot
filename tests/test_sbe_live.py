@@ -796,3 +796,72 @@ def test_weather_cancels_stale_behind_book_orders(tmp_path):
             await live.aclose()
 
     asyncio.run(scenario())
+
+
+def test_lease_renewal_sends_total_contracts_after_partial_fill(tmp_path):
+    """Regression: Kalshi V2 /amend expects total order quantity (lo.contracts), not lo.remaining."""
+    import time
+    from pmbot.kalshi import sbe
+
+    pem = _pem()
+    amend_payloads: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/portfolio/events/orders"):
+            return httpx.Response(201, json={"order": {"order_id": "ex-part-1", "status": "resting"}})
+        if request.method == "POST" and request.url.path.endswith("/amend"):
+            amend_payloads.append(json.loads(request.content.decode()))
+            return httpx.Response(200, json={"order": {"order_id": "ex-part-1", "status": "resting"}})
+        return httpx.Response(200, json={"orders": []})
+
+    async def scenario() -> None:
+        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "partial_amend.sqlite"), bankroll_usd=250.0)
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            inner = live.build_execution_runner()
+            lo = await inner._place_live_order(
+                engine="cls", ticker="KXTRUMPVH-26DEC18-T36.9", side="no", price=0.60, contracts=38.0, closing=True
+            )
+            assert lo is not None
+            # Partial fill of 28/38 contracts leaves remaining == 10.0
+            inner.handle_main_event(
+                sbe.FillEvent(
+                    sid=1,
+                    seq=1,
+                    sending_ts_ms=0,
+                    request_id=None,
+                    exchange_index=0,
+                    event_ts_ms=int(time.time() * 1000),
+                    yes_price=0.40,
+                    count=28.0,
+                    fee_cost=0.0,
+                    post_position=10.0,
+                    is_taker=False,
+                    side="ask",
+                    purchased_side="no",
+                    action="buy",
+                    subaccount=2,
+                    trade_id="tr-part-1",
+                    order_id="ex-part-1",
+                    market_ticker="KXTRUMPVH-26DEC18-T36.9",
+                    client_order_id=lo.client_order_id,
+                )
+            )
+            assert lo.remaining == pytest.approx(10.0)
+            assert lo.contracts == pytest.approx(38.0)
+
+            # Force expiry inside lease_renew_before_s and trigger renewal
+            now_ts = time.time()
+            lo.expires_ts = now_ts + 60.0
+            n = await inner._renew_due_leases_once(now_ts=now_ts)
+            assert n == 1
+            assert len(amend_payloads) == 1
+            # Must send total quantity 38.00 (NOT remaining 10.00!) to avoid 400 invalid_amend_quantity_for_order
+            assert amend_payloads[0]["count"] == "38.00"
+            assert amend_payloads[0]["side"] == "ask"
+        finally:
+            await live.aclose()
+
+    asyncio.run(scenario())
