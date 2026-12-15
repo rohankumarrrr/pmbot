@@ -198,6 +198,8 @@ class LiveRiskGuard:
             self._set_state("peak_equity_usd", self.initial_bankroll_usd)
         if self._get_state("consecutive_drift") is None:
             self._set_state("consecutive_drift", 0)
+        if self._get_state("consecutive_equity_breaches") is None:
+            self._set_state("consecutive_equity_breaches", 0)
         self.con.commit()
 
     def close(self) -> None:
@@ -231,6 +233,10 @@ class LiveRiskGuard:
     def consecutive_drift(self) -> int:
         return int(self._get_state("consecutive_drift", 0))
 
+    @property
+    def consecutive_equity_breaches(self) -> int:
+        return int(self._get_state("consecutive_equity_breaches", 0))
+
     def halt(self, reason: str, *, ts: float | None = None) -> str:
         if not self.halted_reason:
             self._set_state("halted_reason", reason, ts=ts)
@@ -241,6 +247,7 @@ class LiveRiskGuard:
     def resume(self, *, why: str = "manual_resume", ts: float | None = None) -> None:
         self._set_state("halted_reason", None, ts=ts)
         self._set_state("consecutive_drift", 0, ts=ts)
+        self._set_state("consecutive_equity_breaches", 0, ts=ts)
         self._set_state("last_resume_why", why, ts=ts)
         self.con.commit()
 
@@ -267,6 +274,7 @@ class LiveRiskGuard:
         shard2_cash_usd: float,
         positions_marked_usd: float,
         now_ts: float | None = None,
+        allow_single_tick_confirmation: bool = False,
     ) -> str | None:
         ts = time.time() if now_ts is None else float(now_ts)
         cash_total = round(float(shard0_cash_usd) + float(shard2_cash_usd), 4)
@@ -286,18 +294,28 @@ class LiveRiskGuard:
 
         reason = self.halted_reason
         dd_floor = round(peak * (1.0 - self.max_drawdown), 4)
-        if not reason and peak > 0.0 and equity < dd_floor:
-            reason = self.halt(
-                f"drawdown: equity {equity:.2f} < floor {dd_floor:.2f} ({self.max_drawdown*100:.0f}% below peak {peak:.2f})",
-                ts=ts,
+        day_floor = round(day_start_f * (1.0 - self.daily_loss_limit), 4)
+        breach_reason: str | None = None
+        if peak > 0.0 and equity < dd_floor:
+            breach_reason = (
+                f"drawdown: equity {equity:.2f} < floor {dd_floor:.2f} "
+                f"({self.max_drawdown*100:.0f}% below peak {peak:.2f})"
+            )
+        elif day_start_f > 0.0 and equity < day_floor:
+            breach_reason = (
+                f"daily_loss: equity {equity:.2f} < day floor {day_floor:.2f} "
+                f"({self.daily_loss_limit*100:.0f}% below {day_start_f:.2f})"
             )
 
-        day_floor = round(day_start_f * (1.0 - self.daily_loss_limit), 4)
-        if not reason and day_start_f > 0.0 and equity < day_floor:
-            reason = self.halt(
-                f"daily_loss: equity {equity:.2f} < day floor {day_floor:.2f} ({self.daily_loss_limit*100:.0f}% below {day_start_f:.2f})",
-                ts=ts,
-            )
+        if not reason:
+            if breach_reason is None:
+                if self.consecutive_equity_breaches != 0:
+                    self._set_state("consecutive_equity_breaches", 0, ts=ts)
+            else:
+                streak = self.consecutive_equity_breaches + 1
+                self._set_state("consecutive_equity_breaches", streak, ts=ts)
+                if not (allow_single_tick_confirmation and streak < 2):
+                    reason = self.halt(breach_reason, ts=ts)
 
         self.con.execute(
             """INSERT OR REPLACE INTO sbe_live_equity

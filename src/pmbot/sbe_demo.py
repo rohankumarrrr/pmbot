@@ -853,6 +853,7 @@ class SBEDemoGateRunner:
         self._last_fill_sync_ts: float = 0.0
         self._last_trade_ts: dict[str, float] = {}
         self._last_opening_fill_ts: dict[str, float] = {}
+        self._last_any_fill_ts: float = 0.0
         self._main_ws: KalshiSBEStream | None = None
         self._feeds_ws: KalshiSBEStream | None = None
 
@@ -962,7 +963,9 @@ class SBEDemoGateRunner:
         adverse_sign: int = 1,
         initial_queue_ahead: float = 0.0,
     ) -> _LiveOrder | None:
-        if not closing and self.risk_guard is not None and self.risk_guard.halted_reason:
+        if not closing and self.risk_guard is not None and (
+            self.risk_guard.halted_reason or self.risk_guard.consecutive_equity_breaches > 0
+        ):
             return None
         coid = self._new_coid(engine)
         now_ts = time.time()
@@ -1771,6 +1774,7 @@ class SBEDemoGateRunner:
             rest_synced_here += 1
             filled_cids_this_pass.add(coid)
             self._record_fill_inventory(ticker, side, side_price, qty)
+            self._last_any_fill_ts = max(self._last_any_fill_ts, now_ts, fts)
             if not bool(meta.get("closing")) and engine == "lip":
                 self._last_opening_fill_ts[ticker] = max(self._last_opening_fill_ts.get(ticker, 0.0), fts)
             self.store.insert_fill(
@@ -1854,12 +1858,27 @@ class SBEDemoGateRunner:
                 if self._exchange_portfolio_value_usd is not None
                 else self._total_open_inventory_cost()
             )
+            recent_fill_age = now_ts - self._last_any_fill_ts if self._last_any_fill_ts > 0.0 else 1e9
+            recent_fill_lag = recent_fill_age <= 90.0
             reason = self.risk_guard.evaluate_equity(
                 shard0_cash_usd=bals.get(0, 0.0),
                 shard2_cash_usd=bals.get(2, 0.0),
                 positions_marked_usd=positions_marked,
                 now_ts=now_ts,
+                allow_single_tick_confirmation=recent_fill_lag,
             )
+            if not reason and self.risk_guard.consecutive_equity_breaches > 0:
+                self.store.log_event(
+                    "equity_breach_confirming",
+                    {
+                        "cash_usd": round(bals.get(0, 0.0) + bals.get(2, 0.0), 4),
+                        "positions_marked_usd": round(positions_marked, 4),
+                        "recent_fill_age_s": round(recent_fill_age, 2),
+                        "streak": self.risk_guard.consecutive_equity_breaches,
+                    },
+                    ts=now_ts,
+                )
+                self.store.commit()
             if not reason:
                 reason = self.risk_guard.record_reconcile_drift(self.last_drift, ts=now_ts)
             if reason:
@@ -1941,6 +1960,7 @@ class SBEDemoGateRunner:
             self._seen_fill_ids.add(fid)
             self.fills_received += 1
             self._record_fill_inventory(item.market_ticker, side, side_price, item.count)
+            self._last_any_fill_ts = max(self._last_any_fill_ts, now_ts)
             self.store.insert_fill(
                 fill_id=fid,
                 client_order_id=coid,

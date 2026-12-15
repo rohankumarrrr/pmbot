@@ -949,3 +949,100 @@ def test_live_lp_no_only_and_uncapped_closing_offers_past_six(tmp_path):
             await live.aclose()
 
     asyncio.run(scenario())
+
+
+def test_post_fill_portfolio_value_lag_confirms_next_tick_and_still_halts_real_loss(tmp_path):
+    """Regression: Kalshi /portfolio/balance updates cash immediately on a fill while
+    portfolio_value_dollars can lag by ~10-60s. Within 90s of a fill, require a second
+    consecutive reconcile breach before firing a durable halt (pausing opening quotes
+    during the 60s confirmation tick), while halting immediately if the loss persists."""
+    import time
+
+    pem = _pem()
+    deleted_groups: list[str] = []
+    placed: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/portfolio/events/orders"):
+            placed.append(json.loads(request.content.decode()))
+            return httpx.Response(201, json={"order": {"order_id": f"ex-{len(placed)}", "status": "resting"}})
+        if request.method == "DELETE" and "/order_groups/" in request.url.path:
+            deleted_groups.append(request.url.path.rsplit("/", 1)[-1])
+            return httpx.Response(204)
+        return httpx.Response(200, json={"orders": []})
+
+    bal_state = {"cash0": "198.5700", "pv": "36.3451"}  # day_start = 234.9151, 8% floor = 216.1219
+
+    class StubClient(KalshiClient):
+        def balance(self):
+            return {
+                "balance_breakdown": [
+                    {"exchange_index": 0, "balance": bal_state["cash0"]},
+                    {"exchange_index": 2, "balance": "0.0000"},
+                ],
+                "portfolio_value_dollars": bal_state["pv"],
+            }
+
+        def orders(self, **kwargs):
+            return []
+
+        def fills(self, **kwargs):
+            return []
+
+        def positions(self):
+            return []
+
+    async def scenario() -> None:
+        sc = StubClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = LiveSBEConfig(
+            env="demo",
+            db_path=str(tmp_path / "pv_lag.sqlite"),
+            bankroll_usd=250.0,
+            max_drawdown=0.20,
+            daily_loss_limit=0.08,
+        )
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            live.shard_order_groups = {0: "og-s0"}
+            inner = live.build_execution_runner()
+            # Baseline reconcile establishes day_start = 234.9151
+            await inner._reconcile_once()
+            assert live.risk.halted_reason is None
+            assert live.risk.consecutive_equity_breaches == 0
+
+            # Simulate a $14.62 fill 7s ago where cash drops immediately but pv lags at stale $36.3451
+            inner._last_any_fill_ts = time.time() - 7.0
+            bal_state["cash0"] = "177.6295"
+            bal_state["pv"] = "36.3437"  # sum = 213.9732 < 216.1219
+            await inner._reconcile_once()
+            assert live.risk.halted_reason is None
+            assert live.risk.consecutive_equity_breaches == 1
+            assert deleted_groups == []
+            # Opening orders must be paused during confirmation tick; closing orders still allowed
+            assert await inner._place_live_order(engine="lip", ticker="MKT-A", side="no", price=0.50, contracts=5, closing=False) is None
+            assert await inner._place_live_order(engine="cls", ticker="MKT-A", side="yes", price=0.50, contracts=5, closing=True) is not None
+
+            # Next tick: Kalshi portfolio_value_dollars catches up (+14.62 -> 50.9637, eq = 228.5932)
+            bal_state["pv"] = "50.9637"
+            await inner._reconcile_once()
+            assert live.risk.halted_reason is None
+            assert live.risk.consecutive_equity_breaches == 0
+            assert await inner._place_live_order(engine="lip", ticker="MKT-B", side="no", price=0.50, contracts=5, closing=False) is not None
+
+            # Now simulate a genuine persistent loss across 2 consecutive ticks even with recent fills
+            inner._last_any_fill_ts = time.time() - 5.0
+            bal_state["cash0"] = "170.0000"
+            bal_state["pv"] = "40.0000"  # eq = 210.00 < 216.12
+            await inner._reconcile_once()
+            assert live.risk.halted_reason is None
+            assert live.risk.consecutive_equity_breaches == 1
+            # Tick 2 still breached -> MUST halt immediately and delete order group
+            inner._last_any_fill_ts = time.time() - 5.0
+            await inner._reconcile_once()
+            assert live.risk.halted_reason is not None and "daily_loss" in live.risk.halted_reason
+            assert deleted_groups == ["og-s0"]
+        finally:
+            await live.aclose()
+
+    asyncio.run(scenario())
