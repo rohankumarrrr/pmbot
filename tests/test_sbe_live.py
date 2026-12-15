@@ -865,3 +865,87 @@ def test_lease_renewal_sends_total_contracts_after_partial_fill(tmp_path):
             await live.aclose()
 
     asyncio.run(scenario())
+
+
+def test_live_lp_no_only_and_uncapped_closing_offers_past_six(tmp_path):
+    """Regression: LiveSBEConfig enforces strict NO-only opening LIP quotes while still
+    placing YES closing offers on held NO positions and covering >6 simultaneous positions."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _FakeSideQuote:
+        ticker: str
+        side: str
+        price: float
+        contracts: float
+        closing: bool = False
+        queue_ahead: float = 10.0
+        _net_y: float = 0.25
+
+        def net_yield_day(self, _cfg) -> float:
+            return self._net_y
+
+    pem = _pem()
+    placed: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/portfolio/events/orders"):
+            body = json.loads(request.content.decode())
+            placed.append(body)
+            return httpx.Response(201, json={"order": {"order_id": f"ex-cls-{len(placed)}", "status": "resting"}})
+        return httpx.Response(200, json={"orders": []})
+
+    class StubClient(KalshiClient):
+        def get(self, path: str, **params):
+            if path == "/markets":
+                tickers = str(params.get("tickers", "")).split(",")
+                return {
+                    "markets": [
+                        {"ticker": t, "yes_bid_dollars": "0.5000", "yes_ask_dollars": "0.5400"}
+                        for t in tickers
+                        if t
+                    ]
+                }
+            return {}
+
+    async def scenario() -> None:
+        sc = StubClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "no_only_cls.sqlite"), bankroll_usd=250.0)
+        assert cfg.lp_no_only is True
+        assert cfg.max_closing_offers == 24
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            inner = live.build_execution_runner()
+            assert inner.cfg.lp_no_only is True
+            assert inner.cfg.max_closing_offers == 24
+
+            # 1. Opening LIP filter must reject high-yield YES candidates and keep NO candidates
+            ranked = [
+                _FakeSideQuote(ticker="KXTRUMPACT-T3", side="yes", price=0.65, contracts=20, _net_y=0.50),
+                _FakeSideQuote(ticker="KXSUEZ-T320", side="no", price=0.56, contracts=20, _net_y=0.10),
+            ]
+            filtered = inner._filter_prod_lip_ranked(ranked, now_ts=1_800_000_000.0)
+            assert [c[0] for c in filtered] == ["KXSUEZ-T320"]
+            assert filtered[0][1] == "no"
+
+            # 2. Seven simultaneous open positions (6 NO + 1 YES) must ALL receive closing offers
+            ex_pos: dict[str, float] = {}
+            for i in range(6):
+                t = f"MKT-NO-{i}"
+                inner.net_positions[t] = -10.0
+                ex_pos[t] = -10.0
+            inner.net_positions["MKT-YES-7"] = 10.0
+            ex_pos["MKT-YES-7"] = 10.0
+
+            await inner._unwind_open_inventory(ex_pos)
+            assert len(placed) == 7
+            # Held NO positions must still close via YES bids (Kalshi V2 side == "bid")
+            yes_closes = [p for p in placed if p["ticker"].startswith("MKT-NO-") and p["side"] == "bid"]
+            no_closes = [p for p in placed if p["ticker"] == "MKT-YES-7" and p["side"] == "ask"]
+            assert len(yes_closes) == 6
+            assert len(no_closes) == 1
+        finally:
+            await live.aclose()
+
+    asyncio.run(scenario())

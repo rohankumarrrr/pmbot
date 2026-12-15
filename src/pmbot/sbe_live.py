@@ -99,13 +99,14 @@ class LiveSBEConfig:
     enable_rfq: bool = False
     # Per-engine quote caps
     max_lp_quotes: int = 8
-    max_closing_offers: int = 6
+    max_closing_offers: int = 24
     weather_max_quotes: int = 6
     crypto_max_quotes: int = 4
     contracts_per_side: int = 50
     min_contracts: int = 2
-    # Engine 1 strictly NO-only / high-hurdle YES + quietness
+    # Engine 1 strictly NO-only opening LIP quotes + quietness (closing offers still use YES when unwinding NO)
     prefer_no_side: bool = True
+    lp_no_only: bool = True
     yes_yield_multiplier: float = 3.0
     max_volume_24h: float = 2000.0
     max_day_move: float = 0.08
@@ -504,6 +505,7 @@ class SBELiveRunner:
             contracts_per_side=self.cfg.contracts_per_side,
             min_contracts=self.cfg.min_contracts,
             prefer_no_side=self.cfg.prefer_no_side,
+            lp_no_only=self.cfg.lp_no_only,
             yes_yield_multiplier=self.cfg.yes_yield_multiplier,
             max_volume_24h=self.cfg.max_volume_24h,
             max_day_move=self.cfg.max_day_move,

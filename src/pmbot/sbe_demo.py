@@ -146,12 +146,13 @@ class DemoGateConfig:
     min_free_cash_usd: float = 25.0
     max_quote_usd: float = 4.0
     max_lp_quotes: int = 8
-    max_closing_offers: int = 6
+    max_closing_offers: int = 24
     contracts_per_side: int = 10
     min_contracts: int = 2
     min_bid_price: float = 0.15
     max_bid_price: float = 0.88
     prefer_no_side: bool = True
+    lp_no_only: bool = False
     yes_yield_multiplier: float = 2.0
     logit_gamma: float = 0.006
     unwind_cooldown_s: float = 60.0
@@ -1287,6 +1288,15 @@ class SBEDemoGateRunner:
             committed=committed_tickers,
             held=held_map,
         )
+        return programs, self._filter_prod_lip_ranked(ranked, now_ts)
+
+    def _filter_prod_lip_ranked(
+        self,
+        ranked: Sequence[Any],
+        now_ts: float,
+    ) -> list[tuple[str, str, float, float, float, float]]:
+        """Filter ranked production LIP candidates for quietness, side policy, and quote bounds."""
+        lp_cfg = self._prod_lp_cfg
         out: list[tuple[str, str, float, float, float, float]] = []
         for sq in ranked:
             if sq.closing:
@@ -1295,11 +1305,14 @@ class SBEDemoGateRunner:
             if last_tr is not None and (now_ts - last_tr) < self.cfg.min_entry_quiet_s:
                 continue
             net_y = sq.net_yield_day(lp_cfg)
-            if sq.side == "yes" and self.cfg.prefer_no_side:
-                if sq.price < self.cfg.lp_yes_min_price:
+            if sq.side == "yes":
+                if self.cfg.lp_no_only:
                     continue
-                if net_y < self.cfg.lp_min_yield_day * self.cfg.yes_yield_multiplier:
-                    continue
+                if self.cfg.prefer_no_side:
+                    if sq.price < self.cfg.lp_yes_min_price:
+                        continue
+                    if net_y < self.cfg.lp_min_yield_day * self.cfg.yes_yield_multiplier:
+                        continue
             if sq.price < self.cfg.min_bid_price or sq.price > self.cfg.max_bid_price:
                 continue
             max_c = int(self.cfg.max_quote_usd / max(sq.price, 0.01))
@@ -1309,7 +1322,7 @@ class SBEDemoGateRunner:
             score = net_y + (0.005 if sq.side == "no" else 0.0)
             out.append((sq.ticker, sq.side, round(sq.price, 4), float(qty), score, float(sq.queue_ahead)))
         out.sort(key=lambda x: -x[4])
-        return programs, out
+        return out
 
     async def _lp_refresh_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
