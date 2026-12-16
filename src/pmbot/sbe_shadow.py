@@ -321,7 +321,6 @@ class _PendingRfqOutcome:
     no_bid: float
     deleted_ts: float | None = None
     due_ts: float = 0.0
-    ambiguous: bool = False
     attempts: int = 0
 
 
@@ -1273,19 +1272,8 @@ class SBEShadowEngine:
             created_ts=ts,
         )
         decision = rfq_pricer.generate_rfq_quote(req, self.cfg.rfq)
-        overlaps_existing = False
         if decision.should_quote:
             self.rfqs_quoted += 1
-            for existing in self._pending_rfq_outcomes.values():
-                if existing.market_ticker == event.market_ticker and existing.rfq_id != event.rfq_id:
-                    existing_end = (
-                        existing.deleted_ts
-                        if existing.deleted_ts is not None
-                        else existing.ts + self.cfg.rfq_outcome_fallback_s
-                    )
-                    if ts - 2.0 <= existing_end + 3.0 and existing.ts <= ts + self.cfg.rfq_outcome_fallback_s + 3.0:
-                        existing.ambiguous = True
-                        overlaps_existing = True
         book_emptied = "leg_book_emptied" in decision.rejection_reasons
         if book_emptied:
             self.rfqs_book_emptied += 1
@@ -1316,7 +1304,6 @@ class SBEShadowEngine:
                     no_bid=decision.no_bid,
                     deleted_ts=None,
                     due_ts=ts + self.cfg.rfq_outcome_fallback_s + self.cfg.rfq_outcome_delay_s,
-                    ambiguous=overlaps_existing,
                 )
                 if len(self._pending_rfq_outcomes) > 2000:
                     oldest_id = min(self._pending_rfq_outcomes, key=lambda k: self._pending_rfq_outcomes[k].due_ts)
@@ -1791,8 +1778,6 @@ class SBEShadowEngine:
         )
 
     def _is_rfq_outcome_ambiguous(self, pending: _PendingRfqOutcome, win_start: float, win_end: float) -> bool:
-        if pending.ambiguous:
-            return True
         for other in self._pending_rfq_outcomes.values():
             if other.market_ticker != pending.market_ticker or other.rfq_id == pending.rfq_id:
                 continue

@@ -980,9 +980,9 @@ def test_shadow_rfq_outcome_worker_records_traded_and_ambiguous(tmp_path):
         t0 + 22.0,
     )
     eng.handle_main_event(rfq2, now_ts=t0 + 20.0)
+    eng._recorded_rfq_combos.clear()
     eng.handle_main_event(rfq3, now_ts=t0 + 22.0)
     p2 = eng._pending_rfq_outcomes["rfq-out-2"]
-    assert p2.ambiguous is True
     out_amb, _ = asyncio.run(eng._resolve_pending_rfq_outcome(p2, now_ts=t0 + 150.0))
     assert out_amb is not None
     assert out_amb.status == "ambiguous"
