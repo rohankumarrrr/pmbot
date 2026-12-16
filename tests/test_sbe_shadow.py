@@ -874,3 +874,117 @@ def test_shadow_leg_fetcher_coalesces_batches_and_records_repeat_emptied_combo(t
     assert "LEG-A" not in eng.leg_depth_history
     assert "LEG-B" not in eng.leg_depth_history
     eng.store.close()
+
+
+def test_shadow_rfq_outcome_worker_records_traded_and_ambiguous(tmp_path):
+    import asyncio
+    from pmbot.kalshi.client import KalshiError
+
+    class _TradesFakeClient:
+        def __init__(self, responses):
+            self._responses = responses
+            self.calls = []
+
+        def trades(self, ticker: str = "", min_ts: int | None = None, max_ts: int | None = None, **params):
+            self.calls.append((ticker, min_ts, max_ts))
+            resp = self._responses.pop(0)
+            if isinstance(resp, Exception):
+                raise resp
+            return iter(resp)
+
+    t0 = 1797412000.0
+    fake = _TradesFakeClient(
+        [
+            KalshiError(429, "rate limited", "/markets/trades"),
+            [
+                {
+                    "created_time": "2026-12-16T09:06:41.000000Z",
+                    "count_fp": "10.00",
+                    "taker_outcome_side": "yes",
+                    "yes_price_dollars": "0.3500",
+                    "no_price_dollars": "0.6500",
+                }
+            ],
+        ]
+    )
+    cfg = ShadowConfig(
+        db_path=str(tmp_path / "shadow.sqlite"),
+        tape_dir=str(tmp_path / "tape"),
+        record_tape=False,
+        rfq_outcome_delay_s=5.0,
+        rfq_outcome_min_interval_s=0.0,
+    )
+    eng = SBEShadowEngine(fake, cfg)
+    eng._record_leg_snapshot(rfq_pricer.LegQuote("LEG-A", "EVA-26DEC16AAA", "Sports", "yes", 0.54, 0.56, 200.0, "EVA"), t0)
+    eng._record_leg_snapshot(rfq_pricer.LegQuote("LEG-B", "EVB-26DEC16BBB", "Politics", "yes", 0.59, 0.61, 200.0, "EVB"), t0)
+
+    rfq1 = _make_rfq(
+        "rfq-out-1",
+        "MVE-OUT-1",
+        [sbe.RfqLeg("yes", None, "EVA-26DEC16AAA", "LEG-A"), sbe.RfqLeg("yes", None, "EVB-26DEC16BBB", "LEG-B")],
+        t0,
+    )
+    eng.handle_main_event(rfq1, now_ts=t0)
+    assert "rfq-out-1" in eng._pending_rfq_outcomes
+
+    del1 = sbe.RfqDeletedEvent(
+        sid=1,
+        seq=2,
+        sending_ts_ms=int((t0 + 2.0) * 1000),
+        request_id=0,
+        rfq_id="rfq-out-1",
+        market_ticker="MVE-OUT-1",
+        event_ticker="EV-MVE-OUT-1",
+        rfq_batch_id="",
+        creator_id="a" * 64,
+        deleted_ts_ns=int((t0 + 2.0) * 1e9),
+        contracts=5.0,
+        target_cost=5.0,
+    )
+    eng.handle_main_event(del1, now_ts=t0 + 2.0)
+    pending = eng._pending_rfq_outcomes["rfq-out-1"]
+    assert pending.deleted_ts == t0 + 2.0
+    assert pending.due_ts == t0 + 7.0
+
+    pending.attempts = 1
+    out_429, limited = asyncio.run(eng._resolve_pending_rfq_outcome(pending, now_ts=t0 + 7.0))
+    assert out_429 is None
+    assert limited is True
+
+    pending.attempts = 2
+    out_ok, limited2 = asyncio.run(eng._resolve_pending_rfq_outcome(pending, now_ts=t0 + 9.0))
+    assert out_ok is not None
+    assert limited2 is False
+    assert out_ok.status == "traded"
+    assert out_ok.maker_price == 0.65
+
+    row = eng.store.con.execute("SELECT * FROM sbe_rfq_outcomes WHERE rfq_id='rfq-out-1'").fetchone()
+    assert row is not None
+    assert row["status"] == "traded"
+    assert row["trade_count"] == 1
+    assert row["taker_outcome_side"] == "yes"
+    assert row["maker_price"] == 0.65
+
+    eng._pending_rfq_outcomes.clear()
+    eng._record_leg_snapshot(rfq_pricer.LegQuote("LEG-A", "EVA-26DEC16AAA", "Sports", "yes", 0.54, 0.56, 200.0, "EVA"), t0 + 20.0)
+    rfq2 = _make_rfq(
+        "rfq-out-2",
+        "MVE-OUT-2",
+        [sbe.RfqLeg("yes", None, "EVA-26DEC16AAA", "LEG-A"), sbe.RfqLeg("yes", None, "EVB-26DEC16BBB", "LEG-B")],
+        t0 + 20.0,
+    )
+    rfq3 = _make_rfq(
+        "rfq-out-3",
+        "MVE-OUT-2",
+        [sbe.RfqLeg("yes", None, "EVA-26DEC16AAA", "LEG-A"), sbe.RfqLeg("yes", None, "EVB-26DEC16BBB", "LEG-B")],
+        t0 + 22.0,
+    )
+    eng.handle_main_event(rfq2, now_ts=t0 + 20.0)
+    eng.handle_main_event(rfq3, now_ts=t0 + 22.0)
+    p2 = eng._pending_rfq_outcomes["rfq-out-2"]
+    assert p2.ambiguous is True
+    out_amb, _ = asyncio.run(eng._resolve_pending_rfq_outcome(p2, now_ts=t0 + 150.0))
+    assert out_amb is not None
+    assert out_amb.status == "ambiguous"
+    assert len(fake.calls) == 2
+    eng.store.close()

@@ -6,6 +6,7 @@ import json
 import math
 import re
 import sqlite3
+import statistics
 import subprocess
 import time
 from dataclasses import dataclass, field
@@ -22,6 +23,8 @@ from .readonly_db import ReadOnlySQLite, open_readonly
 
 POST_ADVERSE_ONLY_TS = 1796417700.0
 POST_QUEUE_AHEAD_TS = 1796460840.0
+POST_DEPTH_GUARD_TS = 1797385741.0
+POST_SAME_WINDOW_TS = 1797411330.0
 MIN_PAYOUT_USD = 1.0
 MAX_SERIES_POINTS = 450
 BOT_ORDER_AND_POSITION_LIST_LIMIT = 200
@@ -676,6 +679,20 @@ def collect_sbe_engines(
                FROM sbe_heartbeats
                WHERE ts >= (SELECT COALESCE(MAX(ts), 0) - 3600 FROM sbe_heartbeats)"""
         )
+        has_rfq_outcomes = (
+            db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sbe_rfq_outcomes'")
+            is not None
+        )
+        rfq_outcome_rows = (
+            db.query(
+                """SELECT rfq_ts, status, would_win, gap, winner_margin, our_margin
+                   FROM sbe_rfq_outcomes
+                   WHERE rfq_ts >= ?""",
+                [POST_DEPTH_GUARD_TS],
+            )
+            if has_rfq_outcomes
+            else []
+        )
 
         crypto_fill_rows = [dict(r) for r in db.query("SELECT * FROM sbe_crypto_fills ORDER BY fill_ts ASC")]
         crypto_signal_rows = db.query(
@@ -908,6 +925,37 @@ def collect_sbe_engines(
             }
             for r in rfq_recent_rows
         ],
+    }
+
+    def _summarize_rfq_outcomes(rows: list[sqlite3.Row]) -> dict[str, Any]:
+        counts: collections.Counter[str] = collections.Counter(str(r["status"]) for r in rows)
+        traded = [r for r in rows if r["status"] == "traded"]
+        wins = sum(1 for r in traded if r["would_win"] == 1)
+        ties = sum(1 for r in traded if r["would_win"] == 2)
+        losses = sum(1 for r in traded if r["would_win"] == 0)
+        winner_margins = [float(r["winner_margin"]) * 100.0 for r in traded if r["winner_margin"] is not None]
+        our_margins = [float(r["our_margin"]) * 100.0 for r in traded if r["our_margin"] is not None]
+        gaps = [float(r["gap"]) * 100.0 for r in traded if r["gap"] is not None]
+        return {
+            "checked": len(rows) - counts["error"],
+            "traded": len(traded),
+            "no_trade": counts["no_trade"],
+            "ambiguous": counts["ambiguous"],
+            "errors": counts["error"],
+            "would_win": wins,
+            "ties": ties,
+            "would_lose": losses,
+            "win_pct": round(100.0 * wins / len(traded), 1) if traded else None,
+            "median_winner_margin_cents": round(statistics.median(winner_margins), 1) if winner_margins else None,
+            "median_our_margin_cents": round(statistics.median(our_margins), 1) if our_margins else None,
+            "median_gap_cents": round(statistics.median(gaps), 1) if gaps else None,
+        }
+
+    engine2["outcomes"] = {
+        "after_filter": _summarize_rfq_outcomes(
+            [r for r in rfq_outcome_rows if float(r["rfq_ts"]) >= POST_SAME_WINDOW_TS]
+        ),
+        "all": _summarize_rfq_outcomes(rfq_outcome_rows),
     }
 
     candles_by_index: dict[str, dict[int, dict[str, float]]] = {idx: {} for idx, _ in INDEX_ASSETS}

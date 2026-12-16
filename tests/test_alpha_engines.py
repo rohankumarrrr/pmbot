@@ -11,6 +11,9 @@ from pmbot.engines import (
     DailyObservationSummary,
     LegQuote,
     MetarObservation,
+    RFQ_OUTCOME_LOSS,
+    RFQ_OUTCOME_TIE,
+    RFQ_OUTCOME_WIN,
     RfqAcceptedEvent,
     RfqCreatedEvent,
     RfqDeletedEvent,
@@ -40,6 +43,7 @@ from pmbot.engines import (
     extract_window_key,
     generate_rfq_quote,
     implied_vol_digital,
+    match_rfq_trades,
     parse_event_date,
     parse_metar_remarks,
     poisson_binomial_at_least,
@@ -406,6 +410,177 @@ def test_check_leg_book_emptied_and_rfq_pricer_depth_drop_guard() -> None:
     ]
     d_warmup = generate_rfq_quote(RfqRequest("rfq-warmup", warmup_legs, allowed_leg_misses=0, contracts=5), cfg)
     assert d_warmup.should_quote is True
+
+
+def test_match_rfq_trades_win_loss_tie_no_trade_window_no_side_and_ambiguous() -> None:
+    t0 = 1797398602.5
+    del_ts = 1797398604.5
+
+    win = match_rfq_trades(
+        rfq_id="rfq-win",
+        ts=t0,
+        deleted_ts=del_ts,
+        p_mid=0.0244,
+        yes_bid=0.0,
+        no_bid=0.93,
+        trades=[
+            {
+                "created_time": "2026-12-16T05:23:22.004144Z",
+                "count_fp": "10.00",
+                "taker_outcome_side": "yes",
+                "yes_price_dollars": "0.2550",
+                "no_price_dollars": "0.7450",
+            },
+            {
+                "created_time": "2026-12-16T05:23:24.000000Z",
+                "count_fp": "30.00",
+                "taker_outcome_side": "yes",
+                "yes_price_dollars": "0.2150",
+                "no_price_dollars": "0.7850",
+            },
+        ],
+    )
+    assert win.status == "traded"
+    assert win.trade_count == 2
+    assert win.contracts == pytest.approx(40.0)
+    assert win.taker_outcome_side == "yes"
+    assert win.maker_price == pytest.approx(0.775)
+    assert win.our_bid == pytest.approx(0.93)
+    assert win.would_win == RFQ_OUTCOME_WIN
+    assert win.gap == pytest.approx(0.775 - 0.93)
+    assert win.winner_margin == pytest.approx((1.0 - 0.0244) - 0.775)
+    assert win.our_margin == pytest.approx((1.0 - 0.0244) - 0.93)
+
+    loss = match_rfq_trades(
+        rfq_id="rfq-loss",
+        ts=t0,
+        deleted_ts=del_ts,
+        p_mid=0.30,
+        yes_bid=0.25,
+        no_bid=0.65,
+        trades=[
+            {
+                "created_time": "2026-12-16T05:23:23.000000Z",
+                "count_fp": "5.00",
+                "taker_outcome_side": "yes",
+                "yes_price_dollars": "0.3030",
+                "no_price_dollars": "0.6970",
+            }
+        ],
+    )
+    assert loss.status == "traded"
+    assert loss.would_win == RFQ_OUTCOME_LOSS
+    assert loss.gap == pytest.approx(0.047)
+    assert loss.winner_margin == pytest.approx(0.003)
+    assert loss.our_margin == pytest.approx(0.05)
+
+    tie = match_rfq_trades(
+        rfq_id="rfq-tie",
+        ts=t0,
+        deleted_ts=del_ts,
+        p_mid=0.30,
+        yes_bid=0.25,
+        no_bid=0.65,
+        trades=[
+            {
+                "created_time": "2026-12-16T05:23:23.000000Z",
+                "count_fp": "5.00",
+                "taker_outcome_side": "yes",
+                "yes_price_dollars": "0.3495",
+                "no_price_dollars": "0.6505",
+            }
+        ],
+    )
+    assert tie.status == "traded"
+    assert tie.would_win == RFQ_OUTCOME_TIE
+    assert tie.would_win not in (RFQ_OUTCOME_WIN, RFQ_OUTCOME_LOSS)
+
+    no_trade = match_rfq_trades(
+        rfq_id="rfq-none",
+        ts=t0,
+        deleted_ts=del_ts,
+        p_mid=0.30,
+        yes_bid=0.25,
+        no_bid=0.65,
+        trades=[],
+    )
+    assert no_trade.status == "no_trade"
+    assert no_trade.trade_count == 0
+    assert no_trade.would_win is None
+
+    outside = match_rfq_trades(
+        rfq_id="rfq-outside",
+        ts=t0,
+        deleted_ts=del_ts,
+        p_mid=0.30,
+        yes_bid=0.25,
+        no_bid=0.65,
+        trades=[
+            {
+                "created_time": "2026-12-16T05:23:19.000000Z",
+                "count_fp": "5.00",
+                "taker_outcome_side": "yes",
+                "yes_price_dollars": "0.3500",
+                "no_price_dollars": "0.6500",
+            },
+            {
+                "created_time": "2026-12-16T05:23:28.500000Z",
+                "count_fp": "5.00",
+                "taker_outcome_side": "yes",
+                "yes_price_dollars": "0.3500",
+                "no_price_dollars": "0.6500",
+            },
+        ],
+    )
+    assert outside.status == "no_trade"
+    assert outside.trade_count == 0
+
+    buyer_no = match_rfq_trades(
+        rfq_id="rfq-buy-no",
+        ts=t0,
+        deleted_ts=None,
+        p_mid=0.40,
+        yes_bid=0.35,
+        no_bid=0.55,
+        trades=[
+            {
+                "created_time": "2026-12-16T05:24:22.000000Z",
+                "count_fp": "12.00",
+                "taker_outcome_side": "no",
+                "yes_price_dollars": "0.3200",
+                "no_price_dollars": "0.6800",
+            }
+        ],
+    )
+    assert buyer_no.status == "traded"
+    assert buyer_no.taker_outcome_side == "no"
+    assert buyer_no.maker_price == pytest.approx(0.32)
+    assert buyer_no.our_bid == pytest.approx(0.35)
+    assert buyer_no.would_win == RFQ_OUTCOME_WIN
+    assert buyer_no.gap == pytest.approx(-0.03)
+    assert buyer_no.winner_margin == pytest.approx(0.08)
+    assert buyer_no.our_margin == pytest.approx(0.05)
+
+    amb = match_rfq_trades(
+        rfq_id="rfq-amb",
+        ts=t0,
+        deleted_ts=del_ts,
+        p_mid=0.30,
+        yes_bid=0.25,
+        no_bid=0.65,
+        trades=[
+            {
+                "created_time": "2026-12-16T05:23:23.000000Z",
+                "count_fp": "5.00",
+                "taker_outcome_side": "yes",
+                "yes_price_dollars": "0.3500",
+                "no_price_dollars": "0.6500",
+            }
+        ],
+        ambiguous=True,
+    )
+    assert amb.status == "ambiguous"
+    assert amb.would_win is None
 
 
 def test_tick_buffer_5hz_subsampling_and_realized_vol() -> None:

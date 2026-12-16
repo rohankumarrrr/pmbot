@@ -458,11 +458,70 @@
     );
   };
 
+  const fmtMarginCents = (c) => {
+    if (c == null || Number.isNaN(Number(c))) return "--";
+    const val = Number(c);
+    return `${Number(Math.abs(val).toFixed(1))}¢`;
+  };
+
+  const renderOutcomes = (e2) => {
+    const host = $("e2-outcomes");
+    if (!host) return;
+    host.textContent = "";
+    const out = e2.outcomes || {};
+    const cur = out.after_filter || {};
+    const all = out.all || {};
+    const useCur = Number(cur.checked || 0) > 0;
+    const bucket = useCur ? cur : all;
+    const checked = Number(bucket.checked || 0);
+    const traded = Number(bucket.traded || 0);
+    const wins = Number(bucket.would_win || 0);
+    const ties = Number(bucket.ties || 0);
+
+    if (!checked) {
+      host.append(emptyState("Waiting for the first answered requests to close so we can check Kalshi's public trades."));
+      return;
+    }
+
+    const lead = el("p", "e2-outcomes-lead");
+    if (traded > 0) {
+      const tieNote = ties ? ` (plus ${fmtNum(ties)} ${ties === 1 ? "tie" : "ties"})` : "";
+      const winMargin = fmtMarginCents(bucket.median_winner_margin_cents);
+      const ourMargin = fmtMarginCents(bucket.median_our_margin_cents);
+      lead.textContent = `Of ${fmtNum(traded)} ${traded === 1 ? "request" : "requests"} Engine 2 would have quoted that someone traded, it would have won ${fmtNum(wins)}${tieNote}. The winning prices were typically ${winMargin} from fair; Engine 2 asks ${ourMargin}.`;
+    } else {
+      lead.textContent = `Checked ${fmtNum(checked)} recent ${checked === 1 ? "request" : "requests"} Engine 2 would have quoted; none of them traded yet.`;
+    }
+    host.append(lead);
+
+    const stats = el("dl", "e2-outcomes-stats");
+    const cells = [
+      { label: "Checked", value: fmtNum(checked) },
+      { label: "Traded by someone", value: fmtNum(traded) },
+      { label: "We would have won", value: traded ? `${fmtNum(wins)} (${fmtPct(bucket.win_pct)})` : "0" },
+      { label: "Winner's cushion", value: fmtMarginCents(bucket.median_winner_margin_cents) },
+      { label: "Engine 2's cushion", value: fmtMarginCents(bucket.median_our_margin_cents) },
+    ];
+    for (const c of cells) {
+      const box = el("div", "e2-outcomes-stat");
+      box.append(el("dt", null, c.label), el("dd", null, c.value));
+      stats.append(box);
+    }
+    host.append(stats);
+
+    if (useCur && Number(all.traded || 0) > traded) {
+      const note = el("p", "e2-outcomes-note");
+      note.textContent = `Showing requests under the current rules. Including earlier checked bundles before the 15-minute rule: ${fmtNum(all.would_win || 0)} wins out of ${fmtNum(all.traded || 0)} traded.`;
+      host.append(note);
+    }
+  };
+
   const renderEngine2 = () => {
     const snap = state.snapshot;
     if (!snap || !snap.sbe) return;
     const e2 = snap.sbe.engine2_rfq || {};
     renderKpis(e2);
+    renderOutcomes(e2);
     renderFunnel(e2);
     renderSpread(e2);
     renderLegs(e2);

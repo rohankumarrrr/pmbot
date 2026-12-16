@@ -94,6 +94,14 @@ def _build_synthetic_sbe_db(path: Path) -> None:
         """INSERT INTO sbe_rfq_signals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         ("rfq-2", t0 + 5, "SYNTH-MVE-2", "KXMVECROSS-R", 2, 0, 5, 5.0, 0.49, 0.50, 0.51, 0.0, 0.0, 0, '["no_bid"]', "[]", None),
     )
+    con.execute(
+        """INSERT INTO sbe_rfq_outcomes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        ("rfq-1", "SYNTH-MVE-1", 1797412000.0, 1797412002.0, 1797412007.0, "traded", 1, 10.0, "yes", 0.797, 0.76, 0, 0.037, 0.003, 0.04, None),
+    )
+    con.execute(
+        """INSERT INTO sbe_rfq_outcomes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        ("rfq-win", "SYNTH-MVE-3", 1797412010.0, 1797412012.0, 1797412017.0, "traded", 1, 5.0, "yes", 0.70, 0.76, 1, -0.06, 0.10, 0.04, None),
+    )
     for i in range(6):
         ev = f"KXBTCD-SYNTH{i}"
         tk = f"{ev}-T50000"
@@ -252,6 +260,12 @@ def test_sbe_engines_collector_deduplicates_ghosts_and_computes_bootstrap_ci(tmp
     e2 = res["engine2_rfq"]
     assert e2["dedup_evaluated"] == 2
     assert e2["dedup_quoted"] == 1
+    out_after = e2["outcomes"]["after_filter"]
+    assert out_after["checked"] == 2
+    assert out_after["traded"] == 2
+    assert out_after["would_win"] == 1
+    assert out_after["would_lose"] == 1
+    assert out_after["median_our_margin_cents"] == pytest.approx(4.0)
 
     e3_qa = res["engine3_crypto"]["cohorts"]["post_queue_ahead"]
     assert e3_qa["shielded"]["summary"]["trades"] == 6

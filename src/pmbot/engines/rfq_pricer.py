@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import datetime as dt
 import math
 import re
 import statistics
 from dataclasses import dataclass, field
-from typing import Literal, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 from ..kalshi.fees import fee_per_contract, fee_rate, order_fee
 
 Side = Literal["yes", "no"]
+
+RFQ_OUTCOME_LOSS = 0
+RFQ_OUTCOME_WIN = 1
+RFQ_OUTCOME_TIE = 2
 
 _GAME_KEY_RE = re.compile(r"^\d{2}[A-Z]{3}\d{2}[A-Z]{3,}$")
 
@@ -138,6 +143,186 @@ class RfqQuoteDecision:
     kelly_notional_yes: float
     kelly_notional_no: float
     rejection_reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RfqTradeOutcome:
+    rfq_id: str
+    status: str
+    trade_count: int = 0
+    contracts: float = 0.0
+    taker_outcome_side: str | None = None
+    maker_price: float | None = None
+    our_bid: float | None = None
+    would_win: int | None = None
+    gap: float | None = None
+    winner_margin: float | None = None
+    our_margin: float | None = None
+    window_start_ts: float = 0.0
+    window_end_ts: float = 0.0
+    error_detail: str | None = None
+
+
+def _parse_trade_ts(trade: Mapping[str, Any]) -> float | None:
+    raw = trade.get("created_time")
+    if isinstance(raw, str) and raw:
+        try:
+            text = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+            return dt.datetime.fromisoformat(text).timestamp()
+        except ValueError:
+            return None
+    for key in ("ts", "created_ts"):
+        val = trade.get(key)
+        if val is not None:
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _parse_trade_volume(trade: Mapping[str, Any]) -> float:
+    for key in ("count_fp", "count"):
+        val = trade.get(key)
+        if val not in (None, ""):
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return 0.0
+    return 0.0
+
+
+def _parse_trade_maker_price(trade: Mapping[str, Any], taker_side: str) -> float | None:
+    other = "no" if taker_side == "yes" else "yes"
+    primary_key = f"{other}_price_dollars"
+    fallback_key = f"{taker_side}_price_dollars"
+    raw = trade.get(primary_key)
+    if raw not in (None, ""):
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return None
+    raw_fb = trade.get(fallback_key)
+    if raw_fb not in (None, ""):
+        try:
+            return 1.0 - float(raw_fb)
+        except (TypeError, ValueError):
+            return None
+    cents_key = f"{other}_price"
+    raw_c = trade.get(cents_key)
+    if raw_c not in (None, ""):
+        try:
+            val = float(raw_c)
+            return val / 100.0 if val > 1.0 else val
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def match_rfq_trades(
+    rfq_id: str,
+    ts: float,
+    deleted_ts: float | None,
+    p_mid: float,
+    yes_bid: float,
+    no_bid: float,
+    trades: Sequence[Mapping[str, Any]],
+    *,
+    ambiguous: bool = False,
+    pre_window_s: float = 2.0,
+    post_window_s: float = 3.0,
+    fallback_duration_s: float = 120.0,
+    tie_tol: float = 0.001,
+) -> RfqTradeOutcome:
+    end_ts = deleted_ts if deleted_ts is not None else ts + fallback_duration_s
+    win_start = ts - pre_window_s
+    win_end = end_ts + post_window_s
+
+    if ambiguous:
+        return RfqTradeOutcome(
+            rfq_id=rfq_id,
+            status="ambiguous",
+            window_start_ts=win_start,
+            window_end_ts=win_end,
+        )
+
+    matched: list[tuple[str, float, float]] = []
+    for tr in trades:
+        tr_ts = _parse_trade_ts(tr)
+        if tr_ts is None or tr_ts < win_start - 1e-9 or tr_ts > win_end + 1e-9:
+            continue
+        vol = _parse_trade_volume(tr)
+        if vol <= 0.0:
+            continue
+        raw_side = tr.get("taker_outcome_side") or tr.get("taker_side")
+        taker_side = str(raw_side or "").strip().lower()
+        if taker_side not in ("yes", "no"):
+            continue
+        maker_p = _parse_trade_maker_price(tr, taker_side)
+        if maker_p is None or not (0.0 <= maker_p <= 1.0):
+            continue
+        matched.append((taker_side, vol, maker_p))
+
+    if not matched:
+        return RfqTradeOutcome(
+            rfq_id=rfq_id,
+            status="no_trade",
+            window_start_ts=win_start,
+            window_end_ts=win_end,
+        )
+
+    sides = {m[0] for m in matched}
+    total_vol = sum(m[1] for m in matched)
+    if len(sides) > 1:
+        return RfqTradeOutcome(
+            rfq_id=rfq_id,
+            status="ambiguous",
+            trade_count=len(matched),
+            contracts=round(total_vol, 6),
+            window_start_ts=win_start,
+            window_end_ts=win_end,
+        )
+
+    taker_side = next(iter(sides))
+    maker_vwap = sum(m[1] * m[2] for m in matched) / total_vol
+    if taker_side == "yes":
+        our_bid = no_bid
+        fair_maker = 1.0 - p_mid
+    else:
+        our_bid = yes_bid
+        fair_maker = p_mid
+
+    if our_bid <= 0.0:
+        would_win = RFQ_OUTCOME_LOSS
+        gap = None
+        our_margin = None
+    else:
+        diff = our_bid - maker_vwap
+        if abs(diff) <= tie_tol + 1e-12:
+            would_win = RFQ_OUTCOME_TIE
+        elif diff > tie_tol:
+            would_win = RFQ_OUTCOME_WIN
+        else:
+            would_win = RFQ_OUTCOME_LOSS
+        gap = round(maker_vwap - our_bid, 6)
+        our_margin = round(fair_maker - our_bid, 6)
+
+    winner_margin = round(fair_maker - maker_vwap, 6)
+    return RfqTradeOutcome(
+        rfq_id=rfq_id,
+        status="traded",
+        trade_count=len(matched),
+        contracts=round(total_vol, 6),
+        taker_outcome_side=taker_side,
+        maker_price=round(maker_vwap, 6),
+        our_bid=round(our_bid, 6),
+        would_win=would_win,
+        gap=gap,
+        winner_margin=winner_margin,
+        our_margin=our_margin,
+        window_start_ts=win_start,
+        window_end_ts=win_end,
+    )
 
 
 def extract_game_key(event_ticker: str) -> str | None:

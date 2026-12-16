@@ -15,7 +15,7 @@ from typing import Any
 from . import catalog, lp
 from .engines import crypto_pricer, rfq_pricer, weather_anchor
 from .kalshi import sbe
-from .kalshi.client import KalshiClient, count, dollars
+from .kalshi.client import KalshiClient, KalshiError, count, dollars
 from .kalshi.ws import KalshiSBEStream
 from .orderbook import BookManager
 from .recorder import SBERecorder
@@ -170,6 +170,29 @@ CREATE TABLE IF NOT EXISTS sbe_weather_ensembles (
     members_json TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS sbe_rfq_outcomes (
+    rfq_id TEXT PRIMARY KEY,
+    market_ticker TEXT NOT NULL,
+    rfq_ts REAL NOT NULL,
+    deleted_ts REAL,
+    checked_ts REAL NOT NULL,
+    status TEXT NOT NULL,
+    trade_count INTEGER NOT NULL DEFAULT 0,
+    contracts REAL NOT NULL DEFAULT 0.0,
+    taker_outcome_side TEXT,
+    maker_price REAL,
+    our_bid REAL,
+    would_win INTEGER,
+    gap REAL,
+    winner_margin REAL,
+    our_margin REAL,
+    error_detail TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_rfq_signals_market_ts ON sbe_rfq_signals(market_ticker, ts);
+CREATE INDEX IF NOT EXISTS idx_rfq_outcomes_ts ON sbe_rfq_outcomes(rfq_ts);
+CREATE INDEX IF NOT EXISTS idx_rfq_outcomes_status ON sbe_rfq_outcomes(status);
+
 CREATE TABLE IF NOT EXISTS sbe_heartbeats (
     ts REAL PRIMARY KEY,
     events_total INTEGER NOT NULL,
@@ -217,6 +240,10 @@ class ShadowConfig:
     default_leg_ttl_s: float = 120.0
     leg_fetch_coalesce_s: float = 0.25
     leg_fetch_min_interval_s: float = 0.25
+    rfq_outcome_delay_s: float = 5.0
+    rfq_outcome_fallback_s: float = 120.0
+    rfq_outcome_min_interval_s: float = 1.0
+    enable_rfq_outcomes: bool = True
     shield: ShieldConfig = field(default_factory=ShieldConfig)
     rfq: rfq_pricer.RfqPricerConfig = field(
         default_factory=lambda: rfq_pricer.RfqPricerConfig(
@@ -284,12 +311,27 @@ class _CryptoGhostOrder:
     queue_ahead: float = 0.0
 
 
+@dataclass(slots=True)
+class _PendingRfqOutcome:
+    rfq_id: str
+    market_ticker: str
+    ts: float
+    p_mid: float
+    yes_bid: float
+    no_bid: float
+    deleted_ts: float | None = None
+    due_ts: float = 0.0
+    ambiguous: bool = False
+    attempts: int = 0
+
+
 class ShadowStore:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.con = sqlite3.connect(self.path, check_same_thread=False)
+        self.con = sqlite3.connect(self.path, timeout=30.0, check_same_thread=False)
         self.con.row_factory = sqlite3.Row
+        self.con.execute("PRAGMA busy_timeout=30000;")
         self.con.executescript(SCHEMA_SQL)
         self.con.commit()
 
@@ -430,6 +472,62 @@ class ShadowStore:
             "UPDATE sbe_rfq_signals SET deleted_ts=? WHERE rfq_id=? AND deleted_ts IS NULL",
             [ts, rfq_id],
         )
+
+    def has_overlapping_quoteable_rfq(
+        self,
+        rfq_id: str,
+        market_ticker: str,
+        window_start: float,
+        window_end: float,
+        fallback_duration_s: float = 120.0,
+    ) -> bool:
+        row = self.con.execute(
+            """SELECT 1
+               FROM sbe_rfq_signals
+               WHERE should_quote = 1
+                 AND market_ticker = ?
+                 AND rfq_id != ?
+                 AND ts <= ?
+                 AND COALESCE(deleted_ts, ts + ?) >= ?
+               LIMIT 1""",
+            [market_ticker, rfq_id, window_end, fallback_duration_s, window_start],
+        ).fetchone()
+        return row is not None
+
+    def insert_rfq_outcome(
+        self,
+        outcome: rfq_pricer.RfqTradeOutcome,
+        market_ticker: str,
+        rfq_ts: float,
+        deleted_ts: float | None,
+        checked_ts: float,
+    ) -> None:
+        self.con.execute(
+            """INSERT OR REPLACE INTO sbe_rfq_outcomes
+               (rfq_id, market_ticker, rfq_ts, deleted_ts, checked_ts, status,
+                trade_count, contracts, taker_outcome_side, maker_price, our_bid,
+                would_win, gap, winner_margin, our_margin, error_detail)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            [
+                outcome.rfq_id,
+                market_ticker,
+                rfq_ts,
+                deleted_ts,
+                checked_ts,
+                outcome.status,
+                outcome.trade_count,
+                outcome.contracts,
+                outcome.taker_outcome_side,
+                outcome.maker_price,
+                outcome.our_bid,
+                outcome.would_win,
+                outcome.gap,
+                outcome.winner_margin,
+                outcome.our_margin,
+                outcome.error_detail,
+            ],
+        )
+        self.con.commit()
 
     def insert_crypto_signal(
         self,
@@ -728,6 +826,7 @@ class SBEShadowEngine:
         self._queued_leg_tickers: set[str] = set()
         self._recorded_rfq_ids: set[str] = set()
         self._recorded_rfq_combos: set[str] = set()
+        self._pending_rfq_outcomes: dict[str, _PendingRfqOutcome] = {}
         self._last_rfq_db_ts: float = 0.0
 
         self.cf_buffers: dict[str, crypto_pricer.TickBuffer] = {
@@ -749,6 +848,7 @@ class SBEShadowEngine:
         self.rfqs_independent = 0
         self.rfqs_quoted = 0
         self.rfqs_book_emptied = 0
+        self.rfq_outcomes_checked = 0
         self.cf_ticks = 0
         self.crypto_signals_count = 0
         self.weather_signals_count = 0
@@ -1086,6 +1186,10 @@ class SBEShadowEngine:
             if item.rfq_id in self._recorded_rfq_ids:
                 self.store.mark_rfq_deleted(item.rfq_id, ts)
                 self._recorded_rfq_ids.discard(item.rfq_id)
+            pending = self._pending_rfq_outcomes.get(item.rfq_id)
+            if pending is not None and pending.deleted_ts is None:
+                pending.deleted_ts = ts
+                pending.due_ts = ts + self.cfg.rfq_outcome_delay_s
 
     def _leg_ttl_s(self, leg: rfq_pricer.LegQuote) -> float:
         if leg.category.strip().lower() == "sports":
@@ -1169,8 +1273,19 @@ class SBEShadowEngine:
             created_ts=ts,
         )
         decision = rfq_pricer.generate_rfq_quote(req, self.cfg.rfq)
+        overlaps_existing = False
         if decision.should_quote:
             self.rfqs_quoted += 1
+            for existing in self._pending_rfq_outcomes.values():
+                if existing.market_ticker == event.market_ticker and existing.rfq_id != event.rfq_id:
+                    existing_end = (
+                        existing.deleted_ts
+                        if existing.deleted_ts is not None
+                        else existing.ts + self.cfg.rfq_outcome_fallback_s
+                    )
+                    if ts - 2.0 <= existing_end + 3.0 and existing.ts <= ts + self.cfg.rfq_outcome_fallback_s + 3.0:
+                        existing.ambiguous = True
+                        overlaps_existing = True
         book_emptied = "leg_book_emptied" in decision.rejection_reasons
         if book_emptied:
             self.rfqs_book_emptied += 1
@@ -1191,6 +1306,21 @@ class SBEShadowEngine:
             if len(self._recorded_rfq_combos) > 5000:
                 self._recorded_rfq_combos.clear()
             self._last_rfq_db_ts = ts
+            if decision.should_quote and self.cfg.enable_rfq_outcomes:
+                self._pending_rfq_outcomes[event.rfq_id] = _PendingRfqOutcome(
+                    rfq_id=event.rfq_id,
+                    market_ticker=event.market_ticker,
+                    ts=ts,
+                    p_mid=decision.bounds.p_mid if decision.bounds else 0.0,
+                    yes_bid=decision.yes_bid,
+                    no_bid=decision.no_bid,
+                    deleted_ts=None,
+                    due_ts=ts + self.cfg.rfq_outcome_fallback_s + self.cfg.rfq_outcome_delay_s,
+                    ambiguous=overlaps_existing,
+                )
+                if len(self._pending_rfq_outcomes) > 2000:
+                    oldest_id = min(self._pending_rfq_outcomes, key=lambda k: self._pending_rfq_outcomes[k].due_ts)
+                    self._pending_rfq_outcomes.pop(oldest_id, None)
 
     def _prune_crypto_cancelled_and_ghosts(self, ts: float) -> None:
         done = [
@@ -1651,6 +1781,146 @@ class SBEShadowEngine:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.weather_refresh_s)
 
+    def _fetch_rfq_trades(self, market_ticker: str, win_start: float, win_end: float) -> list[dict[str, Any]]:
+        return list(
+            self.client.trades(
+                ticker=market_ticker,
+                min_ts=int(win_start) - 1,
+                max_ts=int(win_end) + 2,
+            )
+        )
+
+    def _is_rfq_outcome_ambiguous(self, pending: _PendingRfqOutcome, win_start: float, win_end: float) -> bool:
+        if pending.ambiguous:
+            return True
+        for other in self._pending_rfq_outcomes.values():
+            if other.market_ticker != pending.market_ticker or other.rfq_id == pending.rfq_id:
+                continue
+            other_end = (
+                other.deleted_ts
+                if other.deleted_ts is not None
+                else other.ts + self.cfg.rfq_outcome_fallback_s
+            )
+            if other.ts <= win_end and other_end >= win_start:
+                return True
+        return self.store.has_overlapping_quoteable_rfq(
+            pending.rfq_id,
+            pending.market_ticker,
+            win_start,
+            win_end,
+            fallback_duration_s=self.cfg.rfq_outcome_fallback_s,
+        )
+
+    async def _resolve_pending_rfq_outcome(
+        self,
+        pending: _PendingRfqOutcome,
+        now_ts: float | None = None,
+    ) -> tuple[rfq_pricer.RfqTradeOutcome | None, bool]:
+        ts_now = time.time() if now_ts is None else now_ts
+        end_ts = (
+            pending.deleted_ts
+            if pending.deleted_ts is not None
+            else pending.ts + self.cfg.rfq_outcome_fallback_s
+        )
+        win_start = pending.ts - 2.0
+        win_end = end_ts + 3.0
+        ambiguous = self._is_rfq_outcome_ambiguous(pending, win_start, win_end)
+        if ambiguous:
+            outcome = rfq_pricer.match_rfq_trades(
+                rfq_id=pending.rfq_id,
+                ts=pending.ts,
+                deleted_ts=pending.deleted_ts,
+                p_mid=pending.p_mid,
+                yes_bid=pending.yes_bid,
+                no_bid=pending.no_bid,
+                trades=(),
+                ambiguous=True,
+                fallback_duration_s=self.cfg.rfq_outcome_fallback_s,
+            )
+            self.store.insert_rfq_outcome(outcome, pending.market_ticker, pending.ts, pending.deleted_ts, ts_now)
+            self.rfq_outcomes_checked += 1
+            return outcome, False
+        try:
+            trades = await asyncio.to_thread(self._fetch_rfq_trades, pending.market_ticker, win_start, win_end)
+        except KalshiError as exc:
+            if exc.status == 429 and pending.attempts < 3:
+                return None, True
+            outcome = rfq_pricer.RfqTradeOutcome(
+                rfq_id=pending.rfq_id,
+                status="error",
+                window_start_ts=win_start,
+                window_end_ts=win_end,
+                error_detail=str(exc)[:300],
+            )
+            self.store.insert_rfq_outcome(outcome, pending.market_ticker, pending.ts, pending.deleted_ts, ts_now)
+            self.rfq_outcomes_checked += 1
+            return outcome, exc.status == 429
+        except Exception as exc:
+            outcome = rfq_pricer.RfqTradeOutcome(
+                rfq_id=pending.rfq_id,
+                status="error",
+                window_start_ts=win_start,
+                window_end_ts=win_end,
+                error_detail=repr(exc)[:300],
+            )
+            self.store.insert_rfq_outcome(outcome, pending.market_ticker, pending.ts, pending.deleted_ts, ts_now)
+            self.rfq_outcomes_checked += 1
+            return outcome, False
+
+        outcome = rfq_pricer.match_rfq_trades(
+            rfq_id=pending.rfq_id,
+            ts=pending.ts,
+            deleted_ts=pending.deleted_ts,
+            p_mid=pending.p_mid,
+            yes_bid=pending.yes_bid,
+            no_bid=pending.no_bid,
+            trades=trades,
+            ambiguous=False,
+            fallback_duration_s=self.cfg.rfq_outcome_fallback_s,
+        )
+        self.store.insert_rfq_outcome(outcome, pending.market_ticker, pending.ts, pending.deleted_ts, ts_now)
+        self.rfq_outcomes_checked += 1
+        return outcome, False
+
+    async def _rfq_outcome_loop(self, stop_event: asyncio.Event) -> None:
+        last_call_mono = 0.0
+        backoff_s = 0.0
+        while not stop_event.is_set():
+            if not self.cfg.enable_rfq_outcomes or not self._pending_rfq_outcomes:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(stop_event.wait(), timeout=1.0)
+                continue
+            now_ts = time.time()
+            due_items = [p for p in self._pending_rfq_outcomes.values() if p.due_ts <= now_ts]
+            if not due_items:
+                next_due = min(p.due_ts for p in self._pending_rfq_outcomes.values())
+                wait_s = min(1.0, max(0.05, next_due - now_ts))
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(stop_event.wait(), timeout=wait_s)
+                continue
+            due_items.sort(key=lambda p: p.due_ts)
+            pending = due_items[0]
+            min_gap = max(self.cfg.rfq_outcome_min_interval_s, backoff_s)
+            if min_gap > 0.0 and last_call_mono > 0.0:
+                rem = min_gap - (time.monotonic() - last_call_mono)
+                if rem > 0.0:
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(stop_event.wait(), timeout=rem)
+                    if stop_event.is_set():
+                        break
+            last_call_mono = time.monotonic()
+            pending.attempts += 1
+            outcome, rate_limited = await self._resolve_pending_rfq_outcome(pending)
+            if rate_limited:
+                backoff_s = min(60.0, max(2.0, backoff_s * 2.0 if backoff_s > 0.0 else 2.0))
+                if outcome is None:
+                    pending.due_ts = time.time() + backoff_s
+                else:
+                    self._pending_rfq_outcomes.pop(pending.rfq_id, None)
+            else:
+                backoff_s = 0.0
+                self._pending_rfq_outcomes.pop(pending.rfq_id, None)
+
     async def _heartbeat_loop(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             with contextlib.suppress(asyncio.TimeoutError):
@@ -1767,6 +2037,7 @@ class SBEShadowEngine:
             asyncio.create_task(self._run_feeds_stream(feeds_ws, stop_event)),
             asyncio.create_task(self._lp_refresh_loop(main_ws, stop_event)),
             asyncio.create_task(self._leg_fetcher_loop(stop_event)),
+            asyncio.create_task(self._rfq_outcome_loop(stop_event)),
             asyncio.create_task(self._crypto_loop(main_ws, stop_event)),
             asyncio.create_task(self._weather_loop(stop_event)),
             asyncio.create_task(self._heartbeat_loop(stop_event)),
