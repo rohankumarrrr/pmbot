@@ -213,6 +213,10 @@ class ShadowConfig:
     max_tape_bytes: int = 2 * 1024 * 1024 * 1024
     record_tape: bool = True
     duration_s: float | None = None
+    sports_leg_ttl_s: float = 15.0
+    default_leg_ttl_s: float = 120.0
+    leg_fetch_coalesce_s: float = 0.25
+    leg_fetch_min_interval_s: float = 0.25
     shield: ShieldConfig = field(default_factory=ShieldConfig)
     rfq: rfq_pricer.RfqPricerConfig = field(
         default_factory=lambda: rfq_pricer.RfqPricerConfig(
@@ -364,15 +368,37 @@ class ShadowStore:
         event: sbe.RfqCreatedEvent,
         decision: rfq_pricer.RfqQuoteDecision,
         ts: float,
+        evaluated_legs: list[rfq_pricer.LegQuote] | None = None,
+        snapshot_ages: list[float] | None = None,
     ) -> None:
         bounds = decision.bounds
         p_low = bounds.p_low if bounds else 0.0
         p_mid = bounds.p_mid if bounds else 0.0
         p_high = bounds.p_high if bounds else 0.0
-        legs_data = [
-            {"side": leg.side, "event": leg.event_ticker, "market": leg.market_ticker}
-            for leg in event.legs
-        ]
+        legs_data: list[dict[str, Any]] = []
+        for idx, leg in enumerate(event.legs):
+            entry: dict[str, Any] = {
+                "side": leg.side,
+                "event": leg.event_ticker,
+                "market": leg.market_ticker,
+            }
+            if evaluated_legs is not None and idx < len(evaluated_legs):
+                lq = evaluated_legs[idx]
+                age_s = (
+                    snapshot_ages[idx]
+                    if snapshot_ages is not None and idx < len(snapshot_ages)
+                    else None
+                )
+                entry["bid"] = round(lq.leg_bid, 6)
+                entry["ask"] = round(lq.leg_ask, 6)
+                entry["depth"] = round(lq.depth, 4)
+                entry["trailing_median"] = (
+                    round(lq.trailing_median_depth, 4)
+                    if lq.trailing_median_depth is not None
+                    else None
+                )
+                entry["snapshot_age_s"] = round(age_s, 3) if age_s is not None else None
+            legs_data.append(entry)
         self.con.execute(
             """INSERT OR IGNORE INTO sbe_rfq_signals
                (rfq_id, ts, market_ticker, collection_ticker, leg_count, allowed_leg_misses,
@@ -695,6 +721,9 @@ class SBEShadowEngine:
         self._last_accrued_by_ticker: dict[str, float] = {}
 
         self.leg_cache: dict[str, tuple[float, rfq_pricer.LegQuote]] = {}
+        self.leg_depth_history: dict[str, collections.deque[tuple[float, float]]] = {}
+        self.series_categories: dict[str, str] = {}
+        self._series_categories_attempted_ts: float = 0.0
         self._leg_fetch_queue: asyncio.Queue[str] = asyncio.Queue(maxsize=2000)
         self._queued_leg_tickers: set[str] = set()
         self._recorded_rfq_ids: set[str] = set()
@@ -719,6 +748,7 @@ class SBEShadowEngine:
         self.rfqs_seen = 0
         self.rfqs_independent = 0
         self.rfqs_quoted = 0
+        self.rfqs_book_emptied = 0
         self.cf_ticks = 0
         self.crypto_signals_count = 0
         self.weather_signals_count = 0
@@ -732,6 +762,12 @@ class SBEShadowEngine:
     def _select_lp_candidates(self) -> tuple[dict[str, lp.Program], dict[str, catalog.Quote], list[lp.SideQuote]]:
         programs = lp.load_programs(self.client)
         series = {s["ticker"]: s for s in self.client.series_list()}
+        self.series_categories = {
+            ticker: str(info.get("category") or "")
+            for ticker, info in series.items()
+            if info.get("category")
+        }
+        self._series_categories_attempted_ts = time.time()
         quotes: dict[str, catalog.Quote] = {}
         tickers_by_reward = sorted(programs.keys(), key=lambda t: -programs[t].reward_day)[:2000]
         for i in range(0, len(tickers_by_reward), 200):
@@ -1051,27 +1087,69 @@ class SBEShadowEngine:
                 self.store.mark_rfq_deleted(item.rfq_id, ts)
                 self._recorded_rfq_ids.discard(item.rfq_id)
 
+    def _leg_ttl_s(self, leg: rfq_pricer.LegQuote) -> float:
+        if leg.category.strip().lower() == "sports":
+            return self.cfg.sports_leg_ttl_s
+        return self.cfg.default_leg_ttl_s
+
+    def _record_leg_snapshot(self, lq: rfq_pricer.LegQuote, now_ts: float) -> rfq_pricer.LegQuote:
+        window_s = self.cfg.rfq.depth_history_window_s
+        hist = self.leg_depth_history.get(lq.market_ticker)
+        if hist is None:
+            hist = collections.deque(maxlen=64)
+            self.leg_depth_history[lq.market_ticker] = hist
+        while hist and now_ts - hist[0][0] > window_s:
+            hist.popleft()
+        prior_depths = [d for t, d in hist if t < now_ts]
+        _, trailing_med = rfq_pricer.check_leg_book_emptied(
+            lq.depth,
+            prior_depths,
+            min_ratio=self.cfg.rfq.min_depth_drop_ratio,
+            min_samples=self.cfg.rfq.depth_history_min_samples,
+        )
+        hist.append((now_ts, lq.depth))
+        enriched = rfq_pricer.LegQuote(
+            market_ticker=lq.market_ticker,
+            event_ticker=lq.event_ticker,
+            category=lq.category,
+            side=lq.side,
+            yes_bid=lq.yes_bid,
+            yes_ask=lq.yes_ask,
+            depth=lq.depth,
+            series_ticker=lq.series_ticker,
+            trailing_median_depth=trailing_med,
+        )
+        self.leg_cache[lq.market_ticker] = (now_ts, enriched)
+        return enriched
+
     def _evaluate_rfq(self, event: sbe.RfqCreatedEvent, ts: float) -> None:
         legs: list[rfq_pricer.LegQuote] = []
+        snapshot_ages: list[float] = []
         missing: list[str] = []
         for leg in event.legs:
             cached = self.leg_cache.get(leg.market_ticker)
-            if cached is None or ts - cached[0] > 120.0:
+            if cached is None:
                 missing.append(leg.market_ticker)
-            else:
-                base = cached[1]
-                legs.append(
-                    rfq_pricer.LegQuote(
-                        market_ticker=base.market_ticker,
-                        event_ticker=leg.event_ticker or base.event_ticker,
-                        category=base.category,
-                        side=leg.side,
-                        yes_bid=base.yes_bid,
-                        yes_ask=base.yes_ask,
-                        depth=base.depth,
-                        series_ticker=base.series_ticker,
-                    )
+                continue
+            cached_ts, base = cached
+            age_s = max(0.0, ts - cached_ts)
+            if age_s > self._leg_ttl_s(base):
+                missing.append(leg.market_ticker)
+                continue
+            legs.append(
+                rfq_pricer.LegQuote(
+                    market_ticker=base.market_ticker,
+                    event_ticker=leg.event_ticker or base.event_ticker,
+                    category=base.category,
+                    side=leg.side,
+                    yes_bid=base.yes_bid,
+                    yes_ask=base.yes_ask,
+                    depth=base.depth,
+                    series_ticker=base.series_ticker,
+                    trailing_median_depth=base.trailing_median_depth,
                 )
+            )
+            snapshot_ages.append(age_s)
         if missing:
             for mt in missing:
                 if mt not in self._queued_leg_tickers and not self._leg_fetch_queue.full():
@@ -1093,12 +1171,21 @@ class SBEShadowEngine:
         decision = rfq_pricer.generate_rfq_quote(req, self.cfg.rfq)
         if decision.should_quote:
             self.rfqs_quoted += 1
+        book_emptied = "leg_book_emptied" in decision.rejection_reasons
+        if book_emptied:
+            self.rfqs_book_emptied += 1
         should_store = (
-            event.market_ticker not in self._recorded_rfq_combos
+            (event.market_ticker not in self._recorded_rfq_combos or book_emptied)
             and (ts - self._last_rfq_db_ts >= 2.0 or len(self._recorded_rfq_combos) < 25)
         )
         if should_store:
-            self.store.insert_rfq_signal(event, decision, ts)
+            self.store.insert_rfq_signal(
+                event,
+                decision,
+                ts,
+                evaluated_legs=legs,
+                snapshot_ages=snapshot_ages,
+            )
             self._recorded_rfq_ids.add(event.rfq_id)
             self._recorded_rfq_combos.add(event.market_ticker)
             if len(self._recorded_rfq_combos) > 5000:
@@ -1224,6 +1311,22 @@ class SBEShadowEngine:
             oldest = sorted(self.leg_cache.items(), key=lambda kv: kv[1][0])[: len(self.leg_cache) - 8000]
             for k, _ in oldest:
                 self.leg_cache.pop(k, None)
+        window_s = self.cfg.rfq.depth_history_window_s
+        empty_hist: list[str] = []
+        for k, hist in self.leg_depth_history.items():
+            while hist and ts - hist[0][0] > window_s:
+                hist.popleft()
+            if not hist:
+                empty_hist.append(k)
+        for k in empty_hist:
+            self.leg_depth_history.pop(k, None)
+        if len(self.leg_depth_history) > 10000:
+            oldest_hist = sorted(
+                self.leg_depth_history.items(),
+                key=lambda kv: kv[1][-1][0] if kv[1] else 0.0,
+            )[: len(self.leg_depth_history) - 8000]
+            for k, _ in oldest_hist:
+                self.leg_depth_history.pop(k, None)
         if len(self._recorded_rfq_ids) > 10000:
             self._recorded_rfq_ids.clear()
         stale_depth = [
@@ -1280,7 +1383,22 @@ class SBEShadowEngine:
             prune_tape_dir(self.cfg.tape_dir, self.cfg.max_tape_bytes)
         return hb
 
+    def _ensure_series_categories(self) -> None:
+        now = time.time()
+        if self.series_categories or now - self._series_categories_attempted_ts < 60.0:
+            return
+        self._series_categories_attempted_ts = now
+        try:
+            for info in self.client.series_list():
+                ticker = info.get("ticker")
+                cat = info.get("category")
+                if ticker and cat:
+                    self.series_categories[str(ticker)] = str(cat)
+        except Exception:
+            pass
+
     async def _leg_fetcher_loop(self, stop_event: asyncio.Event) -> None:
+        last_fetch_mono = 0.0
         while not stop_event.is_set():
             batch: list[str] = []
             try:
@@ -1288,14 +1406,29 @@ class SBEShadowEngine:
                 batch.append(first)
             except asyncio.TimeoutError:
                 continue
-            while len(batch) < 50 and not self._leg_fetch_queue.empty():
-                with contextlib.suppress(asyncio.QueueEmpty):
+            deadline = time.monotonic() + max(0.0, self.cfg.leg_fetch_coalesce_s)
+            while len(batch) < 50:
+                try:
                     batch.append(self._leg_fetch_queue.get_nowait())
+                    continue
+                except asyncio.QueueEmpty:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0 or stop_event.is_set():
+                        break
+                    try:
+                        batch.append(await asyncio.wait_for(self._leg_fetch_queue.get(), timeout=rem))
+                    except asyncio.TimeoutError:
+                        break
+            if self.cfg.leg_fetch_min_interval_s > 0.0 and last_fetch_mono > 0.0:
+                wait_s = self.cfg.leg_fetch_min_interval_s - (time.monotonic() - last_fetch_mono)
+                if wait_s > 0.0:
+                    await asyncio.sleep(wait_s)
             try:
+                last_fetch_mono = time.monotonic()
                 rows = await asyncio.to_thread(self._fetch_leg_quotes, batch)
                 now_ts = time.time()
                 for lq in rows:
-                    self.leg_cache[lq.market_ticker] = (now_ts, lq)
+                    self._record_leg_snapshot(lq, now_ts)
             except Exception:
                 pass
             finally:
@@ -1305,23 +1438,27 @@ class SBEShadowEngine:
     def _fetch_leg_quotes(self, tickers: list[str]) -> list[rfq_pricer.LegQuote]:
         out: list[rfq_pricer.LegQuote] = []
         data = self.client.get("/markets", tickers=",".join(tickers), limit=len(tickers))
-        for m in data.get("markets") or []:
+        markets = data.get("markets") or []
+        if markets and not self.series_categories and any(not m.get("category") for m in markets):
+            self._ensure_series_categories()
+        for m in markets:
             yb = dollars(m.get("yes_bid_dollars"))
             ya = dollars(m.get("yes_ask_dollars"))
             if not (0.0 < yb < ya < 1.0):
                 continue
-            depth = min(count(m.get("yes_bid_size_fp") or 50), count(m.get("yes_ask_size_fp") or 50))
+            depth = max(0.0, min(count(m.get("yes_bid_size_fp")), count(m.get("yes_ask_size_fp"))))
             ev = m.get("event_ticker") or ""
             st = m.get("series_ticker") or ev.split("-", 1)[0]
+            cat = m.get("category") or self.series_categories.get(st) or st
             out.append(
                 rfq_pricer.LegQuote(
                     market_ticker=m["ticker"],
                     event_ticker=ev,
-                    category=m.get("category") or st,
+                    category=cat,
                     side="yes",
                     yes_bid=yb,
                     yes_ask=ya,
-                    depth=max(depth, 10.0),
+                    depth=depth,
                     series_ticker=st,
                 )
             )

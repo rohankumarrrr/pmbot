@@ -25,6 +25,7 @@ from pmbot.engines import (
     bracket_fair_probability,
     celsius_to_fahrenheit,
     check_independence,
+    check_leg_book_emptied,
     check_strike_consistency,
     climate_day_window_utc,
     combo_win_probability,
@@ -273,6 +274,91 @@ def test_rfq_shadow_tracker_replay_lifecycle() -> None:
     assert summary.expected_ev_usd > 0.0
     assert math.isclose(summary.realized_pnl_usd, pnl_win, abs_tol=1e-9)
     assert summary.rejection_counts["missing_leg_orderbook"] == 1
+
+
+def test_check_leg_book_emptied_and_rfq_pricer_depth_drop_guard() -> None:
+    # 100% -> 5% with 3 earlier snapshots rejects
+    emptied, median = check_leg_book_emptied(5.0, [100.0, 100.0, 100.0], min_ratio=0.25, min_samples=3)
+    assert emptied is True
+    assert median == pytest.approx(100.0)
+
+    # 100% -> 60% passes
+    emptied, median = check_leg_book_emptied(60.0, [100.0, 100.0, 100.0], min_ratio=0.25, min_samples=3)
+    assert emptied is False
+    assert median == pytest.approx(100.0)
+
+    # Fewer than 3 earlier snapshots does not reject
+    emptied, median = check_leg_book_emptied(5.0, [100.0, 100.0], min_ratio=0.25, min_samples=3)
+    assert emptied is False
+    assert median is None
+
+    emptied, median = check_leg_book_emptied(0.0, [], min_ratio=0.25, min_samples=3)
+    assert emptied is False
+    assert median is None
+
+    # Outlier-resistant median and configurable ratio
+    emptied, median = check_leg_book_emptied(20.0, [100.0, 100.0, 100.0, 5000.0], min_ratio=0.25, min_samples=3)
+    assert emptied is True
+    assert median == pytest.approx(100.0)
+
+    emptied, median = check_leg_book_emptied(40.0, [100.0, 100.0, 100.0], min_ratio=0.50, min_samples=3)
+    assert emptied is True
+    assert median == pytest.approx(100.0)
+
+    # End-to-end generate_rfq_quote: depth 50 >= min_leg_depth (10), but 5% of 1000 median -> leg_book_emptied
+    cfg = RfqPricerConfig(bankroll_usd=500.0, min_leg_depth=10.0, min_depth_drop_ratio=0.25)
+    emptied_legs = [
+        LegQuote(
+            "KXNFLGAME-26DEC17SFLAC-SF",
+            "KXNFLGAME-26DEC17SFLAC",
+            "Sports",
+            "yes",
+            0.52,
+            0.54,
+            50.0,
+            trailing_median_depth=1000.0,
+        ),
+        LegQuote("KXFED-26DEC-T425", "KXFED-26DEC", "Economics", "yes", 0.70, 0.72, 300.0, trailing_median_depth=320.0),
+    ]
+    d_emptied = generate_rfq_quote(RfqRequest("rfq-emptied", emptied_legs, allowed_leg_misses=0, contracts=5), cfg)
+    assert d_emptied.should_quote is False
+    assert "leg_book_emptied" in d_emptied.rejection_reasons
+    assert "insufficient_leg_depth" not in d_emptied.rejection_reasons
+
+    # 60% of median passes
+    healthy_legs = [
+        LegQuote(
+            "KXNFLGAME-26DEC17SFLAC-SF",
+            "KXNFLGAME-26DEC17SFLAC",
+            "Sports",
+            "yes",
+            0.52,
+            0.54,
+            600.0,
+            trailing_median_depth=1000.0,
+        ),
+        LegQuote("KXFED-26DEC-T425", "KXFED-26DEC", "Economics", "yes", 0.70, 0.72, 300.0, trailing_median_depth=320.0),
+    ]
+    d_healthy = generate_rfq_quote(RfqRequest("rfq-healthy", healthy_legs, allowed_leg_misses=0, contracts=5), cfg)
+    assert d_healthy.should_quote is True
+    assert d_healthy.rejection_reasons == ()
+
+    # Missing trailing_median (<3 samples) does not reject
+    warmup_legs = [
+        LegQuote(
+            "KXNFLGAME-26DEC17SFLAC-SF",
+            "KXNFLGAME-26DEC17SFLAC",
+            "Sports",
+            "yes",
+            0.52,
+            0.54,
+            50.0,
+            trailing_median_depth=None,
+        ),
+        LegQuote("KXFED-26DEC-T425", "KXFED-26DEC", "Economics", "yes", 0.70, 0.72, 300.0, trailing_median_depth=None),
+    ]
+    d_warmup = generate_rfq_quote(RfqRequest("rfq-warmup", warmup_legs, allowed_leg_misses=0, contracts=5), cfg)
+    assert d_warmup.should_quote is True
 
 
 def test_tick_buffer_5hz_subsampling_and_realized_vol() -> None:

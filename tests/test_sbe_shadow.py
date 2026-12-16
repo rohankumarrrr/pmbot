@@ -465,3 +465,412 @@ def test_ws_consumers_retry_initial_connect_and_resubscribe_active_orders(tmp_pa
     captured = capsys.readouterr().out
     assert '"sbe_shadow_err": "main_ws"' in captured
     assert '"sbe_shadow_err": "feeds_ws"' in captured
+
+
+class _FakeMarketsClient:
+    def __init__(self, markets: list[dict], series: list[dict] | None = None):
+        self._markets = markets
+        self._series = series or []
+        self.calls: list[tuple[str, dict]] = []
+
+    def get(self, path: str, auth: bool = False, **params):
+        self.calls.append((path, params))
+        if path == "/markets":
+            wanted = set((params.get("tickers") or "").split(","))
+            return {"markets": [m for m in self._markets if not wanted or m["ticker"] in wanted]}
+        if path == "/series":
+            return {"series": list(self._series)}
+        raise KeyError(path)
+
+    def series_list(self, **params):
+        return self.get("/series", **params)["series"]
+
+
+def _make_rfq(rfq_id: str, market_ticker: str, legs: list[sbe.RfqLeg], ts: float) -> sbe.RfqCreatedEvent:
+    return sbe.RfqCreatedEvent(
+        sid=1,
+        seq=1,
+        sending_ts_ms=int(ts * 1000),
+        request_id=0,
+        rfq_id=rfq_id,
+        market_ticker=market_ticker,
+        event_ticker=f"EV-{market_ticker}",
+        mve_collection_ticker="KXMVECROSSCATEGORY-R",
+        rfq_batch_id="",
+        creator_id="a" * 64,
+        created_ts_ns=int(ts * 1e9),
+        contracts=5.0,
+        target_cost=5.0,
+        allowed_leg_misses=0,
+        legs=legs,
+    )
+
+
+def test_fetch_leg_quotes_real_depth_without_floor_or_default_rejects_thin_legs(tmp_path):
+    fake = _FakeMarketsClient(
+        markets=[
+            {
+                "ticker": "LEG-MISSING",
+                "event_ticker": "EVMISS-26DEC17",
+                "category": "Economics",
+                "yes_bid_dollars": "0.5200",
+                "yes_ask_dollars": "0.5400",
+                "yes_bid_size_fp": None,
+                "yes_ask_size_fp": None,
+            },
+            {
+                "ticker": "LEG-THIN",
+                "event_ticker": "EVTHIN-26DEC17",
+                "category": "Economics",
+                "yes_bid_dollars": "0.5200",
+                "yes_ask_dollars": "0.5400",
+                "yes_bid_size_fp": "4.00",
+                "yes_ask_size_fp": "80.00",
+            },
+            {
+                "ticker": "LEG-DEEP",
+                "event_ticker": "EVDEEP-26DEC17",
+                "category": "Climate",
+                "yes_bid_dollars": "0.6000",
+                "yes_ask_dollars": "0.6200",
+                "yes_bid_size_fp": "120.00",
+                "yes_ask_size_fp": "150.00",
+            },
+        ]
+    )
+    cfg = ShadowConfig(
+        db_path=str(tmp_path / "shadow.sqlite"),
+        tape_dir=str(tmp_path / "tape"),
+        record_tape=False,
+    )
+    eng = SBEShadowEngine(fake, cfg)  # type: ignore[arg-type]
+    rows = {lq.market_ticker: lq for lq in eng._fetch_leg_quotes(["LEG-MISSING", "LEG-THIN", "LEG-DEEP"])}
+    assert rows["LEG-MISSING"].depth == 0.0
+    assert rows["LEG-THIN"].depth == 4.0
+    assert rows["LEG-DEEP"].depth == 120.0
+
+    t0 = 1_796_400_000.0
+    for lq in rows.values():
+        eng.leg_cache[lq.market_ticker] = (t0, lq)
+
+    rfq_missing = _make_rfq(
+        "rfq-missing-size",
+        "MVE-MISS",
+        [sbe.RfqLeg("yes", None, "EVMISS-26DEC17", "LEG-MISSING"), sbe.RfqLeg("yes", None, "EVDEEP-26DEC17", "LEG-DEEP")],
+        t0,
+    )
+    rfq_thin = _make_rfq(
+        "rfq-thin-size",
+        "MVE-THIN",
+        [sbe.RfqLeg("yes", None, "EVTHIN-26DEC17", "LEG-THIN"), sbe.RfqLeg("yes", None, "EVDEEP-26DEC17", "LEG-DEEP")],
+        t0 + 3.0,
+    )
+    eng.handle_main_event(rfq_missing, now_ts=t0)
+    eng.handle_main_event(rfq_thin, now_ts=t0 + 3.0)
+    assert eng.rfqs_quoted == 0
+
+    stored = {
+        r["rfq_id"]: (r["should_quote"], r["reject_reasons"])
+        for r in eng.store.con.execute("SELECT rfq_id, should_quote, reject_reasons FROM sbe_rfq_signals").fetchall()
+    }
+    assert stored["rfq-missing-size"][0] == 0
+    assert "insufficient_leg_depth" in stored["rfq-missing-size"][1]
+    assert stored["rfq-thin-size"][0] == 0
+    assert "insufficient_leg_depth" in stored["rfq-thin-size"][1]
+    eng.store.close()
+
+
+def test_shadow_depth_drop_window_10min_and_legs_json_telemetry(tmp_path):
+    import json
+
+    cfg = ShadowConfig(
+        db_path=str(tmp_path / "shadow.sqlite"),
+        tape_dir=str(tmp_path / "tape"),
+        record_tape=False,
+    )
+    eng = SBEShadowEngine(KalshiClient(), cfg)
+    t0 = 1_796_400_000.0
+
+    def snap(ticker: str, ev: str, cat: str, depth: float, ts: float, yb: float = 0.52, ya: float = 0.54) -> None:
+        eng._record_leg_snapshot(
+            rfq_pricer.LegQuote(ticker, ev, cat, "yes", yb, ya, depth, ev.split("-", 1)[0]),
+            ts,
+        )
+
+    # Warmup (<3 earlier samples) should NOT trigger leg_book_emptied
+    snap("LEG-ECON", "KXFED-26DEC", "Economics", 300.0, t0, 0.30, 0.32)
+    snap("LEG-WARM", "KXNFLGAME-26DEC17SFLAC", "Sports", 1000.0, t0)
+    snap("LEG-WARM", "KXNFLGAME-26DEC17SFLAC", "Sports", 1000.0, t0 + 20.0)
+    snap("LEG-WARM", "KXNFLGAME-26DEC17SFLAC", "Sports", 50.0, t0 + 40.0)
+    rfq_warm = _make_rfq(
+        "rfq-warm",
+        "MVE-WARM",
+        [
+            sbe.RfqLeg("yes", None, "KXNFLGAME-26DEC17SFLAC", "LEG-WARM"),
+            sbe.RfqLeg("no", None, "KXFED-26DEC", "LEG-ECON"),
+        ],
+        t0 + 42.0,
+    )
+    eng.handle_main_event(rfq_warm, now_ts=t0 + 42.0)
+    assert eng.rfqs_quoted == 1
+
+    # With 3 earlier snapshots of 1000.0, a drop to 50.0 (5% < 25%) rejects with leg_book_emptied
+    snap("LEG-NFL", "KXNFLGAME-26DEC19NYGBUF", "Sports", 1000.0, t0)
+    snap("LEG-NFL", "KXNFLGAME-26DEC19NYGBUF", "Sports", 1000.0, t0 + 20.0)
+    snap("LEG-NFL", "KXNFLGAME-26DEC19NYGBUF", "Sports", 1000.0, t0 + 40.0)
+    snap("LEG-NFL", "KXNFLGAME-26DEC19NYGBUF", "Sports", 50.0, t0 + 60.0)
+    rfq_drop = _make_rfq(
+        "rfq-drop",
+        "MVE-DROP",
+        [
+            sbe.RfqLeg("yes", None, "KXNFLGAME-26DEC19NYGBUF", "LEG-NFL"),
+            sbe.RfqLeg("no", None, "KXFED-26DEC", "LEG-ECON"),
+        ],
+        t0 + 62.5,
+    )
+    eng.handle_main_event(rfq_drop, now_ts=t0 + 62.5)
+    assert eng.rfqs_quoted == 1  # unchanged
+
+    row_drop = eng.store.con.execute(
+        "SELECT should_quote, reject_reasons, legs_json FROM sbe_rfq_signals WHERE rfq_id='rfq-drop'"
+    ).fetchone()
+    assert row_drop is not None
+    assert row_drop["should_quote"] == 0
+    assert "leg_book_emptied" in json.loads(row_drop["reject_reasons"])
+    legs_data = json.loads(row_drop["legs_json"])
+    assert len(legs_data) == 2
+    assert legs_data[0]["side"] == "yes"
+    assert legs_data[0]["event"] == "KXNFLGAME-26DEC19NYGBUF"
+    assert legs_data[0]["market"] == "LEG-NFL"
+    assert legs_data[0]["bid"] == 0.52
+    assert legs_data[0]["ask"] == 0.54
+    assert legs_data[0]["depth"] == 50.0
+    assert legs_data[0]["trailing_median"] == 1000.0
+    assert legs_data[0]["snapshot_age_s"] == 2.5
+    # NO leg converts yes_bid=0.30, yes_ask=0.32 -> bid=0.68, ask=0.70
+    assert legs_data[1]["side"] == "no"
+    assert legs_data[1]["bid"] == 0.68
+    assert legs_data[1]["ask"] == 0.70
+    assert legs_data[1]["depth"] == 300.0
+    assert legs_data[1]["trailing_median"] is None
+    assert legs_data[1]["snapshot_age_s"] == 62.5
+
+    # Recovery to 60% of median (600.0) passes
+    snap("LEG-NFL", "KXNFLGAME-26DEC19NYGBUF", "Sports", 600.0, t0 + 80.0)
+    rfq_recover = _make_rfq(
+        "rfq-recover",
+        "MVE-RECOVER",
+        [
+            sbe.RfqLeg("yes", None, "KXNFLGAME-26DEC19NYGBUF", "LEG-NFL"),
+            sbe.RfqLeg("no", None, "KXFED-26DEC", "LEG-ECON"),
+        ],
+        t0 + 82.0,
+    )
+    eng.handle_main_event(rfq_recover, now_ts=t0 + 82.0)
+    assert eng.rfqs_quoted == 2
+
+    # After 10-minute window expires (>600s), old snapshots are evicted so <3 samples remain
+    snap("LEG-ECON", "KXFED-26DEC", "Economics", 300.0, t0 + 700.0, 0.30, 0.32)
+    snap("LEG-NFL", "KXNFLGAME-26DEC19NYGBUF", "Sports", 50.0, t0 + 700.0)
+    assert eng.leg_cache["LEG-NFL"][1].trailing_median_depth is None
+    eng.store.close()
+
+
+def test_shadow_sports_leg_15s_freshness_and_series_category_fallback(tmp_path):
+    fake = _FakeMarketsClient(
+        markets=[
+            {
+                "ticker": "KXNFLGAME-26DEC17SFLAC-SF",
+                "event_ticker": "KXNFLGAME-26DEC17SFLAC",
+                "category": None,
+                "series_ticker": None,
+                "yes_bid_dollars": "0.5200",
+                "yes_ask_dollars": "0.5400",
+                "yes_bid_size_fp": "500.00",
+                "yes_ask_size_fp": "500.00",
+            },
+            {
+                "ticker": "KXFED-26DEC-T425",
+                "event_ticker": "KXFED-26DEC",
+                "category": None,
+                "series_ticker": None,
+                "yes_bid_dollars": "0.6000",
+                "yes_ask_dollars": "0.6200",
+                "yes_bid_size_fp": "400.00",
+                "yes_ask_size_fp": "400.00",
+            },
+            {
+                "ticker": "KXHIGHNY-26DEC17-B45",
+                "event_ticker": "KXHIGHNY-26DEC17",
+                "category": None,
+                "series_ticker": None,
+                "yes_bid_dollars": "0.5500",
+                "yes_ask_dollars": "0.5700",
+                "yes_bid_size_fp": "300.00",
+                "yes_ask_size_fp": "300.00",
+            },
+        ],
+        series=[
+            {"ticker": "KXNFLGAME", "category": "Sports"},
+            {"ticker": "KXFED", "category": "Economics"},
+            {"ticker": "KXHIGHNY", "category": "Climate and Weather"},
+        ],
+    )
+    cfg = ShadowConfig(
+        db_path=str(tmp_path / "shadow.sqlite"),
+        tape_dir=str(tmp_path / "tape"),
+        record_tape=False,
+    )
+    eng = SBEShadowEngine(fake, cfg)  # type: ignore[arg-type]
+    rows = {
+        lq.market_ticker: lq
+        for lq in eng._fetch_leg_quotes(["KXNFLGAME-26DEC17SFLAC-SF", "KXFED-26DEC-T425", "KXHIGHNY-26DEC17-B45"])
+    }
+    assert rows["KXNFLGAME-26DEC17SFLAC-SF"].category == "Sports"
+    assert rows["KXFED-26DEC-T425"].category == "Economics"
+
+    t0 = 1_796_400_000.0
+    for lq in rows.values():
+        eng._record_leg_snapshot(lq, t0)
+
+    # At +10s: Sports leg is <= 15s, evaluates and quotes
+    rfq_fresh = _make_rfq(
+        "rfq-sports-fresh",
+        "MVE-SF-1",
+        [
+            sbe.RfqLeg("yes", None, "KXNFLGAME-26DEC17SFLAC", "KXNFLGAME-26DEC17SFLAC-SF"),
+            sbe.RfqLeg("yes", None, "KXFED-26DEC", "KXFED-26DEC-T425"),
+        ],
+        t0 + 10.0,
+    )
+    eng.handle_main_event(rfq_fresh, now_ts=t0 + 10.0)
+    assert eng.rfqs_quoted == 1
+
+    # At +16s: Sports leg (>15s) counts as missing, skipped & re-queued; Econ leg (<=120s) is NOT re-queued
+    rfq_stale = _make_rfq(
+        "rfq-sports-stale",
+        "MVE-SF-2",
+        [
+            sbe.RfqLeg("yes", None, "KXNFLGAME-26DEC17SFLAC", "KXNFLGAME-26DEC17SFLAC-SF"),
+            sbe.RfqLeg("yes", None, "KXFED-26DEC", "KXFED-26DEC-T425"),
+        ],
+        t0 + 16.0,
+    )
+    eng.handle_main_event(rfq_stale, now_ts=t0 + 16.0)
+    assert eng.rfqs_quoted == 1
+    assert "KXNFLGAME-26DEC17SFLAC-SF" in eng._queued_leg_tickers
+    assert "KXFED-26DEC-T425" not in eng._queued_leg_tickers
+
+    # At +30s: Non-sports legs (Econ + Climate) are still fresh (<=120s), evaluates and quotes
+    rfq_nonsports = _make_rfq(
+        "rfq-nonsports",
+        "MVE-ECON-WX",
+        [
+            sbe.RfqLeg("yes", None, "KXFED-26DEC", "KXFED-26DEC-T425"),
+            sbe.RfqLeg("yes", None, "KXHIGHNY-26DEC17", "KXHIGHNY-26DEC17-B45"),
+        ],
+        t0 + 30.0,
+    )
+    eng.handle_main_event(rfq_nonsports, now_ts=t0 + 30.0)
+    assert eng.rfqs_quoted == 2
+    eng.store.close()
+
+
+def test_shadow_leg_fetcher_coalesces_batches_and_records_repeat_emptied_combo(tmp_path):
+    import asyncio
+    import json
+
+    fake = _FakeMarketsClient(
+        markets=[
+            {
+                "ticker": "LEG-A",
+                "event_ticker": "KXNFLGAME-26DEC17SFLAC",
+                "category": "Sports",
+                "yes_bid_dollars": "0.5200",
+                "yes_ask_dollars": "0.5400",
+                "yes_bid_size_fp": "800.00",
+                "yes_ask_size_fp": "800.00",
+            },
+            {
+                "ticker": "LEG-B",
+                "event_ticker": "KXFED-26DEC",
+                "category": "Economics",
+                "yes_bid_dollars": "0.6000",
+                "yes_ask_dollars": "0.6200",
+                "yes_bid_size_fp": "400.00",
+                "yes_ask_size_fp": "400.00",
+            },
+        ]
+    )
+    cfg = ShadowConfig(
+        db_path=str(tmp_path / "shadow.sqlite"),
+        tape_dir=str(tmp_path / "tape"),
+        record_tape=False,
+        leg_fetch_coalesce_s=0.02,
+        leg_fetch_min_interval_s=0.0,
+    )
+    eng = SBEShadowEngine(fake, cfg)  # type: ignore[arg-type]
+
+    async def run_coalesce():
+        stop = asyncio.Event()
+        task = asyncio.create_task(eng._leg_fetcher_loop(stop))
+        eng._queued_leg_tickers.add("LEG-A")
+        eng._leg_fetch_queue.put_nowait("LEG-A")
+        await asyncio.sleep(0.005)
+        eng._queued_leg_tickers.add("LEG-B")
+        eng._leg_fetch_queue.put_nowait("LEG-B")
+        while "LEG-A" not in eng.leg_cache or "LEG-B" not in eng.leg_cache:
+            await asyncio.sleep(0.005)
+        stop.set()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(run_coalesce())
+    market_calls = [c for c in fake.calls if c[0] == "/markets"]
+    assert len(market_calls) == 1
+    assert set(market_calls[0][1]["tickers"].split(",")) == {"LEG-A", "LEG-B"}
+    assert "LEG-A" in eng.leg_depth_history and "LEG-B" in eng.leg_depth_history
+
+    # Record initial healthy combo, then drop LEG-A after 3 earlier samples and verify same combo logs leg_book_emptied
+    t0 = 1_796_400_000.0
+    eng.leg_depth_history.clear()
+    eng._record_leg_snapshot(rfq_pricer.LegQuote("LEG-A", "KXNFLGAME-26DEC17SFLAC", "Sports", "yes", 0.52, 0.54, 800.0, "KXNFLGAME"), t0)
+    eng._record_leg_snapshot(rfq_pricer.LegQuote("LEG-B", "KXFED-26DEC", "Economics", "yes", 0.60, 0.62, 400.0, "KXFED"), t0)
+    eng.handle_main_event(
+        _make_rfq(
+            "rfq-pre-review",
+            "MVE-SAME-COMBO",
+            [sbe.RfqLeg("yes", None, "KXNFLGAME-26DEC17SFLAC", "LEG-A"), sbe.RfqLeg("yes", None, "KXFED-26DEC", "LEG-B")],
+            t0 + 1.0,
+        ),
+        now_ts=t0 + 1.0,
+    )
+    eng._record_leg_snapshot(rfq_pricer.LegQuote("LEG-A", "KXNFLGAME-26DEC17SFLAC", "Sports", "yes", 0.52, 0.54, 800.0, "KXNFLGAME"), t0 + 20.0)
+    eng._record_leg_snapshot(rfq_pricer.LegQuote("LEG-A", "KXNFLGAME-26DEC17SFLAC", "Sports", "yes", 0.52, 0.54, 800.0, "KXNFLGAME"), t0 + 40.0)
+    eng._record_leg_snapshot(rfq_pricer.LegQuote("LEG-A", "KXNFLGAME-26DEC17SFLAC", "Sports", "yes", 0.52, 0.54, 40.0, "KXNFLGAME"), t0 + 60.0)
+    eng.handle_main_event(
+        _make_rfq(
+            "rfq-during-review",
+            "MVE-SAME-COMBO",
+            [sbe.RfqLeg("yes", None, "KXNFLGAME-26DEC17SFLAC", "LEG-A"), sbe.RfqLeg("yes", None, "KXFED-26DEC", "LEG-B")],
+            t0 + 61.0,
+        ),
+        now_ts=t0 + 61.0,
+    )
+    assert eng.rfqs_book_emptied == 1
+    rows = {
+        r["rfq_id"]: json.loads(r["reject_reasons"])
+        for r in eng.store.con.execute("SELECT rfq_id, reject_reasons FROM sbe_rfq_signals").fetchall()
+    }
+    assert "rfq-pre-review" in rows
+    assert "rfq-during-review" in rows
+    assert "leg_book_emptied" in rows["rfq-during-review"]
+
+    # Pruning past the 600s window evicts stale depth history
+    eng._prune_memory_caches(t0 + 700.0)
+    assert "LEG-A" not in eng.leg_depth_history
+    assert "LEG-B" not in eng.leg_depth_history
+    eng.store.close()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import re
+import statistics
 from dataclasses import dataclass, field
 from typing import Literal, Mapping, Sequence
 
@@ -22,6 +23,7 @@ class LegQuote:
     yes_ask: float
     depth: float
     series_ticker: str = ""
+    trailing_median_depth: float | None = None
 
     def __post_init__(self) -> None:
         if self.side not in ("yes", "no"):
@@ -30,6 +32,8 @@ class LegQuote:
             raise ValueError(f"invalid yes bid/ask bounds: {self.yes_bid}, {self.yes_ask}")
         if self.depth < 0.0:
             raise ValueError(f"negative depth: {self.depth}")
+        if self.trailing_median_depth is not None and self.trailing_median_depth < 0.0:
+            raise ValueError(f"negative trailing_median_depth: {self.trailing_median_depth}")
 
     @property
     def effective_series_ticker(self) -> str:
@@ -88,6 +92,9 @@ class RfqPricerConfig:
     correlation_haircut: float = 0.02
     edge_margin: float = 0.015
     min_leg_depth: float = 10.0
+    min_depth_drop_ratio: float = 0.25
+    depth_history_window_s: float = 600.0
+    depth_history_min_samples: int = 3
     max_leg_spread: float = 0.15
     tick_size: float = 0.01
     max_dual_bid_price: float = 0.75
@@ -139,6 +146,31 @@ def extract_game_key(event_ticker: str) -> str | None:
         if _GAME_KEY_RE.match(part):
             return part
     return None
+
+
+def check_leg_book_emptied(
+    current_depth: float,
+    prior_depths: Sequence[float],
+    *,
+    min_ratio: float = 0.25,
+    min_samples: int = 3,
+) -> tuple[bool, float | None]:
+    """Check whether a leg's current top-of-book depth collapsed vs earlier snapshots.
+
+    Requires at least ``min_samples`` earlier snapshots; returns ``(False, None)``
+    when history is insufficient. Returns ``(True, trailing_median)`` when
+    ``trailing_median > 0`` and ``current_depth < min_ratio * trailing_median``.
+    """
+    if min_samples < 1:
+        raise ValueError(f"min_samples must be >= 1: {min_samples}")
+    if not (0.0 <= min_ratio <= 1.0):
+        raise ValueError(f"min_ratio must be in [0, 1]: {min_ratio}")
+    if len(prior_depths) < min_samples:
+        return False, None
+    trailing_median = float(statistics.median(prior_depths))
+    if trailing_median <= 0.0:
+        return False, trailing_median
+    return (current_depth < min_ratio * trailing_median - 1e-12), trailing_median
 
 
 def check_independence(
@@ -385,6 +417,13 @@ def generate_rfq_quote(
     min_depth = min(leg.depth for leg in request.legs)
     if min_depth < cfg.min_leg_depth:
         quality_reasons.append("insufficient_leg_depth")
+    if any(
+        leg.trailing_median_depth is not None
+        and leg.trailing_median_depth > 0.0
+        and leg.depth < cfg.min_depth_drop_ratio * leg.trailing_median_depth - 1e-12
+        for leg in request.legs
+    ):
+        quality_reasons.append("leg_book_emptied")
     if any(leg.leg_spread > cfg.max_leg_spread + 1e-12 for leg in request.legs):
         quality_reasons.append("wide_leg_spread")
 
@@ -589,6 +628,7 @@ class RfqShadowTracker:
                     yes_ask=book.yes_ask,
                     depth=book.depth,
                     series_ticker=book.series_ticker,
+                    trailing_median_depth=book.trailing_median_depth,
                 )
             )
 
