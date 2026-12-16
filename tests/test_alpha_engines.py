@@ -37,6 +37,7 @@ from pmbot.engines import (
     evaluate_hard_bound,
     evaluate_weather_event,
     extract_game_key,
+    extract_window_key,
     generate_rfq_quote,
     implied_vol_digital,
     parse_event_date,
@@ -141,6 +142,52 @@ def test_rfq_independence_filter_catches_correlation_and_missing_misses() -> Non
 
     req_none = RfqRequest("rfq-none", legs, allowed_leg_misses=None, contracts=5)
     assert generate_rfq_quote(req_none, override_cfg).should_quote is False
+
+
+def test_rfq_same_window_15m_correlation_filter() -> None:
+    assert extract_window_key("KXBTC15M-26DEC160245") == "26DEC160245"
+    assert extract_window_key("KXSOL15M-26DEC160245") == "26DEC160245"
+    assert extract_window_key("KXBTCD-26DEC1603") is None
+    assert extract_window_key("KXNFLGAME-26DEC17SFLAC") is None
+    assert extract_window_key("KXBTC15M") is None
+
+    same_window = [
+        LegQuote("KXBTC15M-26DEC160245-45", "KXBTC15M-26DEC160245", "Crypto", "yes", 0.52, 0.54, 200.0),
+        LegQuote("KXSOL15M-26DEC160245-45", "KXSOL15M-26DEC160245", "Crypto", "yes", 0.48, 0.50, 200.0),
+    ]
+    win_check = check_independence(same_window, allowed_leg_misses=0)
+    assert win_check.accepted is False
+    assert win_check.correlation_risk is True
+    assert "same_window_correlation" in win_check.reasons
+
+    req_same = RfqRequest("rfq-15m-same", same_window, allowed_leg_misses=0, contracts=5)
+    d_same = generate_rfq_quote(req_same)
+    assert d_same.should_quote is False
+    assert "same_window_correlation" in d_same.rejection_reasons
+
+    diff_windows = [
+        LegQuote("KXBTC15M-26DEC160245-45", "KXBTC15M-26DEC160245", "Crypto", "yes", 0.52, 0.54, 200.0),
+        LegQuote("KXSOL15M-26DEC160300-00", "KXSOL15M-26DEC160300", "Crypto", "yes", 0.48, 0.50, 200.0),
+    ]
+    diff_check = check_independence(diff_windows, allowed_leg_misses=0)
+    assert diff_check.accepted is True
+    assert diff_check.correlation_risk is False
+    assert generate_rfq_quote(RfqRequest("rfq-15m-diff", diff_windows, allowed_leg_misses=0, contracts=5)).should_quote is True
+
+    mixed_sports = [
+        LegQuote("KXBTC15M-26DEC160245-45", "KXBTC15M-26DEC160245", "Crypto", "yes", 0.52, 0.54, 200.0),
+        LegQuote("KXNFLGAME-26DEC17SFLAC-SF", "KXNFLGAME-26DEC17SFLAC", "Sports", "yes", 0.55, 0.57, 200.0),
+    ]
+    mixed_check = check_independence(mixed_sports, allowed_leg_misses=0)
+    assert mixed_check.accepted is True
+    assert mixed_check.correlation_risk is False
+    assert generate_rfq_quote(RfqRequest("rfq-15m-sports", mixed_sports, allowed_leg_misses=0, contracts=5)).should_quote is True
+
+    hourly_same_time = [
+        LegQuote("KXBTCD-26DEC1603-T50000", "KXBTCD-26DEC1603", "Crypto", "yes", 0.52, 0.54, 200.0),
+        LegQuote("KXETHD-26DEC1603-T2500", "KXETHD-26DEC1603", "Crypto", "yes", 0.48, 0.50, 200.0),
+    ]
+    assert check_independence(hourly_same_time, allowed_leg_misses=0).accepted is True
 
 
 def test_rfq_kalshi_rules_dual_bid_075_cap_and_positive_ev_after_fees() -> None:

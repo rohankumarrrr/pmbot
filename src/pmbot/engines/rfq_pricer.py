@@ -148,6 +148,13 @@ def extract_game_key(event_ticker: str) -> str | None:
     return None
 
 
+def extract_window_key(event_ticker: str) -> str | None:
+    parts = event_ticker.upper().split("-", 1)
+    if len(parts) == 2 and parts[0].endswith("15M") and parts[1]:
+        return parts[1]
+    return None
+
+
 def check_leg_book_emptied(
     current_depth: float,
     prior_depths: Sequence[float],
@@ -194,6 +201,7 @@ def check_independence(
     seen_markets: set[str] = set()
     seen_events: set[str] = set()
     seen_games: set[str] = set()
+    seen_windows: set[str] = set()
     seen_series: set[str] = set()
     seen_categories: set[str] = set()
 
@@ -217,6 +225,14 @@ def check_independence(
                 if "same_game_correlation" not in reasons:
                     reasons.append("same_game_correlation")
             seen_games.add(game_key)
+
+        window_key = extract_window_key(leg.event_ticker)
+        if window_key is not None:
+            if window_key in seen_windows:
+                correlation_risk = True
+                if "same_window_correlation" not in reasons:
+                    reasons.append("same_window_correlation")
+            seen_windows.add(window_key)
 
         series = leg.effective_series_ticker
         if require_distinct_series and series:

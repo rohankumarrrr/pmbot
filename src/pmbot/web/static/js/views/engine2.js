@@ -67,6 +67,10 @@
       name: "Two bets from one game",
       text: "Bets on the same game move together, and we only price bets that can't sway each other.",
     },
+    same_window_correlation: {
+      name: "Two bets ending in the same 15-minute window",
+      text: "Short 15-minute bets that settle at the same time move together, and we only price bets that can't sway each other.",
+    },
     missing_leg_orderbook: {
       name: "No prices for a bet",
       text: "We had no current prices for at least one bet in the bundle.",
