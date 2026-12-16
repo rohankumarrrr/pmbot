@@ -1046,3 +1046,150 @@ def test_post_fill_portfolio_value_lag_confirms_next_tick_and_still_halts_real_l
             await live.aclose()
 
     asyncio.run(scenario())
+
+
+def test_compute_program_accruals_isolates_current_period_and_skips_weather_anomaly(tmp_path):
+    import datetime as dt
+    from pmbot import lp
+    from pmbot.engines import weather_anchor
+    from pmbot.sbe_demo import compute_program_accruals, select_weather_execution_candidates
+
+    day1_start = 1_797_224_400.0
+    day2_start = day1_start + 86_400.0
+    day2_end = day2_start + 86_400.0
+    programs = {
+        "KXTRUMPACT-26DEC13-T5": lp.Program("KXTRUMPACT-26DEC13-T5", "KXTRUMPACT", 100.0, 250.0, 0.9, day2_start, day2_end),
+        "KXGOVTFULLFUND-27MAR-27MAR21": lp.Program("KXGOVTFULLFUND-27MAR-27MAR21", "KXGOVTFULLFUND", 27.0, 250.0, 0.9, day1_start, day2_end + 3 * 86_400.0),
+    }
+    entries = [
+        (day1_start + 3600.0, "KXTRUMPACT-26DEC13-T5", 2.4586),
+        (day2_start + 1800.0, "KXTRUMPACT-26DEC13-T5", 0.0209),
+        (day1_start + 7200.0, "KXGOVTFULLFUND-27MAR-27MAR21", 0.3786),
+        (day2_start + 3600.0, "KXGOVTFULLFUND-27MAR-27MAR21", 0.4100),
+    ]
+    per_prog = compute_program_accruals(entries, programs)
+    assert per_prog["KXTRUMPACT-26DEC13-T5"] == pytest.approx(0.0209, abs=1e-6)
+    assert per_prog["KXGOVTFULLFUND-27MAR-27MAR21"] == pytest.approx(0.7886, abs=1e-6)
+
+    sig = weather_anchor.WeatherSignal(
+        ticker="KXHIGHMIA-26DEC15-B79.5",
+        event_ticker="KXHIGHMIA-26DEC15",
+        series_ticker="KXHIGHMIA",
+        icao="KMIA",
+        strike_type="between",
+        floor_strike=79.0,
+        cap_strike=80.0,
+        fair_prob=0.0,
+        market_bid=0.10,
+        market_ask=0.12,
+        edge_vs_mid=-0.11,
+        hard_bound_state="dead",
+        is_stale_quote=True,
+        favorite_side="no",
+        favorite_maker_bid=0.90,
+        favorite_ev_per_contract=0.10,
+        lip_reward_day=0.0,
+    )
+    rep_bad = weather_anchor.WeatherEventReport(
+        event_ticker="KXHIGHMIA-26DEC15",
+        series_ticker="KXHIGHMIA",
+        icao="KMIA",
+        target_date=dt.date(2026, 12, 15),
+        observed_max_f=78.98,
+        observed_min_f=68.0,
+        forecast_rem_max_f=70.0,
+        forecast_rem_min_f=68.0,
+        remaining_hours=2.0,
+        sigma_f=0.5,
+        signals=[sig],
+        has_sensor_anomaly=True,
+    )
+    assert select_weather_execution_candidates([rep_bad]) == []
+
+
+def test_rest_fill_sync_keeps_partial_fill_resting_in_sqlite(tmp_path):
+    import time
+
+    pem = _pem()
+    ex_orders_state: list[dict] = []
+    rest_fills_state: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/portfolio/events/orders"):
+            return httpx.Response(201, json={"order": {"order_id": "ex-part-sync", "status": "resting"}})
+        return httpx.Response(200, json={"orders": []})
+
+    class PartialFillClient(KalshiClient):
+        def balance(self):
+            return {
+                "balance_breakdown": [{"exchange_index": 0, "balance": "200.0000"}],
+                "portfolio_value_dollars": "50.0000",
+            }
+
+        def orders(self, **kwargs):
+            return list(ex_orders_state)
+
+        def fills(self, **kwargs):
+            return list(rest_fills_state)
+
+        def positions(self):
+            return []
+
+    async def scenario() -> None:
+        sc = PartialFillClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "part_sync.sqlite"), bankroll_usd=250.0)
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            inner = live.build_execution_runner()
+            lo = await inner._place_live_order(
+                engine="cls", ticker="KXHORMUZ-TEST", side="yes", price=0.87, contracts=48.0, closing=True
+            )
+            assert lo is not None
+            ex_orders_state[:] = [{"client_order_id": lo.client_order_id, "order_id": "ex-part-sync", "status": "resting"}]
+            rest_fills_state[:] = [
+                {
+                    "fill_id": "fill-part-1",
+                    "order_id": "ex-part-sync",
+                    "ticker": "KXHORMUZ-TEST",
+                    "side": "yes",
+                    "yes_price_dollars": "0.8700",
+                    "count_fp": "0.60",
+                    "fee_cost": "0.0000",
+                    "ts": time.time(),
+                }
+            ]
+            await inner._reconcile_once()
+            row = inner.store.con.execute(
+                "SELECT status, cancel_reason FROM sbe_demo_orders WHERE client_order_id = ?",
+                [lo.client_order_id],
+            ).fetchone()
+            assert row["status"] == "resting"
+            assert lo.client_order_id in inner.live_orders
+            assert inner.live_orders[lo.client_order_id].remaining == pytest.approx(47.4, abs=1e-6)
+
+            ex_orders_state[:] = []
+            rest_fills_state.append(
+                {
+                    "fill_id": "fill-part-2",
+                    "order_id": "ex-part-sync",
+                    "ticker": "KXHORMUZ-TEST",
+                    "side": "yes",
+                    "yes_price_dollars": "0.8700",
+                    "count_fp": "47.40",
+                    "fee_cost": "0.0000",
+                    "ts": time.time(),
+                }
+            )
+            await inner._reconcile_once()
+            row2 = inner.store.con.execute(
+                "SELECT status, cancel_reason FROM sbe_demo_orders WHERE client_order_id = ?",
+                [lo.client_order_id],
+            ).fetchone()
+            assert row2["status"] == "filled"
+            assert row2["cancel_reason"] == "rest_fill_sync"
+            assert lo.client_order_id not in inner.live_orders
+        finally:
+            await live.aclose()
+
+    asyncio.run(scenario())

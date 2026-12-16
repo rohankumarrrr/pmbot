@@ -22,6 +22,7 @@ _SIX_HR_MAX_RE = re.compile(r"\b1([01])(\d{3})\b")
 _SIX_HR_MIN_RE = re.compile(r"\b2([01])(\d{3})\b")
 _TWENTY_FOUR_HR_RE = re.compile(r"\b4([01])(\d{3})([01])(\d{3})\b")
 _PRECIP_HR_RE = re.compile(r"\bP(\d{4})\b")
+_MAINT_FLAG_RE = re.compile(r"(?:^|\s)\$(?:\s|$)")
 
 _MONTHS = {
     "JAN": 1,
@@ -269,6 +270,10 @@ def parse_metar_remarks(raw_ob: str) -> MetarRemarks:
     )
 
 
+def _has_maintenance_flag(raw_ob: str) -> bool:
+    return bool(_MAINT_FLAG_RE.search(raw_ob or ""))
+
+
 @dataclass(frozen=True, slots=True)
 class MetarObservation:
     icao: str
@@ -280,6 +285,8 @@ class MetarObservation:
     twenty_four_hour_min_f: float | None = None
     hourly_precip_in: float | None = None
     raw_ob: str = ""
+    has_precise_temp: bool = True
+    has_maintenance_flag: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,6 +300,26 @@ class DailyObservationSummary:
     obs_count: int
     has_24h_summary: bool
     total_precip_in: float
+    has_sensor_anomaly: bool = False
+
+
+def _is_isolated_temp_spike(
+    in_day: Sequence[MetarObservation],
+    idx: int,
+) -> bool:
+    obs = in_day[idx]
+    prev_obs = in_day[idx - 1] if idx > 0 and 0.0 < (obs.obs_ts - in_day[idx - 1].obs_ts) <= 5400.0 else None
+    next_obs = in_day[idx + 1] if idx + 1 < len(in_day) and 0.0 < (in_day[idx + 1].obs_ts - obs.obs_ts) <= 5400.0 else None
+    bracket_thresh = 6.0 if not obs.has_precise_temp else 8.0
+    if prev_obs is not None and next_obs is not None:
+        dp = obs.temp_f - prev_obs.temp_f
+        dn = obs.temp_f - next_obs.temp_f
+        if (dp >= bracket_thresh and dn >= bracket_thresh) or (dp <= -bracket_thresh and dn <= -bracket_thresh):
+            return True
+    if not obs.has_precise_temp and (obs.has_maintenance_flag or _has_maintenance_flag(obs.raw_ob)):
+        if prev_obs is not None and abs(obs.temp_f - prev_obs.temp_f) >= 7.5:
+            return True
+    return False
 
 
 def summarize_climate_day(
@@ -310,26 +337,49 @@ def summarize_climate_day(
     min_candidates: list[float] = []
     total_precip = 0.0
     has_24h = False
+    has_sensor_anomaly = False
 
-    for obs in in_day:
-        max_candidates.append(obs.temp_f)
-        min_candidates.append(obs.temp_f)
+    for idx, obs in enumerate(in_day):
         if obs.hourly_precip_in is not None:
             total_precip += obs.hourly_precip_in
+        if _is_isolated_temp_spike(in_day, idx):
+            has_sensor_anomaly = True
+            continue
+        max_candidates.append(obs.temp_f)
+        min_candidates.append(obs.temp_f)
         if obs.obs_ts >= start_ts + 6 * 3600 - 900:
             if obs.six_hour_max_f is not None:
                 max_candidates.append(obs.six_hour_max_f)
             if obs.six_hour_min_f is not None:
                 min_candidates.append(obs.six_hour_min_f)
 
+    confirmed_max = max(max_candidates) if max_candidates else None
+    confirmed_min = min(min_candidates) if min_candidates else None
+    has_full_day_obs = len(in_day) >= 20
+
     for obs in observations:
         if end_ts - 1800 <= obs.obs_ts <= end_ts + 1800:
+            maint_or_anom = has_sensor_anomaly or obs.has_maintenance_flag or _has_maintenance_flag(obs.raw_ob)
             if obs.twenty_four_hour_max_f is not None:
-                max_candidates.append(obs.twenty_four_hour_max_f)
-                has_24h = True
+                excess = (obs.twenty_four_hour_max_f - confirmed_max) if confirmed_max is not None else 0.0
+                if confirmed_max is not None and (
+                    (has_sensor_anomaly and excess > 3.0)
+                    or (has_full_day_obs and (excess > 4.5 or (maint_or_anom and excess > 3.0)))
+                ):
+                    has_sensor_anomaly = True
+                else:
+                    max_candidates.append(obs.twenty_four_hour_max_f)
+                    has_24h = True
             if obs.twenty_four_hour_min_f is not None:
-                min_candidates.append(obs.twenty_four_hour_min_f)
-                has_24h = True
+                deficit = (confirmed_min - obs.twenty_four_hour_min_f) if confirmed_min is not None else 0.0
+                if confirmed_min is not None and (
+                    (has_sensor_anomaly and deficit > 3.0)
+                    or (has_full_day_obs and (deficit > 4.5 or (maint_or_anom and deficit > 3.0)))
+                ):
+                    has_sensor_anomaly = True
+                else:
+                    min_candidates.append(obs.twenty_four_hour_min_f)
+                    has_24h = True
 
     icao = observations[0].icao if observations else ""
     latest = in_day[-1] if in_day else None
@@ -341,8 +391,9 @@ def summarize_climate_day(
         latest_temp_f=latest.temp_f if latest else None,
         latest_obs_ts=latest.obs_ts if latest else None,
         obs_count=len(in_day),
-        has_24h_summary=has_24h,
+        has_24h_summary=has_24h and not has_sensor_anomaly,
         total_precip_in=total_precip,
+        has_sensor_anomaly=has_sensor_anomaly,
     )
 
 
@@ -560,6 +611,7 @@ class WeatherEventReport:
     remaining_hours: float
     sigma_f: float
     signals: list[WeatherSignal]
+    has_sensor_anomaly: bool = False
 
 
 def evaluate_weather_event(
@@ -654,6 +706,7 @@ def evaluate_weather_event(
         remaining_hours=remaining_hours,
         sigma_f=used_sigma,
         signals=signals,
+        has_sensor_anomaly=summary.has_sensor_anomaly,
     )
 
 
@@ -669,41 +722,53 @@ def fetch_metar_observations(
     owns = http is None
     client = http or httpx.Client(timeout=15.0, headers=NWS_HEADERS)
     out: dict[str, list[MetarObservation]] = {code: [] for code in unique}
+    chunk_size = max(1, min(4, 150 // max(hours, 1)))
     try:
-        r = client.get(
-            "https://aviationweather.gov/api/data/metar",
-            params={"ids": ",".join(unique), "format": "json", "hours": hours},
-        )
-        r.raise_for_status()
-        for row in r.json() or []:
-            icao = (row.get("icaoId") or "").upper()
-            if icao not in out:
-                continue
-            raw_ob = row.get("rawOb") or ""
-            remarks = parse_metar_remarks(raw_ob)
-            temp_c = row.get("temp")
-            if remarks.precise_temp_f is not None:
-                temp_f = remarks.precise_temp_f
-            elif temp_c is not None:
-                temp_f = celsius_to_fahrenheit(float(temp_c))
-            else:
-                continue
-            obs_ts = float(row.get("obsTime") or 0.0)
-            if obs_ts <= 0.0 and row.get("reportTime"):
-                obs_ts = dt.datetime.fromisoformat(row["reportTime"].replace("Z", "+00:00")).timestamp()
-            out[icao].append(
-                MetarObservation(
-                    icao=icao,
-                    obs_ts=obs_ts,
-                    temp_f=temp_f,
-                    six_hour_max_f=remarks.six_hour_max_f,
-                    six_hour_min_f=remarks.six_hour_min_f,
-                    twenty_four_hour_max_f=remarks.twenty_four_hour_max_f,
-                    twenty_four_hour_min_f=remarks.twenty_four_hour_min_f,
-                    hourly_precip_in=remarks.hourly_precip_in,
-                    raw_ob=raw_ob,
-                )
+        queue: list[list[str]] = [unique[i : i + chunk_size] for i in range(0, len(unique), chunk_size)]
+        while queue:
+            chunk = queue.pop(0)
+            r = client.get(
+                "https://aviationweather.gov/api/data/metar",
+                params={"ids": ",".join(chunk), "format": "json", "hours": hours},
             )
+            r.raise_for_status()
+            rows = r.json() or []
+            if len(rows) >= 380 and len(chunk) > 1:
+                mid = len(chunk) // 2
+                queue.insert(0, chunk[mid:])
+                queue.insert(0, chunk[:mid])
+                continue
+            for row in rows:
+                icao = (row.get("icaoId") or "").upper()
+                if icao not in out:
+                    continue
+                raw_ob = row.get("rawOb") or ""
+                remarks = parse_metar_remarks(raw_ob)
+                temp_c = row.get("temp")
+                if remarks.precise_temp_f is not None:
+                    temp_f = remarks.precise_temp_f
+                elif temp_c is not None:
+                    temp_f = celsius_to_fahrenheit(float(temp_c))
+                else:
+                    continue
+                obs_ts = float(row.get("obsTime") or 0.0)
+                if obs_ts <= 0.0 and row.get("reportTime"):
+                    obs_ts = dt.datetime.fromisoformat(row["reportTime"].replace("Z", "+00:00")).timestamp()
+                out[icao].append(
+                    MetarObservation(
+                        icao=icao,
+                        obs_ts=obs_ts,
+                        temp_f=temp_f,
+                        six_hour_max_f=remarks.six_hour_max_f,
+                        six_hour_min_f=remarks.six_hour_min_f,
+                        twenty_four_hour_max_f=remarks.twenty_four_hour_max_f,
+                        twenty_four_hour_min_f=remarks.twenty_four_hour_min_f,
+                        hourly_precip_in=remarks.hourly_precip_in,
+                        raw_ob=raw_ob,
+                        has_precise_temp=remarks.precise_temp_f is not None,
+                        has_maintenance_flag=_has_maintenance_flag(raw_ob),
+                    )
+                )
     finally:
         if owns:
             client.close()
@@ -746,6 +811,8 @@ def fetch_nws_observations(
                     twenty_four_hour_min_f=remarks.twenty_four_hour_min_f,
                     hourly_precip_in=remarks.hourly_precip_in,
                     raw_ob=raw_ob,
+                    has_precise_temp=remarks.precise_temp_f is not None,
+                    has_maintenance_flag=_has_maintenance_flag(raw_ob),
                 )
             )
     finally:

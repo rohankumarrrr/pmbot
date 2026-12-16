@@ -892,3 +892,82 @@ def test_weather_event_partition_sums_to_one_and_flags_stale_and_favorites() -> 
     assert winner.favorite_side == "yes"
     assert winner.favorite_maker_bid is not None and winner.favorite_maker_bid >= 0.85
     assert winner.favorite_ev_per_contract > 0.0
+
+
+def test_weather_rejects_isolated_asos_speci_spike_and_unconfirmed_24h_max() -> None:
+    target_date = dt.date(2026, 12, 15)
+    start_ts, end_ts = climate_day_window_utc(target_date, -5)
+    obs = [
+        MetarObservation("KMIA", start_ts + 6 * 3600 + 53 * 60, 78.98, six_hour_max_f=78.98, raw_ob="METAR KMIA T02610233 10261"),
+        MetarObservation("KMIA", start_ts + 10 * 3600 + 53 * 60, 73.04, raw_ob="METAR KMIA T02280194"),
+        MetarObservation(
+            "KMIA",
+            start_ts + 11 * 3600 + 49 * 60,
+            82.40,
+            raw_ob="SPECI KMIA 151649Z 28/18 RMK AO2 $",
+            has_precise_temp=False,
+            has_maintenance_flag=True,
+        ),
+        MetarObservation(
+            "KMIA",
+            start_ts + 11 * 3600 + 53 * 60,
+            73.94,
+            raw_ob="METAR KMIA 151653Z COR 23/18 RMK AO2 T02330183 $",
+            has_precise_temp=True,
+            has_maintenance_flag=True,
+        ),
+        MetarObservation(
+            "KMIA",
+            end_ts - 7 * 60,
+            68.00,
+            twenty_four_hour_max_f=82.94,
+            twenty_four_hour_min_f=68.00,
+            raw_ob="METAR KMIA 160453Z 20/20 RMK AO2 T02000194 402830200 PNO $",
+            has_precise_temp=True,
+            has_maintenance_flag=True,
+        ),
+    ]
+    summary = summarize_climate_day(obs, target_date, -5)
+    assert summary.observed_max_f == pytest.approx(78.98, abs=1e-6)
+    assert summary.has_sensor_anomaly is True
+    assert summary.has_24h_summary is False
+
+    clean_obs = [
+        MetarObservation("KMIA", start_ts + 12 * 3600, 78.0, raw_ob="METAR KMIA T02560200"),
+        MetarObservation("KMIA", start_ts + 13 * 3600, 79.0, raw_ob="METAR KMIA T02610200"),
+        MetarObservation("KMIA", end_ts - 7 * 60, 72.0, twenty_four_hour_max_f=80.8, raw_ob="METAR KMIA T02220200 402710222"),
+    ]
+    clean_summary = summarize_climate_day(clean_obs, target_date, -5)
+    assert clean_summary.observed_max_f == pytest.approx(80.8, abs=1e-6)
+    assert clean_summary.has_sensor_anomaly is False
+    assert clean_summary.has_24h_summary is True
+
+
+def test_fetch_metar_observations_chunks_and_splits_on_api_row_cap() -> None:
+    import httpx
+    from pmbot.engines.weather_anchor import fetch_metar_observations
+
+    seen_chunks: list[list[str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        ids = request.url.params["ids"].split(",")
+        seen_chunks.append(ids)
+        if len(ids) > 1 and "KNYC" in ids:
+            rows = [
+                {"icaoId": ids[0], "obsTime": 1_797_300_000 + i * 60, "temp": 20.0, "rawOb": f"METAR {ids[0]} T02000100"}
+                for i in range(400)
+            ]
+            return httpx.Response(200, json=rows)
+        rows = [
+            {"icaoId": icao, "obsTime": 1_797_300_000, "temp": 21.0, "rawOb": f"METAR {icao} T02100100"}
+            for icao in ids
+        ]
+        return httpx.Response(200, json=rows)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        res = fetch_metar_observations(["KATL", "KBOS", "KDEN", "KLAX", "KMIA", "KNYC"], hours=48, http=http)
+
+    assert all(len(c) <= 3 for c in seen_chunks)
+    assert ["KNYC"] in seen_chunks
+    assert set(res.keys()) == {"KATL", "KBOS", "KDEN", "KLAX", "KMIA", "KNYC"}
+    assert all(len(v) == 1 for v in res.values())

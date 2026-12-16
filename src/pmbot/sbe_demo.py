@@ -36,7 +36,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from . import catalog, lp
 from .config import Config
@@ -440,6 +440,13 @@ class DemoGateStore:
         ).fetchall()
         return {str(r["ticker"]): round(float(r["total"]), 6) for r in rows if float(r["total"]) > 0.0}
 
+    def load_recent_lp_accrual_entries(self, min_ts: float) -> list[tuple[float, str, float]]:
+        rows = self.con.execute(
+            "SELECT ts, ticker, delta_usd FROM sbe_lp_accruals WHERE ts >= ? AND delta_usd > 0.0 ORDER BY ts ASC",
+            [float(min_ts)],
+        ).fetchall()
+        return [(float(r["ts"]), str(r["ticker"]), float(r["delta_usd"])) for r in rows]
+
     def load_inventory_from_fills(self) -> tuple[dict[str, float], dict[str, float]]:
         """Return (signed_yes_contracts_by_ticker, open_cost_usd_by_ticker) from persisted fills."""
         signed_qty: dict[str, float] = collections.defaultdict(float)
@@ -689,6 +696,22 @@ def is_market_quiet_for_entry(
     return True
 
 
+def compute_program_accruals(
+    entries: Sequence[tuple[float, str, float]],
+    programs: Mapping[str, lp.Program],
+) -> dict[str, float]:
+    totals: dict[str, float] = {}
+    for ts, ticker, delta_usd in entries:
+        if delta_usd <= 0.0:
+            continue
+        prog = programs.get(ticker)
+        if prog is None:
+            continue
+        if prog.start_ts <= ts <= prog.end_ts:
+            totals[ticker] = totals.get(ticker, 0.0) + delta_usd
+    return {t: round(v, 6) for t, v in totals.items() if v > 0.0}
+
+
 def select_weather_execution_candidates(
     reports: Sequence[weather_anchor.WeatherEventReport],
     *,
@@ -699,18 +722,10 @@ def select_weather_execution_candidates(
     max_market_disagreement: float = 0.25,
     max_ticks_behind_best_bid: int = 0,
 ) -> list[tuple[weather_anchor.WeatherSignal, str, float, float]]:
-    """Select late-day Engine 4 ASOS favorite_maker orders (hard bounds first, then EV).
-
-    Includes two live capital-protection guards:
-      1. Sensor-glitch sanity guard: refuses to quote if a two-sided live market mid
-         disagrees violently with `fair_prob` (`> max_market_disagreement`).
-      2. Top-of-book competitiveness guard: skips markets where the existing best bid on
-         our favorite side already exceeds our bid (e.g., `NO @ 0.98` sitting behind
-         resting `NO @ 0.99` bids on a finished `0.00/0.01` book), preventing dead
-         capital lockup that starves Engine 1 LIP.
-    """
     ranked: list[tuple[int, float, weather_anchor.WeatherSignal, str, float]] = []
     for rep in reports:
+        if rep.has_sensor_anomaly:
+            continue
         if rep.remaining_hours <= 0.0 or rep.remaining_hours > max_remaining_hours:
             continue
         for sig in rep.signals:
@@ -840,6 +855,10 @@ class SBEDemoGateRunner:
         self.open_inventory_cost: dict[str, float] = dict(loaded_cost)
         self._base_accrued_by_ticker: dict[str, float] = self.store.load_accrued_by_ticker()
         self._last_accrued_by_ticker: dict[str, float] = dict(self._base_accrued_by_ticker)
+        self._lp_accrual_entries: list[tuple[float, str, float]] = self.store.load_recent_lp_accrual_entries(
+            time.time() - 14.0 * 86400.0
+        )
+        self._lp_active_programs: dict[str, lp.Program] = {}
         self._subscribed_tickers: set[str] = set()
         self._pending_cancel_cids: set[str] = set()
         self._recently_closed_cids: dict[str, float] = {}
@@ -1213,8 +1232,8 @@ class SBEDemoGateRunner:
 
     def _select_prod_lip_candidates_sync(
         self,
+        accrual_entries: Sequence[tuple[float, str, float]] | None = None,
     ) -> tuple[dict[str, lp.Program], list[tuple[str, str, float, float, float, float]]]:
-        """Select active Kalshi PROD LIP programs meeting the $1 payout floor + NO optimism-tax hurdle."""
         programs = lp.load_programs(self.client)
         if not programs:
             return {}, []
@@ -1265,7 +1284,9 @@ class SBEDemoGateRunner:
                 )
         now_ts = time.time()
         lp_cfg = self._prod_lp_cfg
-        committed_tickers = {t for t, v in self._last_accrued_by_ticker.items() if v > 0.01}
+        entries = accrual_entries if accrual_entries is not None else tuple(self._lp_accrual_entries)
+        period_accrued = compute_program_accruals(entries, programs)
+        committed_tickers = {t for t, v in period_accrued.items() if v > 0.01}
         eligible = [
             t
             for t, p in programs.items()
@@ -1287,7 +1308,7 @@ class SBEDemoGateRunner:
             lp_cfg,
             self.cfg.bankroll_usd,
             now_ts,
-            accrued=dict(self._last_accrued_by_ticker),
+            accrued=period_accrued,
             committed=committed_tickers,
             held=held_map,
         )
@@ -1341,7 +1362,11 @@ class SBEDemoGateRunner:
                 deployable = min(cash_headroom, budget_headroom)
                 if len(active_lp) < self.cfg.max_lp_quotes and deployable >= 0.50:
                     if self._allow_prod:
-                        programs, cands = await asyncio.to_thread(self._select_prod_lip_candidates_sync)
+                        accrual_snap = tuple(self._lp_accrual_entries)
+                        programs, cands = await asyncio.to_thread(
+                            self._select_prod_lip_candidates_sync, accrual_snap
+                        )
+                        self._lp_active_programs = dict(programs)
                         for prog in programs.values():
                             self.shield.set_program(prog)
                     else:
@@ -1476,6 +1501,10 @@ class SBEDemoGateRunner:
                 cancelled += 1
                 continue
             rep, sig = pair
+            if rep.has_sensor_anomaly:
+                self._enqueue_cancel(lo.client_order_id, "wth_sensor_anomaly")
+                cancelled += 1
+                continue
             if rep.remaining_hours <= 0.0:
                 self._enqueue_cancel(lo.client_order_id, "wth_closed")
                 cancelled += 1
@@ -1745,9 +1774,8 @@ class SBEDemoGateRunner:
         self._shard_balances = bals
         now_ts = time.time()
 
-        # Belt-and-suspenders REST fill backfill for any fills missed over WebSocket
         rest_synced_here = 0
-        filled_cids_this_pass: set[str] = set()
+        fully_filled_cids_this_pass: set[str] = set()
         for f in raw_fills:
             ex_oid = str(f.get("order_id") or "")
             if ex_oid not in self._known_ex_orders:
@@ -1772,7 +1800,6 @@ class SBEDemoGateRunner:
             self.fills_received += 1
             self.fills_rest_synced += 1
             rest_synced_here += 1
-            filled_cids_this_pass.add(coid)
             self._record_fill_inventory(ticker, side, side_price, qty)
             self._last_any_fill_ts = max(self._last_any_fill_ts, now_ts, fts)
             if not bool(meta.get("closing")) and engine == "lip":
@@ -1790,14 +1817,18 @@ class SBEDemoGateRunner:
                 fill_ts=fts,
                 source="rest_reconcile",
             )
-            self.store.mark_order_closed(coid, status="filled", cancel_reason="rest_fill_sync", closed_ts=fts)
             lo = self.live_orders.get(coid)
+            is_fully_filled = lo is None
             if lo is not None:
                 lo.remaining = max(0.0, lo.remaining - qty)
                 if lo.remaining <= EPS:
+                    is_fully_filled = True
                     self.live_orders.pop(coid, None)
                     self._recently_closed_cids[coid] = now_ts
                     self.shield.remove_quote(coid, now=now_ts)
+            if is_fully_filled:
+                fully_filled_cids_this_pass.add(coid)
+                self.store.mark_order_closed(coid, status="filled", cancel_reason="rest_fill_sync", closed_ts=fts)
         if rest_synced_here > 0:
             self.store.log_event(
                 "rest_fill_sync",
@@ -1809,7 +1840,6 @@ class SBEDemoGateRunner:
             )
         self._last_fill_sync_ts = now_ts
 
-        # Exclude orders placed < 15s ago (listing lag) or pending cancel
         local_settled = {
             coid
             for coid, lo in self.live_orders.items()
@@ -1821,7 +1851,7 @@ class SBEDemoGateRunner:
             self._recently_closed_cids[coid] = now_ts
             if lo is not None:
                 self.shield.remove_quote(coid, now=now_ts)
-                if coid not in filled_cids_this_pass:
+                if coid not in fully_filled_cids_this_pass:
                     self.store.mark_order_closed(
                         coid, status="closed_on_exchange", cancel_reason="reconcile_sync", closed_ts=now_ts
                     )
@@ -2120,6 +2150,9 @@ class SBEDemoGateRunner:
             "exchange_portfolio_value_usd": self._exchange_portfolio_value_usd,
             "lp_accrued_est_usd": round(sum(self._last_accrued_by_ticker.values()), 4),
             "lp_payable_mkts": sum(1 for v in self._last_accrued_by_ticker.values() if v >= 1.0),
+            "lp_period_payable_mkts": sum(
+                1 for v in compute_program_accruals(self._lp_accrual_entries, self._lp_active_programs).values() if v >= 1.0
+            ),
             "order_group_id": self.order_group_id,
         }
 
@@ -2137,8 +2170,12 @@ class SBEDemoGateRunner:
             if delta > 1e-6:
                 self.store.insert_lp_accrual(ts, ticker, total_usd, delta, len(active_lp_cids))
                 self._last_accrued_by_ticker[ticker] = total_usd
+                self._lp_accrual_entries.append((ts, ticker, delta))
                 wrote = True
         if wrote:
+            cutoff = ts - 14.0 * 86400.0
+            if self._lp_accrual_entries and self._lp_accrual_entries[0][0] < cutoff:
+                self._lp_accrual_entries = [e for e in self._lp_accrual_entries if e[0] >= cutoff]
             self.store.commit()
         total_est = round(sum(self._last_accrued_by_ticker.values()), 4)
         payable_cnt = sum(1 for v in self._last_accrued_by_ticker.values() if v >= 1.0)
