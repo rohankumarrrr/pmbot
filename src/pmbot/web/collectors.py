@@ -349,6 +349,7 @@ def collect_latest_cf_ticks_from_tape(
 
 def collect_log_tail(logs_dir: Path, max_lines_per_source: int = 35) -> list[dict[str, Any]]:
     sources = (
+        ("sbe_live", logs_dir / "sbe_live.log"),
         ("sbe", logs_dir / "sbe_shadow.log"),
         ("twin", logs_dir / "twin.log"),
         ("paper", logs_dir / "bot.log"),

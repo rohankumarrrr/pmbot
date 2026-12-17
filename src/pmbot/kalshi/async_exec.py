@@ -506,22 +506,21 @@ class AsyncKalshiExecutor:
         side: BookSide,
         count: float,
         *,
-        price: float | None = None,
+        price: float,
         expiration_ts: int | None = None,
     ) -> dict[str, Any]:
         if side not in ("bid", "ask"):
             raise ValueError(f"side must be 'bid' or 'ask', got {side!r}")
         if count <= 0.0:
             raise ValueError(f"count must be positive, got {count}")
+        if price is None or not (0.0 < price < 1.0):
+            raise ValueError(f"amend price must be strictly between 0 and 1, got {price}")
         body: dict[str, Any] = {
             "ticker": ticker,
             "side": side,
             "count": f"{count:.2f}",
+            "price": f"{price:.4f}",
         }
-        if price is not None:
-            if not (0.0 < price < 1.0):
-                raise ValueError(f"amend price must be strictly between 0 and 1, got {price}")
-            body["price"] = f"{price:.4f}"
         if expiration_ts is not None:
             body["expiration_time"] = int(expiration_ts)
         return await self._write_request(
@@ -694,6 +693,7 @@ class AsyncKalshiExecutor:
         ticker: str,
         side: BookSide,
         count: float,
+        price: float,
         expiration_ts: int,
     ) -> dict[str, Any]:
         return await self.amend_order(
@@ -701,7 +701,7 @@ class AsyncKalshiExecutor:
             ticker=ticker,
             side=side,
             count=count,
-            price=None,
+            price=price,
             expiration_ts=expiration_ts,
         )
 

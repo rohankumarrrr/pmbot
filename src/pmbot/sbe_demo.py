@@ -1627,12 +1627,14 @@ class SBEDemoGateRunner:
             if (lo.expires_ts - ts) <= self.cfg.lease_renew_before_s:
                 new_exp = int(ts + self.cfg.order_lease_s)
                 book_side = "bid" if lo.side == "yes" else "ask"
+                yes_price = round(lo.price, 4) if lo.side == "yes" else round(1.0 - lo.price, 4)
                 try:
                     await self.executor.extend_lease(
                         lo.exchange_order_id,
                         lo.ticker,
-                        book_side,  # type: ignore[arg-type]
+                        book_side,
                         lo.contracts,
+                        yes_price,
                         new_exp,
                     )
                     lo.expires_ts = float(new_exp)

@@ -642,7 +642,7 @@ def test_async_exec_payloads_signatures_price_omitted_amend_and_batch_cancel():
             ])
             assert len(batch_res) == 1
 
-            amended = await executor.extend_lease("ord-1", "KXTEST-A", "ask", 10.0, 1_800_001_200)
+            amended = await executor.extend_lease("ord-1", "KXTEST-A", "ask", 10.0, 0.38, 1_800_001_200)
             assert amended["order_id"] == "ord-1"
 
             repriced = await executor.amend_order("ord-1", "KXTEST-A", "ask", 10.0, price=0.39, expiration_ts=1_800_001_800)
@@ -688,11 +688,11 @@ def test_async_exec_payloads_signatures_price_omitted_amend_and_batch_cancel():
 
     lease_method, lease_path, lease_body, _ = recorded[2]
     assert (lease_method, lease_path) == ("POST", f"{API_PREFIX}/portfolio/events/orders/ord-1/amend")
-    assert "price" not in lease_body
     assert lease_body == {
         "ticker": "KXTEST-A",
         "side": "ask",
         "count": "10.00",
+        "price": "0.3800",
         "expiration_time": 1_800_001_200,
     }
 
@@ -805,7 +805,7 @@ def test_hourly_order_guardrail_blocks_creates_but_never_cancels_or_amends():
 
             await executor.cancel_order("ord-ok")
             await executor.batch_cancel_orders([BatchCancelItem(order_id="ord-ok", market_ticker="T-1")])
-            await executor.extend_lease("ord-ok", "T-1", "bid", 5.0, 1_700_001_200)
+            await executor.extend_lease("ord-ok", "T-1", "bid", 5.0, 0.50, 1_700_001_200)
 
             wall["t"] += 3601.0
             assert limiter.remaining() == 3

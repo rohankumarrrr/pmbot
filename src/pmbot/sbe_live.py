@@ -565,11 +565,71 @@ class SBELiveRunner:
             shard_order_groups=self.shard_order_groups,
         )
 
+    async def _run_halted_monitor(self, halted_reason: str) -> dict[str, Any]:
+        inner = self.build_execution_runner()
+        inner._halt_shutdown_done = True
+        stop_event = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        installed_sigs: list[signal.Signals] = []
+
+        def _request_stop() -> None:
+            stop_event.set()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, _request_stop)
+                installed_sigs.append(sig)
+            except (NotImplementedError, RuntimeError):
+                pass
+
+        async def _timer() -> None:
+            if self.cfg.duration_s is not None:
+                await asyncio.sleep(self.cfg.duration_s)
+                stop_event.set()
+
+        timer_task = asyncio.create_task(_timer()) if self.cfg.duration_s is not None else None
+        try:
+            while not stop_event.is_set():
+                try:
+                    await inner._reconcile_once()
+                except Exception as exc:
+                    inner.store.log_event("reconcile_error", repr(exc))
+                    inner.store.commit()
+                hb = {
+                    "env": self.cfg.env,
+                    "halted_reason": self.risk.halted_reason or halted_reason,
+                    "peak_equity_usd": self.risk.peak_equity_usd,
+                    "started": False,
+                    "last_drift": inner.last_drift,
+                    "exchange_portfolio_value_usd": inner._exchange_portfolio_value_usd,
+                }
+                print(json.dumps({"sbe_live_halted_heartbeat": hb}), flush=True)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(stop_event.wait(), timeout=inner.cfg.reconcile_s)
+            final_reason = self.risk.halted_reason or halted_reason
+            final_peak = self.risk.peak_equity_usd
+            return {
+                "env": self.cfg.env,
+                "halted_reason": final_reason,
+                "peak_equity_usd": final_peak,
+                "started": False,
+            }
+        finally:
+            if timer_task is not None and not timer_task.done():
+                timer_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await timer_task
+            for sig in installed_sigs:
+                with contextlib.suppress(Exception):
+                    loop.remove_signal_handler(sig)
+            inner.store.close()
+            await self.aclose()
+
     async def run(self) -> dict[str, Any]:
         """Run the full Gate 2 multi-engine SBE execution loop with durable risk circuit breakers."""
-        if self.risk.halted_reason:
-            await self.aclose()
-            return {"halted_reason": self.risk.halted_reason, "started": False}
+        halted = self.risk.halted_reason
+        if halted:
+            return await self._run_halted_monitor(halted)
         await self.init_shard_order_groups()
         inner = self.build_execution_runner()
         try:

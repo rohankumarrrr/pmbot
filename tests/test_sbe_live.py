@@ -1268,3 +1268,123 @@ def test_live_weather_open_cutoff_cli_buffer_and_disagreement_guards():
         max_market_disagreement=cfg.weather_max_market_disagreement,
     )
     assert [c[0].ticker for c in cands] == ["KXHIGHMIA-26DEC16-B65.5"]
+
+
+def test_sbe_live_run_while_halted_monitors_read_only_without_closed_db_crash(tmp_path):
+    pem = _pem()
+    db = tmp_path / "halted_restart.sqlite"
+    g = LiveRiskGuard(db, initial_bankroll_usd=250.0, max_drawdown=0.20, daily_loss_limit=0.08)
+    g.halt("daily_loss: equity 204.35 < day floor 208.45 (8% below 226.57)")
+    g.close()
+
+    mutating_calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method in ("POST", "DELETE", "PUT"):
+            mutating_calls.append((request.method, request.url.path))
+        return httpx.Response(200, json={"orders": []})
+
+    class StubClient(KalshiClient):
+        def balance(self):
+            return {
+                "balance_breakdown": [{"exchange_index": 0, "balance": "142.5800"}],
+                "portfolio_value_dollars": "65.0500",
+            }
+
+        def orders(self, **kwargs):
+            return []
+
+        def fills(self, **kwargs):
+            return []
+
+        def positions(self):
+            return []
+
+    async def scenario() -> dict:
+        sc = StubClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = LiveSBEConfig(
+            env="demo",
+            db_path=str(db),
+            bankroll_usd=250.0,
+            duration_s=0.05,
+        )
+        runner = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        return await runner.run()
+
+    res = asyncio.run(scenario())
+    assert res["started"] is False
+    assert res["env"] == "demo"
+    assert "daily_loss" in str(res["halted_reason"])
+    assert res["peak_equity_usd"] == pytest.approx(250.0)
+    assert mutating_calls == []
+
+    st = sbe_live_status(db)
+    assert st["available"] is True
+    assert "daily_loss" in str(st["halted_reason"])
+    assert st["latest_equity"] is not None
+    assert st["latest_equity"]["cash_usd"] == pytest.approx(142.58)
+    assert st["latest_equity"]["positions_marked_usd"] == pytest.approx(65.05)
+    assert st["latest_equity"]["equity_usd"] == pytest.approx(207.63)
+
+
+def test_lease_renewal_sends_both_total_count_and_yes_book_price(tmp_path):
+    from pmbot.sbe_demo import _LiveOrder
+
+    pem = _pem()
+    amend_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/amend"):
+            amend_bodies.append(json.loads(request.content.decode()))
+            return httpx.Response(200, json={"order": {"order_id": "ok"}})
+        return httpx.Response(200, json={"orders": []})
+
+    async def scenario() -> int:
+        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "lease_amend.sqlite"), bankroll_usd=250.0)
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        inner = live.build_execution_runner()
+        try:
+            now_ts = 1_800_000_000.0
+            inner.live_orders["sbel-lip-no"] = _LiveOrder(
+                client_order_id="sbel-lip-no",
+                exchange_order_id="ex-no-1",
+                engine="lip",
+                ticker="KXMKT-NO",
+                side="no",
+                price=0.85,
+                contracts=17.0,
+                remaining=12.0,
+                closing=False,
+                placed_ts=now_ts - 600.0,
+                expires_ts=now_ts + 60.0,
+            )
+            inner.live_orders["sbel-wth-yes"] = _LiveOrder(
+                client_order_id="sbel-wth-yes",
+                exchange_order_id="ex-yes-1",
+                engine="wth",
+                ticker="KXMKT-YES",
+                side="yes",
+                price=0.87,
+                contracts=15.0,
+                remaining=15.0,
+                closing=False,
+                placed_ts=now_ts - 600.0,
+                expires_ts=now_ts + 60.0,
+            )
+            return await inner._renew_due_leases_once(now_ts=now_ts)
+        finally:
+            inner.store.close()
+            await live.aclose()
+
+    renewed = asyncio.run(scenario())
+    assert renewed == 2
+    by_ticker = {b["ticker"]: b for b in amend_bodies}
+    assert by_ticker["KXMKT-NO"]["side"] == "ask"
+    assert by_ticker["KXMKT-NO"]["count"] == "17.00"
+    assert by_ticker["KXMKT-NO"]["price"] == "0.1500"
+    assert by_ticker["KXMKT-YES"]["side"] == "bid"
+    assert by_ticker["KXMKT-YES"]["count"] == "15.00"
+    assert by_ticker["KXMKT-YES"]["price"] == "0.8700"
