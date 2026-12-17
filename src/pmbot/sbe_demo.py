@@ -186,10 +186,13 @@ class DemoGateConfig:
     # Engine 4 late-day ASOS weather maker execution (736/736 = 100.0% shadow cohort)
     weather_series: tuple[str, ...] = ("KXHIGHNY", "KXHIGHCHI", "KXHIGHMIA", "KXHIGHAUS")
     weather_max_remaining_hours: float = 6.0
+    weather_open_max_remaining_hours: float = 2.0
     weather_min_ev: float = 0.01
     weather_min_bid: float = 0.80
     weather_max_bid: float = 0.98
     weather_max_quotes: int = 4
+    weather_max_quotes_per_event: int = 1
+    weather_cli_rounding_buffer_f: float = 0.5
     weather_max_market_disagreement: float = 0.25
     # Engine 2 RFQ winner's-curse shading
     rfq_wc_per_extra_leg: float = 0.005
@@ -716,6 +719,7 @@ def select_weather_execution_candidates(
     reports: Sequence[weather_anchor.WeatherEventReport],
     *,
     max_remaining_hours: float = 6.0,
+    open_max_remaining_hours: float | None = None,
     min_ev: float = 0.01,
     min_bid: float = 0.80,
     max_bid: float = 0.98,
@@ -729,6 +733,12 @@ def select_weather_execution_candidates(
         if rep.remaining_hours <= 0.0 or rep.remaining_hours > max_remaining_hours:
             continue
         for sig in rep.signals:
+            if (
+                open_max_remaining_hours is not None
+                and sig.hard_bound_state == "open"
+                and rep.remaining_hours > open_max_remaining_hours
+            ):
+                continue
             side = sig.favorite_side
             bid = sig.favorite_maker_bid
             if side not in ("yes", "no") or bid is None:
@@ -1532,11 +1542,13 @@ class SBEDemoGateRunner:
                         self.client,
                         series_tickers=self.cfg.weather_series,
                         include_lip=False,
+                        cli_rounding_buffer_f=self.cfg.weather_cli_rounding_buffer_f,
                     )
                     self._cancel_stale_weather_orders(reports)
                     cands = select_weather_execution_candidates(
                         reports,
                         max_remaining_hours=self.cfg.weather_max_remaining_hours,
+                        open_max_remaining_hours=self.cfg.weather_open_max_remaining_hours,
                         min_ev=self.cfg.weather_min_ev,
                         min_bid=self.cfg.weather_min_bid,
                         max_bid=self.cfg.weather_max_bid,
@@ -1551,14 +1563,24 @@ class SBEDemoGateRunner:
                     deployable = min(cash_headroom, budget_headroom)
                     active_wth = [o for o in self.live_orders.values() if o.engine == "wth" and not o.closing]
                     held_tickers = {o.ticker for o in self.live_orders.values()}
+                    event_counts: dict[str, int] = collections.defaultdict(int)
+                    for o in active_wth:
+                        if "-" in o.ticker:
+                            event_counts[o.ticker.rsplit("-", 1)[0]] += 1
                     if self.cfg.skip_held_markets:
-                        held_tickers |= {t for t, qty in self.net_positions.items() if abs(qty) >= 0.5}
+                        for t, qty in self.net_positions.items():
+                            if abs(qty) >= 0.5:
+                                held_tickers.add(t)
+                                if "-" in t:
+                                    event_counts[t.rsplit("-", 1)[0]] += 1
                     spent = 0.0
                     new_tickers: list[str] = []
                     for sig, side, price, ev in cands:
                         if len(active_wth) >= self.cfg.weather_max_quotes:
                             break
                         if sig.ticker in held_tickers:
+                            continue
+                        if event_counts[sig.event_ticker] >= self.cfg.weather_max_quotes_per_event:
                             continue
                         qty = float(min(self.cfg.contracts_per_side, int(self.cfg.max_quote_usd / max(price, 0.01))))
                         if qty < self.cfg.min_contracts or (spent + price * qty) > deployable:
@@ -1575,6 +1597,7 @@ class SBEDemoGateRunner:
                         if lo is not None:
                             active_wth.append(lo)
                             held_tickers.add(sig.ticker)
+                            event_counts[sig.event_ticker] += 1
                             spent += price * qty
                             self.weather_orders_placed += 1
                             if sig.ticker not in self._subscribed_tickers:

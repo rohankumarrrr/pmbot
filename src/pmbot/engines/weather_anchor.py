@@ -511,7 +511,7 @@ def bracket_fair_probability(
         has_rem = remaining_hours > 0.0 and len(forecast_remaining_temps_f) > 0
         if has_rem:
             mu_rem = max(forecast_remaining_temps_f)
-            sigma_rem = max(0.6, min(base_sigma_f, base_sigma_f * math.sqrt(remaining_hours / 24.0)))
+            sigma_rem = max(0.6, min(base_sigma_f, base_sigma_f * math.sqrt(remaining_hours / 12.0)))
         elif forecast_remaining_temps_f and observed_max_f is None:
             has_rem = True
             mu_rem = max(forecast_remaining_temps_f)
@@ -727,12 +727,25 @@ def fetch_metar_observations(
         queue: list[list[str]] = [unique[i : i + chunk_size] for i in range(0, len(unique), chunk_size)]
         while queue:
             chunk = queue.pop(0)
-            r = client.get(
-                "https://aviationweather.gov/api/data/metar",
-                params={"ids": ",".join(chunk), "format": "json", "hours": hours},
-            )
-            r.raise_for_status()
-            rows = r.json() or []
+            rows = None
+            for _ in range(2):
+                try:
+                    r = client.get(
+                        "https://aviationweather.gov/api/data/metar",
+                        params={"ids": ",".join(chunk), "format": "json", "hours": hours},
+                    )
+                    r.raise_for_status()
+                    rows = r.json() or []
+                    break
+                except httpx.HTTPError:
+                    continue
+            if rows is None:
+                for fallback_icao in chunk:
+                    try:
+                        out[fallback_icao].extend(fetch_nws_observations(fallback_icao, limit=48, http=client))
+                    except Exception:
+                        continue
+                continue
             if len(rows) >= 380 and len(chunk) > 1:
                 mid = len(chunk) // 2
                 queue.insert(0, chunk[mid:])
@@ -848,6 +861,21 @@ def fetch_nws_hourly_forecast(
             client.close()
 
 
+def merge_realtime_observations(
+    base: Sequence[MetarObservation],
+    realtime: Sequence[MetarObservation],
+    *,
+    dedupe_window_s: float = 120.0,
+) -> list[MetarObservation]:
+    merged = list(base)
+    for obs in realtime:
+        if any(abs(existing.obs_ts - obs.obs_ts) <= dedupe_window_s for existing in merged):
+            continue
+        merged.append(obs)
+    merged.sort(key=lambda o: o.obs_ts)
+    return merged
+
+
 def scan_live_weather(
     client: KalshiClient | None = None,
     *,
@@ -856,6 +884,8 @@ def scan_live_weather(
     fetch_forecasts: bool = True,
     min_edge: float = 0.05,
     favorite_min_prob: float = 0.85,
+    cli_rounding_buffer_f: float = 0.5,
+    merge_nws_realtime: bool = True,
 ) -> list[WeatherEventReport]:
     owns_client = client is None
     kalshi = client or KalshiClient()
@@ -906,6 +936,20 @@ def scan_live_weather(
 
         with httpx.Client(timeout=15.0, headers=NWS_HEADERS) as http:
             metars = fetch_metar_observations(sorted(icaos_needed), hours=48, http=http)
+            if merge_nws_realtime:
+                late_icaos: set[str] = set()
+                for _, station, target_date, _ in raw_events:
+                    start_ts, end_ts = climate_day_window_utc(target_date, station.lst_utc_offset_hours)
+                    rem_h = (end_ts - max(now_ts, start_ts)) / 3600.0
+                    if 0.0 < rem_h <= 8.0 and now_ts >= start_ts:
+                        late_icaos.add(station.icao)
+                for icao in sorted(late_icaos):
+                    try:
+                        rt_obs = fetch_nws_observations(icao, limit=24, http=http)
+                        if rt_obs:
+                            metars[icao] = merge_realtime_observations(metars.get(icao) or [], rt_obs)
+                    except Exception:
+                        continue
             forecast_cache: dict[str, list[tuple[float, float]]] = {}
             if fetch_forecasts:
                 for icao in sorted(icaos_needed):
@@ -928,6 +972,7 @@ def scan_live_weather(
                         forecast_hourly=forecast_cache.get(station.icao) or (),
                         min_edge=min_edge,
                         favorite_min_prob=favorite_min_prob,
+                        cli_rounding_buffer_f=cli_rounding_buffer_f,
                     )
                 )
     finally:

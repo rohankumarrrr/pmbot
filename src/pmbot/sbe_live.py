@@ -133,10 +133,13 @@ class LiveSBEConfig:
         "KXHIGHTHOU",
     )
     weather_max_remaining_hours: float = 6.0
+    weather_open_max_remaining_hours: float = 2.0
     weather_min_ev: float = 0.01
     weather_min_bid: float = 0.85
     weather_max_bid: float = 0.98
-    weather_max_market_disagreement: float = 0.25
+    weather_max_quotes_per_event: int = 1
+    weather_cli_rounding_buffer_f: float = 1.0
+    weather_max_market_disagreement: float = 0.12
     duration_s: float | None = None
     watched_zero_fee_series: tuple[str, ...] = (
         "KXBTCD",
@@ -537,10 +540,13 @@ class SBELiveRunner:
             crypto_max_quotes=self.cfg.crypto_max_quotes,
             weather_series=self.cfg.weather_series,
             weather_max_remaining_hours=self.cfg.weather_max_remaining_hours,
+            weather_open_max_remaining_hours=self.cfg.weather_open_max_remaining_hours,
             weather_min_ev=self.cfg.weather_min_ev,
             weather_min_bid=self.cfg.weather_min_bid,
             weather_max_bid=self.cfg.weather_max_bid,
             weather_max_quotes=self.cfg.weather_max_quotes,
+            weather_max_quotes_per_event=self.cfg.weather_max_quotes_per_event,
+            weather_cli_rounding_buffer_f=self.cfg.weather_cli_rounding_buffer_f,
             weather_max_market_disagreement=self.cfg.weather_max_market_disagreement,
             duration_s=self.cfg.duration_s,
             client_prefix=SBE_LIVE_CLIENT_PREFIX,

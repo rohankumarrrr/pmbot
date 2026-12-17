@@ -971,3 +971,40 @@ def test_fetch_metar_observations_chunks_and_splits_on_api_row_cap() -> None:
     assert ["KNYC"] in seen_chunks
     assert set(res.keys()) == {"KATL", "KBOS", "KDEN", "KLAX", "KMIA", "KNYC"}
     assert all(len(v) == 1 for v in res.values())
+
+
+def test_metar_nws_fallback_and_realtime_merge() -> None:
+    import httpx
+    from pmbot.engines.weather_anchor import fetch_metar_observations, merge_realtime_observations
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "aviationweather.gov" in str(request.url):
+            return httpx.Response(502, text="bad gateway")
+        return httpx.Response(
+            200,
+            json={
+                "features": [
+                    {
+                        "properties": {
+                            "timestamp": "2026-12-17T00:55:00+00:00",
+                            "temperature": {"value": 22.0},
+                            "rawMessage": "",
+                        }
+                    }
+                ]
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        res = fetch_metar_observations(["KMIA"], hours=48, http=http)
+    assert len(res["KMIA"]) == 1
+    assert res["KMIA"][0].temp_f == pytest.approx(71.6, abs=1e-6)
+
+    base = [MetarObservation("KMIA", 1_797_465_000.0, 68.0)]
+    rt = [
+        MetarObservation("KMIA", 1_797_465_060.0, 68.0),
+        MetarObservation("KMIA", 1_797_468_900.0, 71.6),
+    ]
+    merged = merge_realtime_observations(base, rt)
+    assert len(merged) == 2
+    assert merged[-1].temp_f == pytest.approx(71.6, abs=1e-6)

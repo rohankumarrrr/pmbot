@@ -1193,3 +1193,78 @@ def test_rest_fill_sync_keeps_partial_fill_resting_in_sqlite(tmp_path):
             await live.aclose()
 
     asyncio.run(scenario())
+
+
+def test_live_weather_open_cutoff_cli_buffer_and_disagreement_guards():
+    import datetime as dt
+    from pmbot.engines import weather_anchor
+    from pmbot.sbe_demo import select_weather_execution_candidates
+
+    cfg = LiveSBEConfig(env="demo", bankroll_usd=250.0)
+    assert cfg.weather_open_max_remaining_hours == pytest.approx(2.0)
+    assert cfg.weather_max_quotes_per_event == 1
+    assert cfg.weather_cli_rounding_buffer_f == pytest.approx(1.0)
+    assert cfg.weather_max_market_disagreement == pytest.approx(0.12)
+
+    b_t57 = weather_anchor.WeatherBracket("KXHIGHNY-26DEC16-T57", "KXHIGHNY-26DEC16", "KXHIGHNY", "high", "less", None, 57.0, 0.17, 0.19)
+    assert weather_anchor.evaluate_hard_bound(b_t57, observed_max_f=57.02, cli_rounding_buffer_f=cfg.weather_cli_rounding_buffer_f).state == "open"
+    assert weather_anchor.evaluate_hard_bound(b_t57, observed_max_f=57.60, cli_rounding_buffer_f=cfg.weather_cli_rounding_buffer_f).state == "dead"
+
+    sig_open = weather_anchor.WeatherSignal(
+        ticker="KXHIGHMIA-26DEC16-B73.5",
+        event_ticker="KXHIGHMIA-26DEC16",
+        series_ticker="KXHIGHMIA",
+        icao="KMIA",
+        strike_type="between",
+        floor_strike=73.0,
+        cap_strike=74.0,
+        fair_prob=0.01,
+        market_bid=0.03,
+        market_ask=0.05,
+        edge_vs_mid=-0.03,
+        hard_bound_state="open",
+        is_stale_quote=False,
+        favorite_side="no",
+        favorite_maker_bid=0.95,
+        favorite_ev_per_contract=0.04,
+        lip_reward_day=0.0,
+    )
+    sig_dead = weather_anchor.WeatherSignal(
+        ticker="KXHIGHMIA-26DEC16-B65.5",
+        event_ticker="KXHIGHMIA-26DEC16",
+        series_ticker="KXHIGHMIA",
+        icao="KMIA",
+        strike_type="between",
+        floor_strike=65.0,
+        cap_strike=66.0,
+        fair_prob=0.0,
+        market_bid=0.04,
+        market_ask=0.06,
+        edge_vs_mid=-0.05,
+        hard_bound_state="dead",
+        is_stale_quote=True,
+        favorite_side="no",
+        favorite_maker_bid=0.94,
+        favorite_ev_per_contract=0.06,
+        lip_reward_day=0.0,
+    )
+    rep = weather_anchor.WeatherEventReport(
+        event_ticker="KXHIGHMIA-26DEC16",
+        series_ticker="KXHIGHMIA",
+        icao="KMIA",
+        target_date=dt.date(2026, 12, 16),
+        observed_max_f=68.0,
+        observed_min_f=61.0,
+        forecast_rem_max_f=70.0,
+        forecast_rem_min_f=68.0,
+        remaining_hours=4.2,
+        sigma_f=1.5,
+        signals=[sig_open, sig_dead],
+    )
+    cands = select_weather_execution_candidates(
+        [rep],
+        max_remaining_hours=cfg.weather_max_remaining_hours,
+        open_max_remaining_hours=cfg.weather_open_max_remaining_hours,
+        max_market_disagreement=cfg.weather_max_market_disagreement,
+    )
+    assert [c[0].ticker for c in cands] == ["KXHIGHMIA-26DEC16-B65.5"]
