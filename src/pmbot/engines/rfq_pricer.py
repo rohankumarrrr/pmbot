@@ -16,6 +16,7 @@ RFQ_OUTCOME_WIN = 1
 RFQ_OUTCOME_TIE = 2
 
 _GAME_KEY_RE = re.compile(r"^\d{2}[A-Z]{3}\d{2}[A-Z]{3,}$")
+_CRYPTO_HOUR_KEY_RE = re.compile(r"^(\d{2}[A-Z]{3}\d{4})(?:\d{2})?$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,6 +341,18 @@ def extract_window_key(event_ticker: str) -> str | None:
     return None
 
 
+def extract_crypto_hour_key(event_ticker: str, category: str) -> str | None:
+    if category.strip().lower() != "crypto":
+        return None
+    parts = event_ticker.upper().split("-")
+    if len(parts) < 2:
+        return None
+    match = _CRYPTO_HOUR_KEY_RE.match(parts[1])
+    if match is None:
+        return None
+    return match.group(1)
+
+
 def check_leg_book_emptied(
     current_depth: float,
     prior_depths: Sequence[float],
@@ -387,6 +400,7 @@ def check_independence(
     seen_events: set[str] = set()
     seen_games: set[str] = set()
     seen_windows: set[str] = set()
+    seen_crypto_hours: set[str] = set()
     seen_series: set[str] = set()
     seen_categories: set[str] = set()
 
@@ -418,6 +432,14 @@ def check_independence(
                 if "same_window_correlation" not in reasons:
                     reasons.append("same_window_correlation")
             seen_windows.add(window_key)
+
+        crypto_hour_key = extract_crypto_hour_key(leg.event_ticker, leg.category)
+        if crypto_hour_key is not None:
+            if crypto_hour_key in seen_crypto_hours:
+                correlation_risk = True
+                if "same_hour_crypto_correlation" not in reasons:
+                    reasons.append("same_hour_crypto_correlation")
+            seen_crypto_hours.add(crypto_hour_key)
 
         series = leg.effective_series_ticker
         if require_distinct_series and series:

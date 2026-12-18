@@ -430,6 +430,7 @@ class ShadowStore:
                     if snapshot_ages is not None and idx < len(snapshot_ages)
                     else None
                 )
+                entry["category"] = lq.category
                 entry["bid"] = round(lq.leg_bid, 6)
                 entry["ask"] = round(lq.leg_ask, 6)
                 entry["depth"] = round(lq.depth, 4)

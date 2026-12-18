@@ -39,6 +39,7 @@ from pmbot.engines import (
     digital_range_prob,
     evaluate_hard_bound,
     evaluate_weather_event,
+    extract_crypto_hour_key,
     extract_game_key,
     extract_window_key,
     generate_rfq_quote,
@@ -191,7 +192,97 @@ def test_rfq_same_window_15m_correlation_filter() -> None:
         LegQuote("KXBTCD-26DEC1603-T50000", "KXBTCD-26DEC1603", "Crypto", "yes", 0.52, 0.54, 200.0),
         LegQuote("KXETHD-26DEC1603-T2500", "KXETHD-26DEC1603", "Crypto", "yes", 0.48, 0.50, 200.0),
     ]
-    assert check_independence(hourly_same_time, allowed_leg_misses=0).accepted is True
+    hourly_check = check_independence(hourly_same_time, allowed_leg_misses=0)
+    assert hourly_check.accepted is False
+    assert hourly_check.correlation_risk is True
+    assert "same_hour_crypto_correlation" in hourly_check.reasons
+
+
+def test_rfq_same_hour_crypto_correlation_filter() -> None:
+    assert extract_crypto_hour_key("KXBTCD-26DEC1807", "Crypto") == "26DEC1807"
+    assert extract_crypto_hour_key("KXETH15M-26DEC180700", "Crypto") == "26DEC1807"
+    assert extract_crypto_hour_key("KXBTC15M-26DEC180615", "Crypto") == "26DEC1806"
+    assert extract_crypto_hour_key("KXETH15M-26DEC180645", "Crypto") == "26DEC1806"
+    assert extract_crypto_hour_key("KXGOLD15M-26DEC180615", "Commodities") is None
+    assert extract_crypto_hour_key("KXEURUSD15M-26DEC180645", "Financials") is None
+    assert extract_crypto_hour_key("KXNFLGAME-26DEC17SFLAC", "Sports") is None
+    assert extract_crypto_hour_key("KXBTCD-26DEC18", "Crypto") is None
+    assert extract_crypto_hour_key("KXBTCD", "Crypto") is None
+
+    hourly_pair = [
+        LegQuote("KXBTCD-26DEC1807-T50000", "KXBTCD-26DEC1807", "Crypto", "yes", 0.52, 0.54, 200.0),
+        LegQuote("KXETHD-26DEC1807-T2500", "KXETHD-26DEC1807", "Crypto", "yes", 0.48, 0.50, 200.0),
+    ]
+    c_hourly = check_independence(hourly_pair, allowed_leg_misses=0)
+    assert c_hourly.accepted is False
+    assert c_hourly.correlation_risk is True
+    assert "same_hour_crypto_correlation" in c_hourly.reasons
+    assert "same_window_correlation" not in c_hourly.reasons
+    d_hourly = generate_rfq_quote(RfqRequest("rfq-hr-pair", hourly_pair, allowed_leg_misses=0, contracts=5))
+    assert d_hourly.should_quote is False
+    assert "same_hour_crypto_correlation" in d_hourly.rejection_reasons
+
+    mixed_hourly_15m = [
+        LegQuote("KXBTCD-26DEC1807-T50000", "KXBTCD-26DEC1807", "Crypto", "yes", 0.52, 0.54, 200.0),
+        LegQuote("KXETH15M-26DEC180700-00", "KXETH15M-26DEC180700", "Crypto", "yes", 0.48, 0.50, 200.0),
+    ]
+    c_mixed = check_independence(mixed_hourly_15m, allowed_leg_misses=0)
+    assert c_mixed.accepted is False
+    assert c_mixed.correlation_risk is True
+    assert "same_hour_crypto_correlation" in c_mixed.reasons
+    d_mixed = generate_rfq_quote(RfqRequest("rfq-hr-15m", mixed_hourly_15m, allowed_leg_misses=0, contracts=5))
+    assert d_mixed.should_quote is False
+    assert "same_hour_crypto_correlation" in d_mixed.rejection_reasons
+
+    diff_15m_same_hour = [
+        LegQuote("KXBTC15M-26DEC180615-15", "KXBTC15M-26DEC180615", "Crypto", "yes", 0.52, 0.54, 200.0),
+        LegQuote("KXETH15M-26DEC180645-45", "KXETH15M-26DEC180645", "Crypto", "yes", 0.48, 0.50, 200.0),
+    ]
+    c_diff_15m = check_independence(diff_15m_same_hour, allowed_leg_misses=0)
+    assert c_diff_15m.accepted is False
+    assert c_diff_15m.correlation_risk is True
+    assert "same_hour_crypto_correlation" in c_diff_15m.reasons
+    assert "same_window_correlation" not in c_diff_15m.reasons
+    d_diff_15m = generate_rfq_quote(RfqRequest("rfq-15m-same-hr", diff_15m_same_hour, allowed_leg_misses=0, contracts=5))
+    assert d_diff_15m.should_quote is False
+    assert "same_hour_crypto_correlation" in d_diff_15m.rejection_reasons
+
+    same_15m_crypto = [
+        LegQuote("KXBTC15M-26DEC180645-45", "KXBTC15M-26DEC180645", "Crypto", "yes", 0.52, 0.54, 200.0),
+        LegQuote("KXETH15M-26DEC180645-45", "KXETH15M-26DEC180645", "Crypto", "yes", 0.48, 0.50, 200.0),
+    ]
+    c_both = check_independence(same_15m_crypto, allowed_leg_misses=0)
+    assert c_both.accepted is False
+    assert c_both.correlation_risk is True
+    assert "same_window_correlation" in c_both.reasons
+    assert "same_hour_crypto_correlation" in c_both.reasons
+
+    diff_hours = [
+        LegQuote("KXBTCD-26DEC1807-T50000", "KXBTCD-26DEC1807", "Crypto", "yes", 0.52, 0.54, 200.0),
+        LegQuote("KXETHD-26DEC1808-T2500", "KXETHD-26DEC1808", "Crypto", "yes", 0.48, 0.50, 200.0),
+    ]
+    c_diff_hr = check_independence(diff_hours, allowed_leg_misses=0)
+    assert c_diff_hr.accepted is True
+    assert c_diff_hr.correlation_risk is False
+    assert generate_rfq_quote(RfqRequest("rfq-diff-hr", diff_hours, allowed_leg_misses=0, contracts=5)).should_quote is True
+
+    non_crypto_15m_diff_win = [
+        LegQuote("KXGOLD15M-26DEC180615-15", "KXGOLD15M-26DEC180615", "Commodities", "yes", 0.52, 0.54, 200.0),
+        LegQuote("KXEURUSD15M-26DEC180645-45", "KXEURUSD15M-26DEC180645", "Financials", "yes", 0.48, 0.50, 200.0),
+    ]
+    c_non_crypto = check_independence(non_crypto_15m_diff_win, allowed_leg_misses=0)
+    assert c_non_crypto.accepted is True
+    assert c_non_crypto.correlation_risk is False
+    assert generate_rfq_quote(RfqRequest("rfq-noncrypto-diff", non_crypto_15m_diff_win, allowed_leg_misses=0, contracts=5)).should_quote is True
+
+    non_crypto_15m_same_win = [
+        LegQuote("KXGOLD15M-26DEC180615-15", "KXGOLD15M-26DEC180615", "Commodities", "yes", 0.52, 0.54, 200.0),
+        LegQuote("KXEURUSD15M-26DEC180615-15", "KXEURUSD15M-26DEC180615", "Financials", "yes", 0.48, 0.50, 200.0),
+    ]
+    c_non_crypto_same = check_independence(non_crypto_15m_same_win, allowed_leg_misses=0)
+    assert c_non_crypto_same.accepted is False
+    assert "same_window_correlation" in c_non_crypto_same.reasons
+    assert "same_hour_crypto_correlation" not in c_non_crypto_same.reasons
 
 
 def test_rfq_kalshi_rules_dual_bid_075_cap_and_positive_ev_after_fees() -> None:
