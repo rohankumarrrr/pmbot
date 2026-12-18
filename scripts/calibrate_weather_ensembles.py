@@ -8,6 +8,7 @@ import datetime as dt
 import json
 import sqlite3
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -23,12 +24,35 @@ from pmbot.engines.weather_calibration import (
 KALSHI_PUBLIC_API = "https://api.elections.kalshi.com/trade-api/v2"
 
 
+def _fetch_json(url: str) -> dict[str, Any]:
+    req = urllib.request.Request(url, headers={"User-Agent": "pmbot-calibration/1.0"})
+    return json.loads(urllib.request.urlopen(req, timeout=10).read())
+
+
+def _fetch_event_markets(
+    event_ticker: str,
+    *,
+    fetch_json: Callable[[str], dict[str, Any]] = _fetch_json,
+) -> list[dict[str, Any]]:
+    for path in ("markets", "historical/markets"):
+        url = f"{KALSHI_PUBLIC_API}/{path}?event_ticker={event_ticker}&limit=100"
+        try:
+            payload = fetch_json(url)
+        except Exception:
+            continue
+        markets = payload.get("markets") or []
+        if markets:
+            return markets
+    return []
+
+
 def _load_or_fetch_settled_markets(
     con: sqlite3.Connection,
     cache_path: Path,
     *,
     max_target_date: str,
     refresh: bool = False,
+    fetch_json: Callable[[str], dict[str, Any]] = _fetch_json,
 ) -> list[SettledWeatherMarket]:
     cache: dict[str, list[dict[str, Any]]] = {}
     if cache_path.exists() and not refresh:
@@ -54,25 +78,19 @@ def _load_or_fetch_settled_markets(
         et = str(event_ticker)
         raw_mkts = cache.get(et)
         if raw_mkts is None:
-            url = f"{KALSHI_PUBLIC_API}/markets?event_ticker={et}&limit=100"
-            try:
-                req = urllib.request.Request(url, headers={"User-Agent": "pmbot-calibration/1.0"})
-                payload = json.loads(urllib.request.urlopen(req, timeout=10).read())
-                raw_mkts = payload.get("markets") or []
-                if raw_mkts and all(m.get("result") in ("yes", "no") for m in raw_mkts):
-                    cache[et] = [
-                        {
-                            "ticker": m.get("ticker"),
-                            "strike_type": m.get("strike_type"),
-                            "floor_strike": m.get("floor_strike"),
-                            "cap_strike": m.get("cap_strike"),
-                            "result": m.get("result"),
-                        }
-                        for m in raw_mkts
-                    ]
-                    dirty = True
-            except Exception:
-                raw_mkts = []
+            raw_mkts = _fetch_event_markets(et, fetch_json=fetch_json)
+            if raw_mkts and all(m.get("result") in ("yes", "no") for m in raw_mkts):
+                cache[et] = [
+                    {
+                        "ticker": m.get("ticker"),
+                        "strike_type": m.get("strike_type"),
+                        "floor_strike": m.get("floor_strike"),
+                        "cap_strike": m.get("cap_strike"),
+                        "result": m.get("result"),
+                    }
+                    for m in raw_mkts
+                ]
+                dirty = True
 
         for m in raw_mkts or []:
             res = m.get("result")

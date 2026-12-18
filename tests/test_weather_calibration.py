@@ -135,3 +135,68 @@ def test_evaluate_ensemble_calibration_detects_underdispersion_and_brier_edge(tm
     # Models disagreed by 2.3F > 2.0F threshold so grand_consensus should be absent
     assert "grand_consensus" not in by_m
     assert "KBOS" in station_cals and station_cals["KBOS"].samples == 1
+
+
+def test_load_or_fetch_settled_markets_falls_back_to_historical_endpoint(tmp_path):
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "calibrate_weather_ensembles.py"
+    spec = importlib.util.spec_from_file_location("calibrate_weather_ensembles", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    con = _setup_shadow_db(tmp_path)
+    t_pre = cutoff_ts_for_horizon("2026-10-01", "KNYC", "morning") - 300
+    con.execute(
+        "INSERT INTO sbe_weather_ensembles VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (t_pre, "KNYC", "2026-10-01", "ecmwf_ifs025", 3, 76.0, 1.0, 75.0, 76.0, 77.0, 75.0, 77.0, json.dumps([75.0, 76.0, 77.0])),
+    )
+    con.execute(
+        "INSERT INTO sbe_weather_signals VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (t_pre, "KXHIGHNY-26OCT01-T82", "KXHIGHNY-26OCT01", "KNYC", "2026-10-01", 70.0, 76.0, "open", 0.05, 0.01, 0.02, 0.03, None, None, 0),
+    )
+    con.commit()
+
+    seen_urls: list[str] = []
+
+    def fake_fetch(url: str) -> dict:
+        seen_urls.append(url)
+        if "/historical/markets?" in url:
+            return {
+                "markets": [
+                    {
+                        "ticker": "KXHIGHNY-26OCT01-T82",
+                        "strike_type": "greater",
+                        "floor_strike": 82.0,
+                        "cap_strike": None,
+                        "result": "no",
+                    },
+                    {
+                        "ticker": "KXHIGHNY-26OCT01-B76.5",
+                        "strike_type": "between",
+                        "floor_strike": 76.0,
+                        "cap_strike": 77.0,
+                        "result": "yes",
+                    },
+                ]
+            }
+        return {"markets": []}
+
+    cache_path = tmp_path / "cache.json"
+    settled = mod._load_or_fetch_settled_markets(
+        con,
+        cache_path,
+        max_target_date="2026-10-01",
+        fetch_json=fake_fetch,
+    )
+    con.close()
+
+    assert len(seen_urls) == 2
+    assert "/markets?event_ticker=KXHIGHNY-26OCT01" in seen_urls[0]
+    assert "/historical/markets?event_ticker=KXHIGHNY-26OCT01" in seen_urls[1]
+    assert [m.ticker for m in settled] == ["KXHIGHNY-26OCT01-T82", "KXHIGHNY-26OCT01-B76.5"]
+    assert settled[1].result == "yes"
+    cached = json.loads(cache_path.read_text())
+    assert len(cached["KXHIGHNY-26OCT01"]) == 2
