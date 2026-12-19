@@ -63,6 +63,10 @@
       name: "A bet's market was too thin",
       text: "At least one bet's market had fewer than 10 contracts waiting, too few to trust its price.",
     },
+    leg_book_emptied: {
+      name: "A bet's book suddenly emptied",
+      text: "Waiting contracts on at least one bet dropped below a quarter of its recent 10-minute normal, such as during a live play or review.",
+    },
     no_positive_ev_bid: {
       name: "No price that pays us",
       text: "After Kalshi's fees and our safety margin, no price left us expecting a profit.",
