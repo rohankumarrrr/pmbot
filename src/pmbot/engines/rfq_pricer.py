@@ -95,6 +95,7 @@ class RfqPricerConfig:
     kelly_fraction: float = 0.25
     max_notional_per_rfq_usd: float = 25.0
     max_bankroll_pct_per_rfq: float = 0.05
+    max_bankroll_pct_per_game: float = 0.10
     correlation_haircut: float = 0.02
     edge_margin: float = 0.015
     min_leg_depth: float = 10.0
@@ -144,6 +145,263 @@ class RfqQuoteDecision:
     kelly_notional_yes: float
     kelly_notional_no: float
     rejection_reasons: tuple[str, ...]
+    max_loss_usd: float = 0.0
+    game_exposure_before_usd: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class GameExposureEntry:
+    rfq_id: str
+    market_ticker: str
+    games: tuple[str, ...]
+    max_loss_usd: float
+    state: Literal["open", "held"]
+    opened_ts: float
+    game_leg_tickers: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class GameExposureSnapshot:
+    by_game: Mapping[str, float] = field(default_factory=dict)
+
+    def exposure_for(self, game_key: str) -> float:
+        return max(0.0, float(self.by_game.get(game_key, 0.0)))
+
+
+@dataclass
+class GameExposureTracker:
+    entries: dict[str, GameExposureEntry] = field(default_factory=dict)
+    _by_game: dict[str, float] = field(default_factory=dict)
+
+    def _add_amount(self, games: Sequence[str], delta: float) -> None:
+        for game_key in games:
+            nxt = round(self._by_game.get(game_key, 0.0) + delta, 6)
+            if nxt <= 1e-9:
+                self._by_game.pop(game_key, None)
+            else:
+                self._by_game[game_key] = nxt
+
+    def _remove_entry(self, rfq_id: str) -> GameExposureEntry | None:
+        entry = self.entries.pop(rfq_id, None)
+        if entry is not None:
+            self._add_amount(entry.games, -entry.max_loss_usd)
+        return entry
+
+    def _record_entry(
+        self,
+        rfq_id: str,
+        market_ticker: str,
+        games: Sequence[str],
+        max_loss_usd: float,
+        opened_ts: float,
+        state: Literal["open", "held"],
+        game_leg_tickers: Sequence[tuple[str, str]] = (),
+    ) -> None:
+        unique_games = tuple(dict.fromkeys(g for g in games if g))
+        if not unique_games or max_loss_usd <= 0.0:
+            return
+        if rfq_id in self.entries:
+            self._remove_entry(rfq_id)
+        entry = GameExposureEntry(
+            rfq_id=rfq_id,
+            market_ticker=market_ticker,
+            games=unique_games,
+            max_loss_usd=round(float(max_loss_usd), 6),
+            state=state,
+            opened_ts=float(opened_ts),
+            game_leg_tickers=tuple(game_leg_tickers),
+        )
+        self.entries[rfq_id] = entry
+        self._add_amount(entry.games, entry.max_loss_usd)
+
+    def record_open(
+        self,
+        rfq_id: str,
+        market_ticker: str,
+        games: Sequence[str],
+        max_loss_usd: float,
+        opened_ts: float,
+        *,
+        game_leg_tickers: Sequence[tuple[str, str]] = (),
+    ) -> None:
+        self._record_entry(
+            rfq_id,
+            market_ticker,
+            games,
+            max_loss_usd,
+            opened_ts,
+            "open",
+            game_leg_tickers,
+        )
+
+    def record_held(
+        self,
+        rfq_id: str,
+        market_ticker: str,
+        games: Sequence[str],
+        max_loss_usd: float,
+        opened_ts: float,
+        *,
+        game_leg_tickers: Sequence[tuple[str, str]] = (),
+    ) -> None:
+        self._record_entry(
+            rfq_id,
+            market_ticker,
+            games,
+            max_loss_usd,
+            opened_ts,
+            "held",
+            game_leg_tickers,
+        )
+
+    def mark_held(self, rfq_id: str) -> bool:
+        entry = self.entries.get(rfq_id)
+        if entry is None:
+            return False
+        if entry.state == "held":
+            return True
+        self.entries[rfq_id] = GameExposureEntry(
+            rfq_id=entry.rfq_id,
+            market_ticker=entry.market_ticker,
+            games=entry.games,
+            max_loss_usd=entry.max_loss_usd,
+            state="held",
+            opened_ts=entry.opened_ts,
+            game_leg_tickers=entry.game_leg_tickers,
+        )
+        return True
+
+    def mark_held_by_market(self, market_ticker: str) -> int:
+        if not market_ticker:
+            return 0
+        changed = 0
+        for rfq_id, entry in list(self.entries.items()):
+            if entry.market_ticker == market_ticker and entry.state == "open":
+                self.mark_held(rfq_id)
+                changed += 1
+        return changed
+
+    def release_unfilled(self, rfq_id: str) -> bool:
+        entry = self.entries.get(rfq_id)
+        if entry is None or entry.state != "open":
+            return False
+        self._remove_entry(rfq_id)
+        return True
+
+    def release_game(self, game_key: str) -> int:
+        released = 0
+        for rfq_id, entry in list(self.entries.items()):
+            if game_key not in entry.games:
+                continue
+            self._add_amount((game_key,), -entry.max_loss_usd)
+            remaining_games = tuple(g for g in entry.games if g != game_key)
+            remaining_legs = tuple(pair for pair in entry.game_leg_tickers if pair[0] != game_key)
+            if not remaining_games:
+                self.entries.pop(rfq_id, None)
+            else:
+                self.entries[rfq_id] = GameExposureEntry(
+                    rfq_id=entry.rfq_id,
+                    market_ticker=entry.market_ticker,
+                    games=remaining_games,
+                    max_loss_usd=entry.max_loss_usd,
+                    state=entry.state,
+                    opened_ts=entry.opened_ts,
+                    game_leg_tickers=remaining_legs,
+                )
+            released += 1
+        return released
+
+    def release_settled_markets(self, settled_tickers: set[str]) -> int:
+        if not settled_tickers:
+            return 0
+        released = 0
+        for rfq_id, entry in list(self.entries.items()):
+            if entry.state != "held":
+                continue
+            if entry.market_ticker in settled_tickers:
+                self._remove_entry(rfq_id)
+                released += 1
+                continue
+            if not entry.game_leg_tickers:
+                continue
+            by_game: dict[str, list[str]] = {}
+            for game_key, market_ticker in entry.game_leg_tickers:
+                by_game.setdefault(game_key, []).append(market_ticker)
+            settled_games = [
+                game_key
+                for game_key in entry.games
+                if game_key in by_game and all(mt in settled_tickers for mt in by_game[game_key])
+            ]
+            if not settled_games:
+                continue
+            self._add_amount(settled_games, -entry.max_loss_usd)
+            remaining_games = tuple(g for g in entry.games if g not in settled_games)
+            remaining_legs = tuple(
+                pair for pair in entry.game_leg_tickers if pair[0] not in settled_games
+            )
+            if not remaining_games:
+                self.entries.pop(rfq_id, None)
+            else:
+                self.entries[rfq_id] = GameExposureEntry(
+                    rfq_id=entry.rfq_id,
+                    market_ticker=entry.market_ticker,
+                    games=remaining_games,
+                    max_loss_usd=entry.max_loss_usd,
+                    state=entry.state,
+                    opened_ts=entry.opened_ts,
+                    game_leg_tickers=remaining_legs,
+                )
+            released += 1
+        return released
+
+    def expire_stale_open(
+        self,
+        now_ts: float,
+        max_age_s: float,
+        *,
+        protected_rfq_ids: set[str] | None = None,
+    ) -> int:
+        expired = 0
+        protected = protected_rfq_ids or set()
+        for rfq_id, entry in list(self.entries.items()):
+            if entry.state != "open" or rfq_id in protected:
+                continue
+            if now_ts - entry.opened_ts > max_age_s:
+                self._remove_entry(rfq_id)
+                expired += 1
+        return expired
+
+    def held_tickers(self) -> set[str]:
+        tickers: set[str] = set()
+        for entry in self.entries.values():
+            if entry.state != "held":
+                continue
+            if entry.market_ticker:
+                tickers.add(entry.market_ticker)
+            for _, market_ticker in entry.game_leg_tickers:
+                if market_ticker:
+                    tickers.add(market_ticker)
+        return tickers
+
+    def exposure_for(self, game_key: str) -> float:
+        return max(0.0, self._by_game.get(game_key, 0.0))
+
+    def snapshot(self) -> GameExposureSnapshot:
+        return GameExposureSnapshot(by_game=dict(self._by_game))
+
+    def active_games(self) -> dict[str, float]:
+        return dict(self._by_game)
+
+    def max_game_exposure_usd(self) -> float:
+        return max(self._by_game.values(), default=0.0)
+
+    @property
+    def open_count(self) -> int:
+        return sum(1 for entry in self.entries.values() if entry.state == "open")
+
+    @property
+    def held_count(self) -> int:
+        return sum(1 for entry in self.entries.values() if entry.state == "held")
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,6 +590,54 @@ def extract_game_key(event_ticker: str) -> str | None:
         if _GAME_KEY_RE.match(part):
             return part
     return None
+
+
+def extract_sports_game_key(event_ticker: str, category: str) -> str | None:
+    if category.strip().lower() != "sports":
+        return None
+    parts = event_ticker.strip().upper().split("-")
+    if len(parts) < 2 or not parts[1]:
+        return None
+    return parts[1]
+
+
+def extract_request_game_keys(legs: Sequence[LegQuote]) -> tuple[str, ...]:
+    keys: list[str] = []
+    seen: set[str] = set()
+    for leg in legs:
+        key = extract_sports_game_key(leg.event_ticker, leg.category)
+        if key is not None and key not in seen:
+            seen.add(key)
+            keys.append(key)
+    return tuple(keys)
+
+
+def extract_request_game_leg_tickers(legs: Sequence[LegQuote]) -> tuple[tuple[str, str], ...]:
+    pairs: list[tuple[str, str]] = []
+    for leg in legs:
+        key = extract_sports_game_key(leg.event_ticker, leg.category)
+        if key is not None and leg.market_ticker:
+            pairs.append((key, leg.market_ticker))
+    return tuple(pairs)
+
+
+def rfq_quote_max_loss_usd(
+    yes_bid: float,
+    no_bid: float,
+    contracts: int,
+    *,
+    fee_type: str | None = None,
+    fee_multiplier: float = 1.0,
+) -> float:
+    if contracts <= 0:
+        return 0.0
+    worst_bid = max(0.0, float(yes_bid), float(no_bid))
+    if worst_bid <= 0.0:
+        return 0.0
+    base = float(contracts) * worst_bid
+    if not fee_type:
+        return round(base, 6)
+    return round(base + order_fee(worst_bid, contracts, True, fee_type, fee_multiplier), 6)
 
 
 def extract_window_key(event_ticker: str) -> str | None:
@@ -602,6 +908,7 @@ def _resolve_requested_contracts(request: RfqRequest, bid_price: float) -> int:
 def generate_rfq_quote(
     request: RfqRequest,
     config: RfqPricerConfig | None = None,
+    game_exposure: GameExposureSnapshot | None = None,
 ) -> RfqQuoteDecision:
     cfg = config or RfqPricerConfig()
     correlation = check_independence(
@@ -735,6 +1042,33 @@ def generate_rfq_quote(
         req_qty_no if final_no_bid > 0.0 else 0,
     )
 
+    game_keys = extract_request_game_keys(request.legs)
+    prior_game_exposure = (
+        max((game_exposure.exposure_for(g) for g in game_keys), default=0.0)
+        if (game_exposure is not None and game_keys)
+        else 0.0
+    )
+    max_loss_usd = 0.0
+    if valid:
+        max_loss_usd = rfq_quote_max_loss_usd(
+            final_yes_bid,
+            final_no_bid,
+            quoted_contracts,
+            fee_type=request.fee_type,
+            fee_multiplier=request.fee_multiplier,
+        )
+        game_cap_usd = cfg.bankroll_usd * cfg.max_bankroll_pct_per_game
+        if game_keys and any(
+            ((game_exposure.exposure_for(g) if game_exposure is not None else 0.0) + max_loss_usd)
+            > game_cap_usd + 1e-12
+            for g in game_keys
+        ):
+            valid = False
+            final_yes_bid = 0.0
+            final_no_bid = 0.0
+            max_loss_usd = 0.0
+            rejection_reasons.append("game_exposure_cap")
+
     return RfqQuoteDecision(
         rfq_id=request.rfq_id,
         should_quote=valid,
@@ -752,6 +1086,8 @@ def generate_rfq_quote(
         kelly_notional_yes=kelly_yes_usd,
         kelly_notional_no=kelly_no_usd,
         rejection_reasons=tuple(rejection_reasons),
+        max_loss_usd=max_loss_usd,
+        game_exposure_before_usd=round(prior_game_exposure, 6),
     )
 
 

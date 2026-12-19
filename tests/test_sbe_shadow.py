@@ -988,3 +988,129 @@ def test_shadow_rfq_outcome_worker_records_traded_and_ambiguous(tmp_path):
     assert out_amb.status == "ambiguous"
     assert len(fake.calls) == 2
     eng.store.close()
+
+
+def test_shadow_rfq_game_exposure_cap_and_settlement_release(tmp_path):
+    import asyncio
+    import json
+
+    class _ShadowFakeClient:
+        def __init__(self, trade_responses, market_status):
+            self._trades = list(trade_responses)
+            self._market_status = dict(market_status)
+
+        def trades(self, ticker: str = "", min_ts: int | None = None, max_ts: int | None = None, **params):
+            return iter(self._trades.pop(0))
+
+        def get(self, path: str, **params):
+            if path == "/markets":
+                tickers = str(params.get("tickers") or "").split(",")
+                return {
+                    "markets": [
+                        {
+                            "ticker": t,
+                            "status": self._market_status.get(t, "active"),
+                            "result": "yes" if self._market_status.get(t) == "settled" else "",
+                        }
+                        for t in tickers
+                        if t
+                    ]
+                }
+            return {}
+
+    t0 = 1797600000.0
+    fake = _ShadowFakeClient(
+        trade_responses=[
+            [],
+            [
+                {
+                    "created_time": "2026-12-18T13:20:05.000000Z",
+                    "count_fp": "5.00",
+                    "taker_outcome_side": "yes",
+                    "yes_price_dollars": "0.4500",
+                    "no_price_dollars": "0.5500",
+                }
+            ],
+        ],
+        market_status={},
+    )
+    cfg = ShadowConfig(
+        db_path=str(tmp_path / "shadow.sqlite"),
+        tape_dir=str(tmp_path / "tape"),
+        record_tape=False,
+        rfq_outcome_delay_s=5.0,
+        rfq_outcome_min_interval_s=0.0,
+        rfq=rfq_pricer.RfqPricerConfig(
+            bankroll_usd=500.0,
+            max_notional_per_rfq_usd=25.0,
+            max_bankroll_pct_per_rfq=0.05,
+            max_bankroll_pct_per_game=0.01,
+            require_distinct_series=True,
+        ),
+    )
+    eng = SBEShadowEngine(fake, cfg)
+    eng._record_leg_snapshot(rfq_pricer.LegQuote("IND-SPREAD", "KXNCAAFSPREAD-26DEC18INDBYU", "Sports", "yes", 0.50, 0.52, 500.0, "KXNCAAFSPREAD"), t0)
+    eng._record_leg_snapshot(rfq_pricer.LegQuote("IND-TOTAL", "KXNCAAFTOTAL-26DEC18INDBYU", "Sports", "yes", 0.50, 0.52, 500.0, "KXNCAAFTOTAL"), t0)
+    eng._record_leg_snapshot(rfq_pricer.LegQuote("ALA-SPREAD", "KXNCAAFSPREAD-26DEC18CINALA", "Sports", "yes", 0.50, 0.52, 500.0, "KXNCAAFSPREAD"), t0)
+    eng._record_leg_snapshot(rfq_pricer.LegQuote("FED-LEG", "KXFED-26DEC", "Economics", "yes", 0.70, 0.72, 500.0, "KXFED"), t0)
+
+    def _rfq(rid: str, mkt: str, legs: list[sbe.RfqLeg], ts_val: float, qty: float = 5.0) -> sbe.RfqCreatedEvent:
+        ev = _make_rfq(rid, mkt, legs, ts_val)
+        return sbe.RfqCreatedEvent(
+            sid=ev.sid,
+            seq=ev.seq,
+            sending_ts_ms=ev.sending_ts_ms,
+            request_id=ev.request_id,
+            rfq_id=ev.rfq_id,
+            market_ticker=ev.market_ticker,
+            event_ticker=ev.event_ticker,
+            mve_collection_ticker=ev.mve_collection_ticker,
+            rfq_batch_id=ev.rfq_batch_id,
+            creator_id=ev.creator_id,
+            contracts=qty,
+            target_cost=None,
+            created_ts_ns=ev.created_ts_ns,
+            allowed_leg_misses=0,
+            legs=legs,
+        )
+
+    r1 = _rfq("rfq-1", "MVE-1", [sbe.RfqLeg("yes", None, "KXNCAAFSPREAD-26DEC18INDBYU", "IND-SPREAD"), sbe.RfqLeg("yes", None, "KXFED-26DEC", "FED-LEG")], t0)
+    eng.handle_main_event(r1, now_ts=t0)
+    assert eng.game_exposure.exposure_for("26DEC18INDBYU") > 2.5
+    assert eng.game_exposure.open_count == 1
+
+    r2 = _rfq("rfq-2", "MVE-2", [sbe.RfqLeg("yes", None, "KXNCAAFTOTAL-26DEC18INDBYU", "IND-TOTAL"), sbe.RfqLeg("yes", None, "KXFED-26DEC", "FED-LEG")], t0 + 3.0)
+    eng.handle_main_event(r2, now_ts=t0 + 3.0)
+    assert eng.rfqs_game_capped == 1
+    row2 = eng.store.con.execute("SELECT should_quote, reject_reasons, legs_json FROM sbe_rfq_signals WHERE rfq_id='rfq-2'").fetchone()
+    assert row2["should_quote"] == 0
+    assert "game_exposure_cap" in json.loads(row2["reject_reasons"])
+    legs2 = json.loads(row2["legs_json"])
+    assert legs2[0]["game_key"] == "26DEC18INDBYU"
+    assert legs2[0]["game_exposure_usd"] > 2.5
+
+    r_other = _rfq("rfq-other", "MVE-OTHER", [sbe.RfqLeg("yes", None, "KXNCAAFSPREAD-26DEC18CINALA", "ALA-SPREAD"), sbe.RfqLeg("yes", None, "KXFED-26DEC", "FED-LEG")], t0 + 6.0)
+    eng.handle_main_event(r_other, now_ts=t0 + 6.0)
+    assert eng.game_exposure.exposure_for("26DEC18CINALA") > 2.5
+
+    p1 = eng._pending_rfq_outcomes.pop("rfq-1")
+    out1, _ = asyncio.run(eng._resolve_pending_rfq_outcome(p1, now_ts=t0 + 10.0))
+    assert out1 is not None and out1.status == "no_trade"
+    assert eng.game_exposure.exposure_for("26DEC18INDBYU") == 0.0
+
+    r3 = _rfq("rfq-3", "MVE-3", [sbe.RfqLeg("yes", None, "KXNCAAFTOTAL-26DEC18INDBYU", "IND-TOTAL"), sbe.RfqLeg("yes", None, "KXFED-26DEC", "FED-LEG")], t0 + 12.0)
+    eng.handle_main_event(r3, now_ts=t0 + 12.0)
+    assert eng.game_exposure.exposure_for("26DEC18INDBYU") > 2.5
+    p3 = eng._pending_rfq_outcomes.pop("rfq-3")
+    p3.ts = 1797600000.0
+    p3.deleted_ts = 1797600006.0
+    out3, _ = asyncio.run(eng._resolve_pending_rfq_outcome(p3, now_ts=t0 + 15.0))
+    assert out3 is not None and out3.would_win == rfq_pricer.RFQ_OUTCOME_WIN
+    assert eng.game_exposure.held_count == 1
+    assert eng.game_exposure.exposure_for("26DEC18INDBYU") > 2.5
+
+    fake._market_status["IND-TOTAL"] = "settled"
+    assert eng._check_held_game_settlements_sync() == 1
+    assert eng.game_exposure.exposure_for("26DEC18INDBYU") == 0.0
+    assert eng.game_exposure.held_count == 0
+    eng.store.close()

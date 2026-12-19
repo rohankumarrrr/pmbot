@@ -197,6 +197,7 @@ class DemoGateConfig:
     # Engine 2 RFQ winner's-curse shading
     rfq_wc_per_extra_leg: float = 0.005
     rfq_max_live_quotes_per_hour: int = 20
+    rfq: rfq_pricer.RfqPricerConfig = field(default_factory=rfq_pricer.RfqPricerConfig)
     # Loop intervals
     lp_refresh_s: float = 120.0
     crypto_refresh_s: float = 60.0
@@ -879,6 +880,7 @@ class SBEDemoGateRunner:
         self._shard_balances: dict[int, float] = {}
         self._exchange_portfolio_value_usd: float | None = None
         self._rfq_timestamps: collections.deque[float] = collections.deque()
+        self.rfq_game_exposure: rfq_pricer.GameExposureTracker = rfq_pricer.GameExposureTracker()
         self._last_fill_sync_ts: float = 0.0
         self._last_trade_ts: dict[str, float] = {}
         self._last_opening_fill_ts: dict[str, float] = {}
@@ -895,6 +897,7 @@ class SBEDemoGateRunner:
         self.leases_renewed = 0
         self.rfq_evaluated = 0
         self.rfq_submitted = 0
+        self.rfq_game_capped = 0
         self.weather_signals_evaluated = 0
         self.weather_orders_placed = 0
         self.last_drift = 0
@@ -903,6 +906,56 @@ class SBEDemoGateRunner:
 
     def _total_open_inventory_cost(self) -> float:
         return round(sum(self.open_inventory_cost.values()), 4)
+
+    def evaluate_rfq_quote(
+        self,
+        request: rfq_pricer.RfqRequest,
+        *,
+        now_ts: float | None = None,
+    ) -> rfq_pricer.RfqQuoteDecision:
+        ts = time.time() if now_ts is None else float(now_ts)
+        decision = rfq_pricer.generate_rfq_quote(
+            request,
+            self.cfg.rfq,
+            game_exposure=self.rfq_game_exposure.snapshot(),
+        )
+        if decision.should_quote:
+            self.rfq_game_exposure.record_open(
+                request.rfq_id,
+                request.market_ticker,
+                rfq_pricer.extract_request_game_keys(request.legs),
+                decision.max_loss_usd,
+                request.created_ts or ts,
+                game_leg_tickers=rfq_pricer.extract_request_game_leg_tickers(request.legs),
+            )
+        elif "game_exposure_cap" in decision.rejection_reasons:
+            self.rfq_game_capped += 1
+        return decision
+
+    def release_rfq_game(self, game_key: str) -> int:
+        return self.rfq_game_exposure.release_game(game_key)
+
+    def release_settled_rfq_markets(self, settled_tickers: set[str]) -> int:
+        return self.rfq_game_exposure.release_settled_markets(settled_tickers)
+
+    def _sync_rfq_held_settlements(
+        self,
+        ex_positions: dict[str, float],
+        now_ts: float,
+        *,
+        grace_s: float = 30.0,
+    ) -> int:
+        if self.rfq_game_exposure.held_count <= 0:
+            return 0
+        settled_tickers = {
+            entry.market_ticker
+            for entry in self.rfq_game_exposure.entries.values()
+            if entry.state == "held"
+            and entry.market_ticker
+            and (now_ts - entry.opened_ts) >= grace_s
+            and abs(ex_positions.get(entry.market_ticker, 0.0)) < 0.5
+        }
+        return self.rfq_game_exposure.release_settled_markets(settled_tickers)
 
     def _record_fill_inventory(self, ticker: str, side: str, price: float, contracts: float) -> None:
         prev = self.net_positions[ticker]
@@ -1826,6 +1879,7 @@ class SBEDemoGateRunner:
             self.fills_rest_synced += 1
             rest_synced_here += 1
             self._record_fill_inventory(ticker, side, side_price, qty)
+            self.rfq_game_exposure.mark_held_by_market(ticker)
             self._last_any_fill_ts = max(self._last_any_fill_ts, now_ts, fts)
             if not bool(meta.get("closing")) and engine == "lip":
                 self._last_opening_fill_ts[ticker] = max(self._last_opening_fill_ts.get(ticker, 0.0), fts)
@@ -1864,6 +1918,7 @@ class SBEDemoGateRunner:
                 ts=now_ts,
             )
         self._last_fill_sync_ts = now_ts
+        self._sync_rfq_held_settlements(ex_positions, now_ts)
 
         local_settled = {
             coid
@@ -2015,6 +2070,7 @@ class SBEDemoGateRunner:
             self._seen_fill_ids.add(fid)
             self.fills_received += 1
             self._record_fill_inventory(item.market_ticker, side, side_price, item.count)
+            self.rfq_game_exposure.mark_held_by_market(item.market_ticker)
             self._last_any_fill_ts = max(self._last_any_fill_ts, now_ts)
             self.store.insert_fill(
                 fill_id=fid,
@@ -2065,6 +2121,12 @@ class SBEDemoGateRunner:
 
         elif isinstance(item, sbe.RfqCreatedEvent):
             self.rfq_evaluated += 1
+
+        elif isinstance(item, sbe.RfqDeletedEvent):
+            self.rfq_game_exposure.release_unfilled(item.rfq_id)
+
+        elif isinstance(item, sbe.QuoteExecutedEvent):
+            self.rfq_game_exposure.mark_held(item.rfq_id)
 
     def handle_feed_event(self, item: sbe.SBEEvent | ControlMessage) -> None:
         if isinstance(item, ControlMessage):
@@ -2160,6 +2222,9 @@ class SBEDemoGateRunner:
             "open_inventory_usd": round(self._total_open_inventory_cost(), 2),
             "leases_renewed": self.leases_renewed,
             "rfqs_seen": self.rfq_evaluated,
+            "rfqs_game_capped": self.rfq_game_capped,
+            "rfq_game_exposure_games": len(self.rfq_game_exposure.active_games()),
+            "rfq_game_exposure_max_usd": round(self.rfq_game_exposure.max_game_exposure_usd(), 4),
             "weather_signals": self.weather_signals_evaluated,
             "weather_placed": self.weather_orders_placed,
             "main_idle_reconnects": self._main_ws.idle_reconnects if self._main_ws else 0,

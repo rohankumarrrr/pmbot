@@ -285,6 +285,94 @@ def test_rfq_same_hour_crypto_correlation_filter() -> None:
     assert "same_hour_crypto_correlation" not in c_non_crypto_same.reasons
 
 
+def test_rfq_per_game_exposure_cap_and_lifecycle() -> None:
+    from pmbot.engines import (
+        GameExposureTracker,
+        extract_sports_game_key,
+        rfq_quote_max_loss_usd,
+    )
+
+    assert extract_sports_game_key("KXNCAAFSPREAD-26DEC18INDBYU", "Sports") == "26DEC18INDBYU"
+    assert extract_sports_game_key("KXNBARACE-26DEC18CHISAS-10", "Sports") == "26DEC18CHISAS"
+    assert extract_sports_game_key("KXBUNDESLIGATOTAL-26DEC19M05KOE", "Sports") == "26DEC19M05KOE"
+    assert extract_sports_game_key("KXBTCD-26DEC1807", "Crypto") is None
+    assert extract_sports_game_key("KXHIGHNY-26DEC18", "Climate and Weather") is None
+    assert RfqPricerConfig().max_bankroll_pct_per_game == pytest.approx(0.10)
+
+    cfg = RfqPricerConfig(
+        bankroll_usd=500.0,
+        max_notional_per_rfq_usd=25.0,
+        max_bankroll_pct_per_rfq=0.05,
+        max_bankroll_pct_per_game=0.01,
+    )
+    tracker = GameExposureTracker()
+
+    legs_g1_a = [
+        LegQuote("KXNCAAFSPREAD-26DEC18INDBYU-IND7", "KXNCAAFSPREAD-26DEC18INDBYU", "Sports", "yes", 0.50, 0.52, 500.0),
+        LegQuote("KXFED-26DEC-T425", "KXFED-26DEC", "Economics", "yes", 0.70, 0.72, 500.0),
+    ]
+    legs_g1_b = [
+        LegQuote("KXNCAAFTOTAL-26DEC18INDBYU-O54", "KXNCAAFTOTAL-26DEC18INDBYU", "Sports", "yes", 0.50, 0.52, 500.0),
+        LegQuote("KXHIGHNY-26DEC18-B50.5", "KXHIGHNY-26DEC18", "Climate and Weather", "yes", 0.70, 0.72, 500.0),
+    ]
+    legs_g2 = [
+        LegQuote("KXNCAAFSPREAD-26DEC18CINALA-ALA6", "KXNCAAFSPREAD-26DEC18CINALA", "Sports", "yes", 0.50, 0.52, 500.0),
+        LegQuote("KXFED-26DEC-T425", "KXFED-26DEC", "Economics", "yes", 0.70, 0.72, 500.0),
+    ]
+
+    req1 = RfqRequest("rfq-g1-1", legs_g1_a, allowed_leg_misses=0, contracts=5, market_ticker="MVE-G1-1")
+    d1 = generate_rfq_quote(req1, cfg, game_exposure=tracker.snapshot())
+    assert d1.should_quote is True
+    expected_loss_1 = rfq_quote_max_loss_usd(
+        d1.yes_bid,
+        d1.no_bid,
+        d1.contracts,
+        fee_type=req1.fee_type,
+        fee_multiplier=req1.fee_multiplier,
+    )
+    assert d1.max_loss_usd == pytest.approx(expected_loss_1)
+    assert expected_loss_1 > 2.5
+    assert expected_loss_1 < 5.0
+    tracker.record_open(
+        "rfq-g1-1",
+        "MVE-G1-1",
+        ("26DEC18INDBYU",),
+        d1.max_loss_usd,
+        1000.0,
+        game_leg_tickers=(("26DEC18INDBYU", "KXNCAAFSPREAD-26DEC18INDBYU-IND7"),),
+    )
+
+    req2 = RfqRequest("rfq-g1-2", legs_g1_b, allowed_leg_misses=0, contracts=5, market_ticker="MVE-G1-2")
+    d2_capped = generate_rfq_quote(req2, cfg, game_exposure=tracker.snapshot())
+    assert d2_capped.should_quote is False
+    assert "game_exposure_cap" in d2_capped.rejection_reasons
+
+    req_other = RfqRequest("rfq-g2-1", legs_g2, allowed_leg_misses=0, contracts=5, market_ticker="MVE-G2-1")
+    d_other = generate_rfq_quote(req_other, cfg, game_exposure=tracker.snapshot())
+    assert d_other.should_quote is True
+
+    assert tracker.release_unfilled("rfq-g1-1") is True
+    assert tracker.exposure_for("26DEC18INDBYU") == 0.0
+    d2_after_unfilled = generate_rfq_quote(req2, cfg, game_exposure=tracker.snapshot())
+    assert d2_after_unfilled.should_quote is True
+
+    tracker.record_open(
+        "rfq-g1-2",
+        "MVE-G1-2",
+        ("26DEC18INDBYU",),
+        d2_after_unfilled.max_loss_usd,
+        1010.0,
+        game_leg_tickers=(("26DEC18INDBYU", "KXNCAAFTOTAL-26DEC18INDBYU-O54"),),
+    )
+    assert tracker.mark_held("rfq-g1-2") is True
+    assert tracker.release_unfilled("rfq-g1-2") is False
+    assert generate_rfq_quote(req1, cfg, game_exposure=tracker.snapshot()).should_quote is False
+
+    assert tracker.release_settled_markets({"KXNCAAFTOTAL-26DEC18INDBYU-O54"}) == 1
+    assert tracker.exposure_for("26DEC18INDBYU") == 0.0
+    assert generate_rfq_quote(req1, cfg, game_exposure=tracker.snapshot()).should_quote is True
+
+
 def test_rfq_kalshi_rules_dual_bid_075_cap_and_positive_ev_after_fees() -> None:
     ok, reasons = validate_rfq_quote(0.76, 0.76)
     assert ok is False

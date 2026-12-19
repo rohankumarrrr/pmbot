@@ -243,6 +243,7 @@ class ShadowConfig:
     rfq_outcome_delay_s: float = 5.0
     rfq_outcome_fallback_s: float = 120.0
     rfq_outcome_min_interval_s: float = 1.0
+    rfq_settlement_check_s: float = 300.0
     enable_rfq_outcomes: bool = True
     shield: ShieldConfig = field(default_factory=ShieldConfig)
     rfq: rfq_pricer.RfqPricerConfig = field(
@@ -411,6 +412,7 @@ class ShadowStore:
         ts: float,
         evaluated_legs: list[rfq_pricer.LegQuote] | None = None,
         snapshot_ages: list[float] | None = None,
+        game_exposure: rfq_pricer.GameExposureSnapshot | None = None,
     ) -> None:
         bounds = decision.bounds
         p_low = bounds.p_low if bounds else 0.0
@@ -440,6 +442,13 @@ class ShadowStore:
                     else None
                 )
                 entry["snapshot_age_s"] = round(age_s, 3) if age_s is not None else None
+                game_key = rfq_pricer.extract_sports_game_key(lq.event_ticker, lq.category)
+                if game_key is not None:
+                    entry["game_key"] = game_key
+                    entry["game_exposure_usd"] = round(
+                        game_exposure.exposure_for(game_key) if game_exposure is not None else 0.0,
+                        4,
+                    )
             legs_data.append(entry)
         self.con.execute(
             """INSERT OR IGNORE INTO sbe_rfq_signals
@@ -493,6 +502,20 @@ class ShadowStore:
             [market_ticker, rfq_id, window_end, fallback_duration_s, window_start],
         ).fetchone()
         return row is not None
+
+    def load_recent_won_rfq_signals(self, min_ts: float) -> list[dict[str, Any]]:
+        rows = self.con.execute(
+            """SELECT s.rfq_id, s.ts, s.market_ticker, s.contracts, s.yes_bid, s.no_bid, s.legs_json
+               FROM sbe_rfq_signals s
+               JOIN sbe_rfq_outcomes o ON o.rfq_id = s.rfq_id
+               WHERE s.should_quote = 1
+                 AND o.status = 'traded'
+                 AND o.would_win = ?
+                 AND s.ts >= ?
+               ORDER BY s.ts ASC""",
+            [rfq_pricer.RFQ_OUTCOME_WIN, min_ts],
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def insert_rfq_outcome(
         self,
@@ -827,6 +850,7 @@ class SBEShadowEngine:
         self._recorded_rfq_ids: set[str] = set()
         self._recorded_rfq_combos: set[str] = set()
         self._pending_rfq_outcomes: dict[str, _PendingRfqOutcome] = {}
+        self.game_exposure: rfq_pricer.GameExposureTracker = rfq_pricer.GameExposureTracker()
         self._last_rfq_db_ts: float = 0.0
 
         self.cf_buffers: dict[str, crypto_pricer.TickBuffer] = {
@@ -848,6 +872,7 @@ class SBEShadowEngine:
         self.rfqs_independent = 0
         self.rfqs_quoted = 0
         self.rfqs_book_emptied = 0
+        self.rfqs_game_capped = 0
         self.rfq_outcomes_checked = 0
         self.cf_ticks = 0
         self.crypto_signals_count = 0
@@ -858,6 +883,49 @@ class SBEShadowEngine:
         self.counterfactual_saves_count = 0
         self.shield_cancels: collections.Counter[str] = collections.Counter()
         self._latencies: collections.deque[float] = collections.deque(maxlen=4096)
+        self._hydrate_held_game_exposure(self.started_ts)
+
+    def _hydrate_held_game_exposure(self, now_ts: float, *, lookback_s: float = 72.0 * 3600.0) -> int:
+        loaded = 0
+        for row in self.store.load_recent_won_rfq_signals(now_ts - lookback_s):
+            try:
+                legs_raw = json.loads(row.get("legs_json") or "[]")
+            except Exception:
+                continue
+            games: list[str] = []
+            game_legs: list[tuple[str, str]] = []
+            for leg in legs_raw:
+                if not isinstance(leg, dict):
+                    continue
+                ev_t = str(leg.get("event") or "")
+                cat = str(leg.get("category") or "")
+                mt = str(leg.get("market") or "")
+                game_key = rfq_pricer.extract_sports_game_key(ev_t, cat)
+                if game_key is not None:
+                    games.append(game_key)
+                    if mt:
+                        game_legs.append((game_key, mt))
+            if not games:
+                continue
+            max_loss = rfq_pricer.rfq_quote_max_loss_usd(
+                float(row.get("yes_bid") or 0.0),
+                float(row.get("no_bid") or 0.0),
+                int(row.get("contracts") or 0),
+                fee_type="quadratic_with_combo_maker_fees",
+                fee_multiplier=1.0,
+            )
+            if max_loss <= 0.0:
+                continue
+            self.game_exposure.record_held(
+                str(row["rfq_id"]),
+                str(row.get("market_ticker") or ""),
+                games,
+                max_loss,
+                float(row.get("ts") or now_ts),
+                game_leg_tickers=game_legs,
+            )
+            loaded += 1
+        return loaded
 
     def _select_lp_candidates(self) -> tuple[dict[str, lp.Program], dict[str, catalog.Quote], list[lp.SideQuote]]:
         programs = lp.load_programs(self.client)
@@ -1187,9 +1255,12 @@ class SBEShadowEngine:
                 self.store.mark_rfq_deleted(item.rfq_id, ts)
                 self._recorded_rfq_ids.discard(item.rfq_id)
             pending = self._pending_rfq_outcomes.get(item.rfq_id)
-            if pending is not None and pending.deleted_ts is None:
-                pending.deleted_ts = ts
-                pending.due_ts = ts + self.cfg.rfq_outcome_delay_s
+            if pending is not None:
+                if pending.deleted_ts is None:
+                    pending.deleted_ts = ts
+                    pending.due_ts = ts + self.cfg.rfq_outcome_delay_s
+            else:
+                self.game_exposure.release_unfilled(item.rfq_id)
 
     def _leg_ttl_s(self, leg: rfq_pricer.LegQuote) -> float:
         if leg.category.strip().lower() == "sports":
@@ -1262,6 +1333,12 @@ class SBEShadowEngine:
                         self._leg_fetch_queue.put_nowait(mt)
             return
 
+        self.game_exposure.expire_stale_open(
+            ts,
+            self.cfg.rfq_outcome_fallback_s,
+            protected_rfq_ids=set(self._pending_rfq_outcomes),
+        )
+        exposure_snap = self.game_exposure.snapshot()
         req = rfq_pricer.RfqRequest(
             rfq_id=event.rfq_id,
             legs=legs,
@@ -1272,14 +1349,25 @@ class SBEShadowEngine:
             collection_ticker=event.mve_collection_ticker,
             created_ts=ts,
         )
-        decision = rfq_pricer.generate_rfq_quote(req, self.cfg.rfq)
+        decision = rfq_pricer.generate_rfq_quote(req, self.cfg.rfq, game_exposure=exposure_snap)
         if decision.should_quote:
             self.rfqs_quoted += 1
+            self.game_exposure.record_open(
+                event.rfq_id,
+                event.market_ticker,
+                rfq_pricer.extract_request_game_keys(legs),
+                decision.max_loss_usd,
+                ts,
+                game_leg_tickers=rfq_pricer.extract_request_game_leg_tickers(legs),
+            )
         book_emptied = "leg_book_emptied" in decision.rejection_reasons
         if book_emptied:
             self.rfqs_book_emptied += 1
+        game_capped = "game_exposure_cap" in decision.rejection_reasons
+        if game_capped:
+            self.rfqs_game_capped += 1
         should_store = (
-            (event.market_ticker not in self._recorded_rfq_combos or book_emptied)
+            (event.market_ticker not in self._recorded_rfq_combos or book_emptied or game_capped)
             and (ts - self._last_rfq_db_ts >= 2.0 or len(self._recorded_rfq_combos) < 25)
         )
         if should_store:
@@ -1289,6 +1377,7 @@ class SBEShadowEngine:
                 ts,
                 evaluated_legs=legs,
                 snapshot_ages=snapshot_ages,
+                game_exposure=exposure_snap,
             )
             self._recorded_rfq_ids.add(event.rfq_id)
             self._recorded_rfq_combos.add(event.market_ticker)
@@ -1309,6 +1398,7 @@ class SBEShadowEngine:
                 if len(self._pending_rfq_outcomes) > 2000:
                     oldest_id = min(self._pending_rfq_outcomes, key=lambda k: self._pending_rfq_outcomes[k].due_ts)
                     self._pending_rfq_outcomes.pop(oldest_id, None)
+                    self.game_exposure.release_unfilled(oldest_id)
 
     def _prune_crypto_cancelled_and_ghosts(self, ts: float) -> None:
         done = [
@@ -1490,6 +1580,11 @@ class SBEShadowEngine:
             "rfqs_seen": self.rfqs_seen,
             "rfqs_independent": self.rfqs_independent,
             "rfqs_quoted": self.rfqs_quoted,
+            "rfqs_game_capped": self.rfqs_game_capped,
+            "rfq_game_exposure_games": len(self.game_exposure.active_games()),
+            "rfq_game_exposure_max_usd": round(self.game_exposure.max_game_exposure_usd(), 4),
+            "rfq_game_exposure_open": self.game_exposure.open_count,
+            "rfq_game_exposure_held": self.game_exposure.held_count,
             "cf_ticks": self.cf_ticks,
             "crypto_signals": self.crypto_signals_count,
             "weather_signals": self.weather_signals_count,
@@ -1824,6 +1919,7 @@ class SBEShadowEngine:
                 fallback_duration_s=self.cfg.rfq_outcome_fallback_s,
             )
             self.store.insert_rfq_outcome(outcome, pending.market_ticker, pending.ts, pending.deleted_ts, ts_now)
+            self.game_exposure.release_unfilled(pending.rfq_id)
             self.rfq_outcomes_checked += 1
             return outcome, False
         try:
@@ -1839,6 +1935,7 @@ class SBEShadowEngine:
                 error_detail=str(exc)[:300],
             )
             self.store.insert_rfq_outcome(outcome, pending.market_ticker, pending.ts, pending.deleted_ts, ts_now)
+            self.game_exposure.release_unfilled(pending.rfq_id)
             self.rfq_outcomes_checked += 1
             return outcome, exc.status == 429
         except Exception as exc:
@@ -1850,6 +1947,7 @@ class SBEShadowEngine:
                 error_detail=repr(exc)[:300],
             )
             self.store.insert_rfq_outcome(outcome, pending.market_ticker, pending.ts, pending.deleted_ts, ts_now)
+            self.game_exposure.release_unfilled(pending.rfq_id)
             self.rfq_outcomes_checked += 1
             return outcome, False
 
@@ -1865,8 +1963,39 @@ class SBEShadowEngine:
             fallback_duration_s=self.cfg.rfq_outcome_fallback_s,
         )
         self.store.insert_rfq_outcome(outcome, pending.market_ticker, pending.ts, pending.deleted_ts, ts_now)
+        if outcome.status == "traded" and outcome.would_win == rfq_pricer.RFQ_OUTCOME_WIN:
+            self.game_exposure.mark_held(pending.rfq_id)
+        else:
+            self.game_exposure.release_unfilled(pending.rfq_id)
         self.rfq_outcomes_checked += 1
         return outcome, False
+
+    def _check_held_game_settlements_sync(self) -> int:
+        tickers = sorted(self.game_exposure.held_tickers())
+        if not tickers:
+            return 0
+        settled: set[str] = set()
+        for i in range(0, len(tickers), 50):
+            chunk = tickers[i : i + 50]
+            try:
+                data = self.client.get("/markets", tickers=",".join(chunk), limit=len(chunk))
+            except Exception:
+                continue
+            for m in data.get("markets") or []:
+                mt = str(m.get("ticker") or "")
+                st = str(m.get("status") or "").strip().lower()
+                res = str(m.get("result") or "").strip().lower()
+                if mt and (st in ("settled", "finalized", "determined", "closed") or res in ("yes", "no")):
+                    settled.add(mt)
+        return self.game_exposure.release_settled_markets(settled)
+
+    async def _rfq_settlement_loop(self, stop_event: asyncio.Event) -> None:
+        while not stop_event.is_set():
+            if self.game_exposure.held_count > 0:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(self._check_held_game_settlements_sync)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.rfq_settlement_check_s)
 
     async def _rfq_outcome_loop(self, stop_event: asyncio.Event) -> None:
         last_call_mono = 0.0
@@ -2024,6 +2153,7 @@ class SBEShadowEngine:
             asyncio.create_task(self._lp_refresh_loop(main_ws, stop_event)),
             asyncio.create_task(self._leg_fetcher_loop(stop_event)),
             asyncio.create_task(self._rfq_outcome_loop(stop_event)),
+            asyncio.create_task(self._rfq_settlement_loop(stop_event)),
             asyncio.create_task(self._crypto_loop(main_ws, stop_event)),
             asyncio.create_task(self._weather_loop(stop_event)),
             asyncio.create_task(self._heartbeat_loop(stop_event)),

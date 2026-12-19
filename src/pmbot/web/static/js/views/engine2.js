@@ -51,6 +51,10 @@
       name: "Bigger than we'd bet",
       text: "The size asked for is more than we'd risk on one request. We cap each answer at $25 of the $500 practice bankroll, and less when our edge is thin.",
     },
+    game_exposure_cap: {
+      name: "Too much on one game",
+      text: "Our open quotes and won bets on a game in this bundle would go over the $50 per-game cap (10% of the $500 practice bankroll).",
+    },
     wide_leg_spread: {
       name: "A bet's price was unclear",
       text: "At least one bet in the bundle had its buy and sell prices more than 15¢ apart, so we couldn't tell what it's worth.",

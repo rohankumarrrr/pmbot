@@ -598,3 +598,103 @@ def test_pre_entry_quietness_filter_and_weather_execution_selector():
     assert [s.ticker for s, _, _, _ in selected] == ["WTH-DEAD", "WTH-OPEN"]
     assert selected[0][1:] == ("no", 0.98, 0.020)
 
+
+def test_demo_rfq_game_exposure_tracker_lifecycle(tmp_path):
+    pem = _pem()
+    db_path = tmp_path / "demo_rfq_cap.sqlite"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"orders": []})
+
+    async def run() -> None:
+        sc = KalshiClient(DEMO, key_id="demo-k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        cfg = DemoGateConfig(
+            db_path=str(db_path),
+            rfq=rfq_pricer.RfqPricerConfig(
+                bankroll_usd=500.0,
+                max_notional_per_rfq_usd=25.0,
+                max_bankroll_pct_per_rfq=0.05,
+                max_bankroll_pct_per_game=0.01,
+            ),
+        )
+        runner = SBEDemoGateRunner(cfg, sync_client=sc, executor=ex)
+        try:
+            legs_a = [
+                rfq_pricer.LegQuote("IND-S", "KXNCAAFSPREAD-26DEC18INDBYU", "Sports", "yes", 0.50, 0.52, 500.0),
+                rfq_pricer.LegQuote("FED-1", "KXFED-26DEC", "Economics", "yes", 0.70, 0.72, 500.0),
+            ]
+            legs_b = [
+                rfq_pricer.LegQuote("IND-T", "KXNCAAFTOTAL-26DEC18INDBYU", "Sports", "yes", 0.50, 0.52, 500.0),
+                rfq_pricer.LegQuote("WTH-1", "KXHIGHNY-26DEC18", "Climate and Weather", "yes", 0.70, 0.72, 500.0),
+            ]
+            legs_other = [
+                rfq_pricer.LegQuote("ALA-S", "KXNCAAFSPREAD-26DEC18CINALA", "Sports", "yes", 0.50, 0.52, 500.0),
+                rfq_pricer.LegQuote("FED-1", "KXFED-26DEC", "Economics", "yes", 0.70, 0.72, 500.0),
+            ]
+
+            r1 = rfq_pricer.RfqRequest("demo-rfq-1", legs_a, allowed_leg_misses=0, contracts=5, market_ticker="MVE-D1", created_ts=1000.0)
+            r2 = rfq_pricer.RfqRequest("demo-rfq-2", legs_b, allowed_leg_misses=0, contracts=5, market_ticker="MVE-D2", created_ts=1001.0)
+            r_other = rfq_pricer.RfqRequest("demo-rfq-other", legs_other, allowed_leg_misses=0, contracts=5, market_ticker="MVE-D3", created_ts=1002.0)
+
+            d1 = runner.evaluate_rfq_quote(r1, now_ts=1000.0)
+            assert d1.should_quote is True
+            assert runner.rfq_game_exposure.exposure_for("26DEC18INDBYU") == pytest.approx(d1.max_loss_usd)
+
+            d2_cap = runner.evaluate_rfq_quote(r2, now_ts=1001.0)
+            assert d2_cap.should_quote is False
+            assert "game_exposure_cap" in d2_cap.rejection_reasons
+            assert runner.rfq_game_capped == 1
+
+            assert runner.evaluate_rfq_quote(r_other, now_ts=1002.0).should_quote is True
+
+            runner.handle_main_event(
+                sbe.RfqDeletedEvent(
+                    sid=1,
+                    seq=2,
+                    sending_ts_ms=1003000,
+                    request_id=0,
+                    rfq_id="demo-rfq-1",
+                    market_ticker="MVE-D1",
+                    event_ticker="EV-D1",
+                    rfq_batch_id="",
+                    creator_id="a" * 64,
+                    deleted_ts_ns=1003000000000,
+                    contracts=5.0,
+                    target_cost=None,
+                )
+            )
+            assert runner.rfq_game_exposure.exposure_for("26DEC18INDBYU") == 0.0
+
+            d2_ok = runner.evaluate_rfq_quote(r2, now_ts=1004.0)
+            assert d2_ok.should_quote is True
+            runner.handle_main_event(
+                sbe.QuoteExecutedEvent(
+                    sid=1,
+                    seq=3,
+                    sending_ts_ms=1005000,
+                    request_id=0,
+                    quote_id="q-1",
+                    rfq_id="demo-rfq-2",
+                    order_id="o-1",
+                    client_order_id="",
+                    market_ticker="MVE-D2",
+                    rfq_batch_id="",
+                    quote_creator_id="b" * 64,
+                    rfq_creator_id="a" * 64,
+                    executed_ts_ns=1005000000000,
+                    subaccount=0,
+                )
+            )
+            assert runner.rfq_game_exposure.held_count == 1
+            assert runner._sync_rfq_held_settlements({"MVE-D2": -5.0}, now_ts=1050.0) == 0
+            assert runner.rfq_game_exposure.exposure_for("26DEC18INDBYU") == pytest.approx(d2_ok.max_loss_usd)
+            assert runner._sync_rfq_held_settlements({}, now_ts=1050.0) == 1
+            assert runner.rfq_game_exposure.exposure_for("26DEC18INDBYU") == 0.0
+        finally:
+            await ex.aclose()
+            sc.close()
+            runner.store.close()
+
+    asyncio.run(run())
+
