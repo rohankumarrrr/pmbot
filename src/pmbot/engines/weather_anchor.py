@@ -612,6 +612,7 @@ class WeatherEventReport:
     sigma_f: float
     signals: list[WeatherSignal]
     has_sensor_anomaly: bool = False
+    ladder_gap: float = 0.0
 
 
 def evaluate_weather_event(
@@ -633,6 +634,7 @@ def evaluate_weather_event(
 
     signals: list[WeatherSignal] = []
     used_sigma = 0.0
+    ladder_gap = 0.0
 
     for b in brackets:
         fair, bound, sigma = bracket_fair_probability(
@@ -649,6 +651,10 @@ def evaluate_weather_event(
             used_sigma = sigma
 
         edge = fair - b.mid
+        if b.is_two_sided:
+            gap = abs(edge)
+            if gap > ladder_gap:
+                ladder_gap = gap
         hard_violation = (
             (bound.state == "dead" and b.yes_bid > 0.0)
             or (bound.state == "locked" and 0.0 < b.yes_ask < 0.99)
@@ -707,6 +713,7 @@ def evaluate_weather_event(
         sigma_f=used_sigma,
         signals=signals,
         has_sensor_anomaly=summary.has_sensor_anomaly,
+        ladder_gap=ladder_gap,
     )
 
 

@@ -1388,3 +1388,27 @@ def test_lease_renewal_sends_both_total_count_and_yes_book_price(tmp_path):
     assert by_ticker["KXMKT-YES"]["side"] == "bid"
     assert by_ticker["KXMKT-YES"]["count"] == "15.00"
     assert by_ticker["KXMKT-YES"]["price"] == "0.8700"
+
+
+def test_live_runner_disables_weather_ladder_disagreement_gate_by_default(tmp_path):
+    pem = _pem()
+    cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "live_ladder.sqlite"), bankroll_usd=250.0)
+    assert cfg.weather_max_ladder_disagreement is None
+
+    async def scenario() -> None:
+        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(
+            DEMO,
+            key_id="k",
+            private_key_pem=pem,
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"orders": []})),
+        )
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        inner = live.build_execution_runner()
+        try:
+            assert inner.cfg.weather_max_ladder_disagreement is None
+        finally:
+            inner.store.close()
+            await live.aclose()
+
+    asyncio.run(scenario())

@@ -194,6 +194,7 @@ class DemoGateConfig:
     weather_max_quotes_per_event: int = 1
     weather_cli_rounding_buffer_f: float = 0.5
     weather_max_market_disagreement: float = 0.25
+    weather_max_ladder_disagreement: float | None = 0.12
     # Engine 2 RFQ winner's-curse shading
     rfq_wc_per_extra_leg: float = 0.005
     rfq_max_live_quotes_per_hour: int = 20
@@ -725,6 +726,7 @@ def select_weather_execution_candidates(
     min_bid: float = 0.80,
     max_bid: float = 0.98,
     max_market_disagreement: float = 0.25,
+    max_ladder_disagreement: float | None = None,
     max_ticks_behind_best_bid: int = 0,
 ) -> list[tuple[weather_anchor.WeatherSignal, str, float, float]]:
     ranked: list[tuple[int, float, weather_anchor.WeatherSignal, str, float]] = []
@@ -732,6 +734,8 @@ def select_weather_execution_candidates(
         if rep.has_sensor_anomaly:
             continue
         if rep.remaining_hours <= 0.0 or rep.remaining_hours > max_remaining_hours:
+            continue
+        if max_ladder_disagreement is not None and rep.ladder_gap > max_ladder_disagreement + 1e-9:
             continue
         for sig in rep.signals:
             if (
@@ -1606,6 +1610,7 @@ class SBEDemoGateRunner:
                         min_bid=self.cfg.weather_min_bid,
                         max_bid=self.cfg.weather_max_bid,
                         max_market_disagreement=self.cfg.weather_max_market_disagreement,
+                        max_ladder_disagreement=self.cfg.weather_max_ladder_disagreement,
                     )
                     self.weather_signals_evaluated += len(cands)
                     shard0_bal = self._shard_balances.get(0, 0.0)

@@ -698,3 +698,74 @@ def test_demo_rfq_game_exposure_tracker_lifecycle(tmp_path):
 
     asyncio.run(run())
 
+
+def test_weather_ladder_disagreement_skips_miami_shape_event():
+    import datetime as dt
+
+    assert DemoGateConfig().weather_max_ladder_disagreement == pytest.approx(0.12)
+
+    station = weather_anchor.STATIONS_BY_ICAO["KMIA"]
+    target_date = dt.date(2026, 12, 16)
+    _, end_ts = weather_anchor.climate_day_window_utc(target_date, station.lst_utc_offset_hours)
+    now_ts = end_ts - 4.0 * 3600.0
+    summary = weather_anchor.DailyObservationSummary(
+        icao="KMIA",
+        target_date=target_date,
+        observed_max_f=69.0,
+        observed_min_f=64.0,
+        latest_temp_f=68.5,
+        latest_obs_ts=now_ts - 300.0,
+        obs_count=18,
+        has_24h_summary=False,
+        total_precip_in=0.0,
+    )
+    forecast_hourly = [(now_ts + 3600.0, 70.0)]
+    brackets = [
+        weather_anchor.WeatherBracket("KXHIGHMIA-26DEC16-B73.5", "KXHIGHMIA-26DEC16", "KXHIGHMIA", "high", "between", 73.0, 74.0, 0.03, 0.08),
+        weather_anchor.WeatherBracket("KXHIGHMIA-26DEC16-B71.5", "KXHIGHMIA-26DEC16", "KXHIGHMIA", "high", "between", 71.0, 72.0, 0.88, 0.95),
+        weather_anchor.WeatherBracket("KXHIGHMIA-26DEC16-T75", "KXHIGHMIA-26DEC16", "KXHIGHMIA", "high", "greater", 75.0, None, 0.0, 0.01),
+    ]
+    rep = weather_anchor.evaluate_weather_event(
+        brackets,
+        station,
+        target_date,
+        summary,
+        now_ts=now_ts,
+        forecast_hourly=forecast_hourly,
+    )
+    sig_735 = next(s for s in rep.signals if s.ticker.endswith("B73.5"))
+    sig_715 = next(s for s in rep.signals if s.ticker.endswith("B71.5"))
+    expected_gap = max(
+        abs(sig_735.fair_prob - 0.5 * (0.03 + 0.08)),
+        abs(sig_715.fair_prob - 0.5 * (0.88 + 0.95)),
+    )
+    assert rep.ladder_gap == pytest.approx(expected_gap)
+    assert rep.ladder_gap > 0.50
+
+    assert (
+        select_weather_execution_candidates(
+            [rep],
+            open_max_remaining_hours=None,
+            max_market_disagreement=0.12,
+            max_ladder_disagreement=0.12,
+        )
+        == []
+    )
+    unfiltered = select_weather_execution_candidates(
+        [rep],
+        open_max_remaining_hours=None,
+        max_market_disagreement=0.12,
+        max_ladder_disagreement=None,
+    )
+    assert [s.ticker for s, _, _, _ in unfiltered] == ["KXHIGHMIA-26DEC16-B73.5"]
+
+    one_sided_rep = weather_anchor.evaluate_weather_event(
+        [weather_anchor.WeatherBracket("KXHIGHMIA-26DEC16-T75", "KXHIGHMIA-26DEC16", "KXHIGHMIA", "high", "greater", 75.0, None, 0.0, 0.01)],
+        station,
+        target_date,
+        summary,
+        now_ts=now_ts,
+        forecast_hourly=forecast_hourly,
+    )
+    assert one_sided_rep.ladder_gap == 0.0
+

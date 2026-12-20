@@ -150,7 +150,8 @@ CREATE TABLE IF NOT EXISTS sbe_weather_signals (
     edge REAL NOT NULL,
     recommended_side TEXT,
     recommended_price REAL,
-    is_favorite_maker INTEGER NOT NULL
+    is_favorite_maker INTEGER NOT NULL,
+    ladder_gap REAL
 );
 
 CREATE TABLE IF NOT EXISTS sbe_weather_ensembles (
@@ -333,6 +334,9 @@ class ShadowStore:
         self.con.row_factory = sqlite3.Row
         self.con.execute("PRAGMA busy_timeout=30000;")
         self.con.executescript(SCHEMA_SQL)
+        weather_cols = {row["name"] for row in self.con.execute("PRAGMA table_info(sbe_weather_signals)").fetchall()}
+        if "ladder_gap" not in weather_cols:
+            self.con.execute("ALTER TABLE sbe_weather_signals ADD COLUMN ladder_gap REAL")
         self.con.commit()
 
     def close(self) -> None:
@@ -640,8 +644,8 @@ class ShadowStore:
             """INSERT INTO sbe_weather_signals
                (ts, ticker, event_ticker, icao, target_date, observed_max_f, forecast_rem_max_f,
                 hard_state, fair_prob, market_bid, market_ask, edge, recommended_side,
-                recommended_price, is_favorite_maker)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                recommended_price, is_favorite_maker, ladder_gap)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [
                 ts,
                 sig.ticker,
@@ -658,6 +662,7 @@ class ShadowStore:
                 sig.favorite_side,
                 sig.favorite_maker_bid,
                 int(sig.favorite_side is not None),
+                report.ladder_gap,
             ],
         )
 

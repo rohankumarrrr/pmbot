@@ -140,6 +140,7 @@ class LiveSBEConfig:
     weather_max_quotes_per_event: int = 1
     weather_cli_rounding_buffer_f: float = 1.0
     weather_max_market_disagreement: float = 0.12
+    weather_max_ladder_disagreement: float | None = None
     duration_s: float | None = None
     watched_zero_fee_series: tuple[str, ...] = (
         "KXBTCD",
@@ -548,6 +549,7 @@ class SBELiveRunner:
             weather_max_quotes_per_event=self.cfg.weather_max_quotes_per_event,
             weather_cli_rounding_buffer_f=self.cfg.weather_cli_rounding_buffer_f,
             weather_max_market_disagreement=self.cfg.weather_max_market_disagreement,
+            weather_max_ladder_disagreement=self.cfg.weather_max_ladder_disagreement,
             duration_s=self.cfg.duration_s,
             client_prefix=SBE_LIVE_CLIENT_PREFIX,
             enable_lip=self.cfg.enable_lip,

@@ -1114,3 +1114,80 @@ def test_shadow_rfq_game_exposure_cap_and_settlement_release(tmp_path):
     assert eng.game_exposure.exposure_for("26DEC18INDBYU") == 0.0
     assert eng.game_exposure.held_count == 0
     eng.store.close()
+
+
+def test_shadow_store_migrates_and_records_weather_ladder_gap(tmp_path):
+    import datetime as dt
+    import sqlite3
+    from pmbot.engines import weather_anchor
+    from pmbot.sbe_shadow import ShadowStore
+
+    db_path = tmp_path / "legacy_shadow.sqlite"
+    con = sqlite3.connect(db_path)
+    con.execute(
+        """CREATE TABLE sbe_weather_signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts REAL NOT NULL,
+            ticker TEXT NOT NULL,
+            event_ticker TEXT NOT NULL,
+            icao TEXT NOT NULL,
+            target_date TEXT NOT NULL,
+            observed_max_f REAL,
+            forecast_rem_max_f REAL,
+            hard_state TEXT NOT NULL,
+            fair_prob REAL NOT NULL,
+            market_bid REAL NOT NULL,
+            market_ask REAL NOT NULL,
+            edge REAL NOT NULL,
+            recommended_side TEXT,
+            recommended_price REAL,
+            is_favorite_maker INTEGER NOT NULL
+        )"""
+    )
+    con.commit()
+    con.close()
+
+    store = ShadowStore(db_path)
+    try:
+        cols = {row["name"] for row in store.con.execute("PRAGMA table_info(sbe_weather_signals)").fetchall()}
+        assert "ladder_gap" in cols
+        sig = weather_anchor.WeatherSignal(
+            ticker="KXHIGHMIA-26DEC16-B73.5",
+            event_ticker="KXHIGHMIA-26DEC16",
+            series_ticker="KXHIGHMIA",
+            icao="KMIA",
+            strike_type="between",
+            floor_strike=73.0,
+            cap_strike=74.0,
+            fair_prob=0.0076,
+            market_bid=0.03,
+            market_ask=0.08,
+            edge_vs_mid=-0.0474,
+            hard_bound_state="open",
+            is_stale_quote=False,
+            favorite_side="no",
+            favorite_maker_bid=0.97,
+            favorite_ev_per_contract=0.0224,
+            lip_reward_day=0.0,
+        )
+        rep = weather_anchor.WeatherEventReport(
+            event_ticker="KXHIGHMIA-26DEC16",
+            series_ticker="KXHIGHMIA",
+            icao="KMIA",
+            target_date=dt.date(2026, 12, 16),
+            observed_max_f=69.5,
+            observed_min_f=64.0,
+            forecast_rem_max_f=70.5,
+            forecast_rem_min_f=68.0,
+            remaining_hours=4.0,
+            sigma_f=1.2,
+            signals=[sig],
+            ladder_gap=0.609,
+        )
+        store.insert_weather_signal(1_797_700_000.0, sig, rep)
+        store.commit()
+        row = store.con.execute("SELECT recommended_side, ladder_gap FROM sbe_weather_signals").fetchone()
+        assert row["recommended_side"] == "no"
+        assert abs(row["ladder_gap"] - 0.609) < 1e-9
+    finally:
+        store.close()
