@@ -82,6 +82,13 @@
   const sinceDay = (ts) =>
     ts ? new Date(Number(ts) * 1000).toLocaleDateString("en-US", { month: "short", day: "numeric" }) : null;
 
+  const shortIsoDay = (iso) => {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || "").trim());
+    if (!m) return null;
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    return Number.isNaN(d.getTime()) ? null : d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  };
+
   const withFocusKept = (host, build) => {
     const active = document.activeElement;
     const key = active && host.contains(active) ? active.dataset.focusKey : null;
@@ -121,9 +128,10 @@
     return { key: bot.status || "unknown", words: `State: ${bot.status || "unknown"}`, lit: "", dot: "dot-dim" };
   };
 
-  const moneyStat = (label, value, tone, explainText) => {
+  const moneyStat = (label, value, tone, explainText, subText) => {
     const cell = el("div", "cmd-stat");
     cell.append(labelWithExplain("cmd-stat-label", label, explainText), el("div", `cmd-stat-val ${tone || ""}`.trim(), value));
+    if (subText) cell.append(el("div", "cmd-stat-sub", subText));
     return cell;
   };
 
@@ -238,6 +246,8 @@
     }
 
     const waiting = num(bot.resting_quotes_count) || 0;
+    const paidRewards = num(bot.verified_credits_usd);
+    const paidChecked = shortIsoDay(bot.verified_credits_checked_at);
     const stats = el("div", "cmd-hero-stats");
     stats.append(
       moneyStat("Started with", fmtUsd(start)),
@@ -246,6 +256,17 @@
       moneyStat("Orders waiting", fmtNum(waiting)),
       moneyStat("Money in if filled", fmtUsd(bot.resting_at_risk), "", "What the waiting orders would spend if every one filled: each order's price × its contracts. Nothing is spent until an order fills.")
     );
+    if (paidRewards != null && paidChecked) {
+      stats.append(
+        moneyStat(
+          "Rewards Kalshi paid it",
+          fmtUsd(paidRewards),
+          "",
+          "Liquidity rewards Kalshi actually paid into your main Kalshi account, checked by hand. They aren't in the balance above.",
+          `checked ${paidChecked}`
+        )
+      );
+    }
 
     const note = el("div", "cmd-hero-note");
     note.append(el("i", `dot ${st.dot}`));

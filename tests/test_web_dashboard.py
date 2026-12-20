@@ -623,3 +623,50 @@ def test_gate2_card_follows_the_real_money_bot(tmp_path):
     assert gate["live"]["fills"] == 1
     assert gate["live"]["initial_bankroll"] == 250.0
     assert gate["progress_pct"] == pytest.approx(1.0)
+
+
+def test_collect_sbe_live_reads_verified_credits_record_and_handles_missing_or_invalid(tmp_path):
+    now = time.time()
+    (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+    db_path = tmp_path / "data" / "sbe_live.sqlite"
+    _build_synthetic_sbe_live_db(db_path, now)
+
+    missing = collect_sbe_live(tmp_path, live_db=db_path)
+    assert missing["verified_credits_usd"] is None
+    assert missing["verified_credits_checked_at"] is None
+
+    credits_file = tmp_path / "data" / "sbe_live_credits.json"
+    credits_file.write_text(
+        json.dumps(
+            {
+                "amount_usd": 10.88,
+                "checked_at": "2026-12-16",
+                "credits": [
+                    {"date": "2026-12-15", "amount_usd": 4.12, "market": "Synthetic market A"},
+                    {"date": "2026-12-16", "amount_usd": 6.76, "market": "Synthetic market B"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = collect_sbe_live(tmp_path, live_db=db_path)
+    assert loaded["verified_credits_usd"] == pytest.approx(10.88)
+    assert loaded["verified_credits_checked_at"] == "2026-12-16"
+
+    for bad_payload in (
+        "{not json",
+        json.dumps({"amount_usd": True, "checked_at": "2026-12-16"}),
+        json.dumps({"amount_usd": -1.0, "checked_at": "2026-12-16"}),
+        json.dumps({"amount_usd": 10.88, "checked_at": "not-a-date"}),
+        json.dumps(
+            {
+                "amount_usd": 10.88,
+                "checked_at": "2026-12-16",
+                "credits": [{"date": "2026-12-16", "amount_usd": 5.0, "market": "Mismatch"}],
+            }
+        ),
+    ):
+        credits_file.write_text(bad_payload, encoding="utf-8")
+        invalid = collect_sbe_live(tmp_path, live_db=db_path)
+        assert invalid["verified_credits_usd"] is None
+        assert invalid["verified_credits_checked_at"] is None

@@ -10,6 +10,7 @@ import statistics
 import subprocess
 import time
 from dataclasses import dataclass, field
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -32,6 +33,7 @@ TAPE_QUOTA_BYTES = 2 * 1024 * 1024 * 1024
 SBE_LIVE_STALE_AFTER_S = 300.0
 SBE_LIVE_EXPIRED_GRACE_S = 120.0
 SBE_LIVE_CANCEL_STATUSES = ("cancelled", "canceled", "expired", "closed_on_exchange")
+SBE_LIVE_CREDITS_FILENAME = "sbe_live_credits.json"
 SYSTEMD_UNITS = (
     "pmbot-sbe-live",
     "pmbot-sbe-shadow",
@@ -1825,10 +1827,69 @@ def _titles_for(market_cache: MarketMetaCache | None, tickers: list[str]) -> dic
     return {t: str(info.get("title")) for t, info in meta.items() if info.get("title")}
 
 
+def _is_valid_iso_date(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text:
+        return False
+    try:
+        date.fromisoformat(text)
+        return True
+    except ValueError:
+        pass
+    try:
+        datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return True
+    except ValueError:
+        return False
+
+
+def _finite_nonneg_number(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        return None
+    return val
+
+
+def _load_verified_credits(path: Path) -> tuple[float | None, str | None]:
+    if not path.is_file():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    amount = _finite_nonneg_number(data.get("amount_usd"))
+    checked_at = data.get("checked_at")
+    if amount is None or not _is_valid_iso_date(checked_at):
+        return None, None
+    if "credits" in data:
+        credits = data["credits"]
+        if not isinstance(credits, list):
+            return None, None
+        total = 0.0
+        for item in credits:
+            if not isinstance(item, dict):
+                return None, None
+            item_amt = _finite_nonneg_number(item.get("amount_usd"))
+            item_market = item.get("market")
+            if item_amt is None or not _is_valid_iso_date(item.get("date")) or not isinstance(item_market, str) or not item_market.strip():
+                return None, None
+            total += item_amt
+        if credits and abs(total - amount) > 0.02:
+            return None, None
+    return round(amount, 2), str(checked_at).strip()
+
+
 def collect_sbe_live(
     root_dir: Path,
     market_cache: MarketMetaCache | None = None,
     live_db: Path | None = None,
+    credits_path: Path | None = None,
 ) -> dict[str, Any]:
     path = live_db if live_db is not None else root_dir / "data" / "sbe_live.sqlite"
     identity = {"id": "sbe_live", "mode": "sbe_live", "provenance": "REAL_MONEY"}
@@ -1981,10 +2042,15 @@ def collect_sbe_live(
     est_rewards_total = round(sum(float(r["accrued_usd"] or 0.0) for r in accrual_rows), 4)
     payable_rows = [r for r in accrual_rows if float(r["accrued_usd"] or 0.0) >= 1.0]
     payable_subtotal = round(sum(float(r["accrued_usd"] or 0.0) for r in payable_rows), 4)
+    verified_credits_usd, verified_credits_checked_at = _load_verified_credits(
+        credits_path if credits_path is not None else root_dir / "data" / SBE_LIVE_CREDITS_FILENAME
+    )
     return {
         **identity,
         "available": True,
         "estimated_rewards": est_rewards_total,
+        "verified_credits_usd": verified_credits_usd,
+        "verified_credits_checked_at": verified_credits_checked_at,
         "payable_markets_count": len(payable_rows),
         "payable_subtotal_est_usd": payable_subtotal,
         "accrued_markets": [
