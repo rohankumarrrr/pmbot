@@ -1072,7 +1072,7 @@ class SBEDemoGateRunner:
         try:
             resp = await self.executor.create_order(req)
         except Exception as exc:
-            self.store.log_event("order_rejected", {"engine": engine, "ticker": ticker, "side": side, "price": price, "err": str(exc)[:300]})
+            self.store.log_event("order_rejected", {"engine": engine, "ticker": ticker, "side": side, "price": price, "err": (str(exc) or repr(exc))[:300]})
             self.store.commit()
             return None
         rtt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -1703,7 +1703,7 @@ class SBEDemoGateRunner:
                 except Exception as exc:
                     self.store.log_event(
                         "lease_renew_failed",
-                        {"coid": lo.client_order_id, "ticker": lo.ticker, "err": str(exc)[:250]},
+                        {"coid": lo.client_order_id, "ticker": lo.ticker, "err": (str(exc) or repr(exc))[:250]},
                     )
                     self.store.commit()
         return renewed

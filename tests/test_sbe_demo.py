@@ -769,3 +769,47 @@ def test_weather_ladder_disagreement_skips_miami_shape_event():
     )
     assert one_sided_rep.ladder_gap == 0.0
 
+
+def test_lease_renew_failed_logs_repr_when_exception_message_is_empty(tmp_path):
+    from pmbot.sbe_demo import _LiveOrder
+
+    pem = _pem()
+    db_path = tmp_path / "lease_err.sqlite"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("")
+
+    async def run() -> None:
+        sc = KalshiClient(DEMO, key_id="demo-k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        runner = SBEDemoGateRunner(DemoGateConfig(db_path=str(db_path)), sync_client=sc, executor=ex)
+        try:
+            now_ts = 1_800_000_000.0
+            runner.live_orders["sbe-lip-timeout"] = _LiveOrder(
+                client_order_id="sbe-lip-timeout",
+                exchange_order_id="ex-timeout",
+                engine="lip",
+                ticker="KXMKT-TO",
+                side="no",
+                price=0.25,
+                contracts=10.0,
+                remaining=10.0,
+                closing=False,
+                placed_ts=now_ts - 600.0,
+                expires_ts=now_ts + 60.0,
+            )
+            renewed = await runner._renew_due_leases_once(now_ts=now_ts)
+            assert renewed == 0
+            row = runner.store.con.execute(
+                "SELECT detail FROM sbe_demo_events WHERE kind='lease_renew_failed' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            assert row is not None
+            payload = json.loads(row["detail"])
+            assert "ReadTimeout" in payload["err"]
+        finally:
+            await ex.aclose()
+            sc.close()
+            runner.store.close()
+
+    asyncio.run(run())
+
