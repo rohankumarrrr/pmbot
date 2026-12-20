@@ -1412,3 +1412,29 @@ def test_live_runner_disables_weather_ladder_disagreement_gate_by_default(tmp_pa
             await live.aclose()
 
     asyncio.run(scenario())
+
+
+def test_live_runner_caps_lip_to_one_market_per_family(tmp_path):
+    pem = _pem()
+    cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "live_fam.sqlite"), bankroll_usd=250.0)
+    assert cfg.lp_max_markets_per_family == 1
+
+    async def scenario() -> None:
+        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(
+            DEMO,
+            key_id="k",
+            private_key_pem=pem,
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"orders": []})),
+        )
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        inner = live.build_execution_runner()
+        try:
+            assert inner.cfg.lp_max_markets_per_family == 1
+            assert inner._build_prod_lp_cfg().get("max_markets_per_family") == 1
+        finally:
+            inner.store.close()
+            await live.aclose()
+
+    asyncio.run(scenario())
+

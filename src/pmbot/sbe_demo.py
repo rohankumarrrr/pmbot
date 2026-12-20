@@ -1415,6 +1415,15 @@ class SBEDemoGateRunner:
         out.sort(key=lambda x: -x[4])
         return out
 
+    def _lp_family_counts(self, active_lp: Sequence[_LiveOrder]) -> dict[str, set[str]]:
+        fam_counts: dict[str, set[str]] = collections.defaultdict(set)
+        for o in active_lp:
+            fam_counts[self.shield.family_of(o.ticker)].add(o.ticker)
+        for t, qty in self.net_positions.items():
+            if abs(qty) >= 0.5:
+                fam_counts[self.shield.family_of(t)].add(t)
+        return fam_counts
+
     async def _lp_refresh_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             try:
@@ -1442,9 +1451,7 @@ class SBEDemoGateRunner:
                     held_tickers = {o.ticker for o in self.live_orders.values()}
                     if self.cfg.skip_held_markets:
                         held_tickers |= {t for t, qty in self.net_positions.items() if abs(qty) >= 0.5}
-                    fam_counts: dict[str, set[str]] = collections.defaultdict(set)
-                    for o in active_lp:
-                        fam_counts[self.shield.family_of(o.ticker)].add(o.ticker)
+                    fam_counts = self._lp_family_counts(active_lp)
                     new_tickers: list[str] = []
                     spent_this_pass = 0.0
                     for ticker, side, price, qty, _, queue_ahead in cands:

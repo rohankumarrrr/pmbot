@@ -813,3 +813,34 @@ def test_lease_renew_failed_logs_repr_when_exception_message_is_empty(tmp_path):
 
     asyncio.run(run())
 
+
+def test_lp_family_counts_include_held_inventory(tmp_path):
+    pem = _pem()
+    db_path = tmp_path / "fam_held.sqlite"
+    sc = KalshiClient(DEMO, key_id="demo-k", private_key_pem=pem)
+    ex = AsyncKalshiExecutor(
+        DEMO,
+        key_id="demo-k",
+        private_key_pem=pem,
+        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"orders": []})),
+    )
+    runner = SBEDemoGateRunner(
+        DemoGateConfig(db_path=str(db_path), lp_max_markets_per_family=1),
+        sync_client=sc,
+        executor=ex,
+    )
+    try:
+        runner.net_positions["KXRT-JUM-30"] = -50.0
+        runner.net_positions["KXPRECIPNIGHTSWEEKENDS-01DEC26-01JUN27-SEA"] = -22.0
+        runner.net_positions["KXDUST-26DEC-A"] = -0.1
+        fam_counts = runner._lp_family_counts([])
+        assert "KXRT-JUM-30" in fam_counts["KXRT-JUM"]
+        assert len(fam_counts["KXRT-JUM"]) >= runner.cfg.lp_max_markets_per_family
+        assert "KXPRECIPNIGHTSWEEKENDS-01DEC26-01JUN27-SEA" in fam_counts["KXPRECIP"]
+        assert "KXDUST" not in fam_counts
+    finally:
+        asyncio.run(ex.aclose())
+        sc.close()
+        runner.store.close()
+
+

@@ -107,6 +107,7 @@ class LiveSBEConfig:
     # Engine 1 strictly NO-only opening LIP quotes + quietness (closing offers still use YES when unwinding NO)
     prefer_no_side: bool = True
     lp_no_only: bool = True
+    lp_max_markets_per_family: int = 1
     yes_yield_multiplier: float = 3.0
     max_volume_24h: float = 2000.0
     max_day_move: float = 0.08
@@ -528,6 +529,7 @@ class SBELiveRunner:
             min_contracts=self.cfg.min_contracts,
             prefer_no_side=self.cfg.prefer_no_side,
             lp_no_only=self.cfg.lp_no_only,
+            lp_max_markets_per_family=self.cfg.lp_max_markets_per_family,
             yes_yield_multiplier=self.cfg.yes_yield_multiplier,
             max_volume_24h=self.cfg.max_volume_24h,
             max_day_move=self.cfg.max_day_move,
