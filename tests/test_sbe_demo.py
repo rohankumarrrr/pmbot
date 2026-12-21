@@ -844,3 +844,61 @@ def test_lp_family_counts_include_held_inventory(tmp_path):
         runner.store.close()
 
 
+def test_halted_reconcile_still_clears_settled_positions(tmp_path):
+    from pmbot.sbe_live import LiveRiskGuard
+
+    pem = _pem()
+    db_path = tmp_path / "halted_settle.sqlite"
+    guard = LiveRiskGuard(db_path, initial_bankroll_usd=250.0, max_drawdown=0.20)
+    guard.halt("drawdown: equity 199.00 < floor 200.00")
+
+    class StubClient(KalshiClient):
+        def get(self, path: str, **params):
+            if path == "/portfolio/orders":
+                return {"orders": []}
+            if path == "/portfolio/fills":
+                return {"fills": []}
+            return {}
+
+        def balance(self):
+            return {"balance": 15343, "portfolio_value": 4400}
+
+        def positions(self):
+            return [{"ticker": "KXRT-JUM-35", "position_fp": "-50.0"}]
+
+    async def run() -> None:
+        sc = StubClient(DEMO, key_id="demo-k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(
+            DEMO,
+            key_id="demo-k",
+            private_key_pem=pem,
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"orders": []})),
+        )
+        runner = SBEDemoGateRunner(
+            DemoGateConfig(db_path=str(db_path)),
+            sync_client=sc,
+            executor=ex,
+            risk_guard=guard,
+        )
+        try:
+            runner._halt_shutdown_done = True
+            runner.net_positions["KXHIGHCHI-26DEC19-B42.5"] = -16.0
+            runner.open_inventory_cost["KXHIGHCHI-26DEC19-B42.5"] = 14.40
+            runner.net_positions["KXRT-JUM-35"] = -50.0
+            runner.open_inventory_cost["KXRT-JUM-35"] = 9.50
+            await runner._reconcile_once()
+            assert runner.net_positions["KXHIGHCHI-26DEC19-B42.5"] == 0.0
+            assert "KXHIGHCHI-26DEC19-B42.5" not in runner.open_inventory_cost
+            assert runner.net_positions["KXRT-JUM-35"] == -50.0
+            assert runner._total_open_inventory_cost() == 9.50
+            assert guard.halted_reason is not None
+        finally:
+            await ex.aclose()
+            sc.close()
+            runner.store.close()
+            guard.close()
+
+    asyncio.run(run())
+
+
+

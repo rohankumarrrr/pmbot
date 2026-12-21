@@ -1779,15 +1779,19 @@ class SBEDemoGateRunner:
             ("KXHIGH", "KXLOW", "KXRAIN", "KXBTCD", "KXBTC-", "KXETHD", "KXETH-", "KXSOLD", "KXSOL-")
         )
 
-    async def _unwind_open_inventory(self, ex_positions: dict[str, float] | None) -> None:
-        """Place Feil-Nendel logit-space passive closing offers for open `sbe-*` LIP Demo positions."""
+    def _sync_settled_positions(self, ex_positions: dict[str, float] | None) -> None:
         if ex_positions is None:
             return
-        # Clear any locally tracked position that settled or closed on exchange
         for t in list(self.net_positions.keys()):
             if abs(self.net_positions[t]) >= 0.5 and abs(ex_positions.get(t, 0.0)) < 0.5:
                 self.net_positions[t] = 0.0
                 self.open_inventory_cost.pop(t, None)
+
+    async def _unwind_open_inventory(self, ex_positions: dict[str, float] | None) -> None:
+        """Place Feil-Nendel logit-space passive closing offers for open `sbe-*` LIP Demo positions."""
+        if ex_positions is None:
+            return
+        self._sync_settled_positions(ex_positions)
 
         active_closing_orders = [o for o in self.live_orders.values() if o.closing]
         active_closing = {o.ticker for o in active_closing_orders}
@@ -1930,6 +1934,7 @@ class SBEDemoGateRunner:
                 ts=now_ts,
             )
         self._last_fill_sync_ts = now_ts
+        self._sync_settled_positions(ex_positions)
         self._sync_rfq_held_settlements(ex_positions, now_ts)
 
         local_settled = {
