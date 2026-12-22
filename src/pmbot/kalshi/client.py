@@ -279,7 +279,7 @@ class KalshiClient:
         return self.request("DELETE", f"/portfolio/events/orders/{order_id}", auth=True)
 
     def cancel_all(self, subaccount: int | None = None) -> Any:
-        return self.request("DELETE", "/portfolio/events/orders", params={"subaccount": subaccount}, auth=True)
+        return self.request("DELETE", "/portfolio/events/orders", params={"subaccount": subaccount}, auth=True, retry=False)
 
     def create_order_group(self, contracts_limit: int, subaccount: int | None = None) -> dict:
         body: dict[str, Any] = {"contracts_limit": contracts_limit}

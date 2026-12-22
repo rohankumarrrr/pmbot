@@ -232,8 +232,10 @@ class KalshiBroker(_Base):
                 ticker, book_side, contracts, yes_price, coid, post_only=True,
                 expiration_ts=expires, order_group_id=self.order_group(), subaccount=self.subaccount)
         except KalshiError as e:
-            if e.code == "order_already_exists":   # an earlier attempt got through
+            if e.code == "order_already_exists":
                 self._set_status(coid, "resting")
+                return coid
+            if e.code == "order_in_progress":
                 return coid
             self._set_status(coid, "rejected")
             self.ledger.risk_event("order_rejected", f"{ticker} {side}@{price}: {e}")

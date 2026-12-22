@@ -496,7 +496,7 @@ class AsyncKalshiExecutor:
             "/portfolio/events/orders",
             token_cost=self.tokens_per_write,
             params={"subaccount": sub},
-            retry=True,
+            retry=False,
         )
 
     async def amend_order(

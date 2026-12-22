@@ -913,6 +913,34 @@ def test_async_exec_batch_chunking_token_cost_and_cancel_all():
     assert cancel_all_call == [{"subaccount": "3"}]
 
 
+def test_async_exec_cancel_all_is_never_retried():
+    pub_key, pem = _make_ed25519_keypair()
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        ts = request.headers["KALSHI-ACCESS-TIMESTAMP"]
+        sig = request.headers["KALSHI-ACCESS-SIGNATURE"]
+        pub_key.verify(base64.b64decode(sig), f"{ts}{request.method}{request.url.path}".encode())
+        attempts += 1
+        return httpx.Response(429, json={"error": {"code": "too_many_requests"}})
+
+    async def run() -> None:
+        async with AsyncKalshiExecutor(
+            "https://mock.kalshi.local",
+            "test-key-id",
+            pem,
+            subaccount=2,
+            transport=httpx.MockTransport(handler),
+        ) as executor:
+            with pytest.raises(KalshiError) as exc_info:
+                await executor.cancel_all()
+            assert exc_info.value.status == 429
+
+    asyncio.run(run())
+    assert attempts == 1
+
+
 def test_async_exec_order_group_lifecycle():
     pub_key, pem = _make_ed25519_keypair()
     calls: list[tuple[str, str, dict | None]] = []

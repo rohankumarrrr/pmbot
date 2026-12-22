@@ -328,3 +328,41 @@ def test_a_renewal_the_exchange_refuses_leaves_the_order_to_lapse(rig):
     assert broker.renew() == 0                                          # no exception: lapsing is the safe direction
     assert ledger.one("SELECT expires_ts FROM orders")["expires_ts"] == before
     assert ledger.one("SELECT kind FROM risk_events ORDER BY id DESC LIMIT 1")["kind"] == "lease_renew_failed"
+
+
+def test_order_in_progress_leaves_order_submitting_for_sync(rig):
+    exchange, broker, ledger = rig
+    base_handler = exchange.handler
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path == f"{P}/portfolio/events/orders":
+            resp = base_handler(req)
+            assert resp.status_code == 201
+            return httpx.Response(409, json={"error": {"code": "order_in_progress"}})
+        return base_handler(req)
+
+    broker.client._http = httpx.Client(base_url="https://fake.exchange", transport=httpx.MockTransport(handler))
+    coid = broker.place("d-inprog", "T-1", "yes", 0.40, 10, 3600)
+    assert coid == client_order_id("d-inprog")
+    assert status(ledger, "d-inprog") == "submitting"
+    assert ledger.one("SELECT COUNT(*) AS n FROM risk_events WHERE kind='order_rejected'")["n"] == 0
+    broker.sync()
+    assert status(ledger, "d-inprog") == "resting"
+
+
+def test_cancel_all_is_never_retried(rig):
+    exchange, broker, ledger = rig
+    attempts = 0
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if req.method == "DELETE" and req.url.path == f"{P}/portfolio/events/orders":
+            attempts += 1
+            return httpx.Response(429, json={"error": {"code": "too_many_requests"}})
+        return exchange.handler(req)
+
+    broker.client._http = httpx.Client(base_url="https://fake.exchange", transport=httpx.MockTransport(handler))
+    with pytest.raises(KalshiError) as exc_info:
+        broker.client.cancel_all(subaccount=0)
+    assert exc_info.value.status == 429
+    assert attempts == 1
