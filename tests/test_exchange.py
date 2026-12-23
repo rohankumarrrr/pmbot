@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from pmbot.execution.brokers import KalshiBroker, client_order_id
-from pmbot.kalshi.client import KalshiClient, KalshiError
+from pmbot.kalshi.client import DEMO, DEMO_READ, PROD, PROD_READ, KalshiClient, KalshiError, resolve_read_base_url
 from pmbot.ledger.db import Ledger
 
 P = "/trade-api/v2"
@@ -366,3 +366,65 @@ def test_cancel_all_is_never_retried(rig):
         broker.client.cancel_all(subaccount=0)
     assert exc_info.value.status == 429
     assert attempts == 1
+
+
+def test_kalshi_client_routes_gets_to_dedicated_read_hosts_and_writes_to_trading_hosts():
+    assert resolve_read_base_url(PROD) == PROD_READ
+    assert resolve_read_base_url("https://api.elections.kalshi.com/") == PROD_READ
+    assert resolve_read_base_url(DEMO) == DEMO_READ
+    assert resolve_read_base_url("https://demo-api.kalshi.co") == DEMO_READ
+    assert resolve_read_base_url("https://fake.exchange/") == "https://fake.exchange"
+    assert resolve_read_base_url(PROD, "https://custom-read.local/") == "https://custom-read.local"
+
+    key = Ed25519PrivateKey.generate()
+    pub = key.public_key()
+    pem = key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
+
+    for base_url, expected_read_url in ((PROD, PROD_READ), (DEMO, DEMO_READ)):
+        seen: list[tuple[str, str, str]] = []
+        get_attempts = 0
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            nonlocal get_attempts
+            seen.append((req.method, f"{req.url.scheme}://{req.url.host}", req.url.path))
+            if "KALSHI-ACCESS-SIGNATURE" in req.headers:
+                ts = req.headers["KALSHI-ACCESS-TIMESTAMP"]
+                sig = req.headers["KALSHI-ACCESS-SIGNATURE"]
+                pub.verify(base64.b64decode(sig), f"{ts}{req.method}{req.url.path}".encode())
+            if req.method == "GET" and req.url.path == f"{P}/portfolio/balance":
+                get_attempts += 1
+                if get_attempts == 1:
+                    return httpx.Response(429, json={"error": {"code": "too_many_requests"}})
+                return httpx.Response(200, json={"balance": 10000})
+            if req.method == "GET" and req.url.path == f"{P}/exchange/status":
+                return httpx.Response(200, json={"exchange_active": True})
+            if req.method == "POST" and req.url.path == f"{P}/portfolio/order_groups/create":
+                return httpx.Response(201, json={"order_group_id": "grp-1"})
+            if req.method == "DELETE" and req.url.path == f"{P}/portfolio/events/orders/ord-1":
+                return httpx.Response(200, json={})
+            return httpx.Response(404)
+
+        client = KalshiClient(
+            base_url,
+            "key-1",
+            pem,
+            max_rps=1000,
+            max_retries=2,
+            transport=httpx.MockTransport(handler),
+        )
+        assert client.base_url == base_url
+        assert client.read_base_url == expected_read_url
+        assert client._read_http is not None
+        assert client.exchange_status() == {"exchange_active": True}
+        assert client.balance() == {"balance": 10000}
+        assert client.create_order_group(10) == {"order_group_id": "grp-1"}
+        assert client.cancel_order("ord-1") == {}
+        client.close()
+        assert client._http.is_closed and client._read_http.is_closed
+        assert seen == [
+            ("GET", expected_read_url, f"{P}/exchange/status"),
+            ("GET", expected_read_url, f"{P}/portfolio/balance"),
+            ("GET", expected_read_url, f"{P}/portfolio/balance"),
+            ("POST", base_url, f"{P}/portfolio/order_groups/create"),
+            ("DELETE", base_url, f"{P}/portfolio/events/orders/ord-1"),
+        ]

@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from .client import API_PREFIX, DEMO, PROD, RETRY_STATUS, KalshiError
+from .client import API_PREFIX, DEMO, DEMO_READ, PROD, PROD_READ, RETRY_STATUS, KalshiError, resolve_read_base_url
 from .fees import MAKER_SHARE, fee_rate
 
 ADVANCED_WRITE_REFILL_PER_SEC = 300.0
@@ -280,11 +280,13 @@ class AsyncKalshiExecutor:
         max_batch_create: int = DEFAULT_MAX_BATCH_CREATE,
         max_batch_cancel: int = DEFAULT_MAX_BATCH_CANCEL,
         max_cancel_retries: int = 3,
+        read_base_url: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         wall_clock: Callable[[], float] = time.time,
         sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
         self.base_url = base_url.rstrip("/")
+        self.read_base_url = resolve_read_base_url(self.base_url, read_base_url)
         self.key_id = key_id
         self.subaccount = subaccount
         self.order_group_id = order_group_id
@@ -310,12 +312,25 @@ class AsyncKalshiExecutor:
             max_orders_per_hour=max_orders_per_hour,
             wall_clock=wall_clock,
         )
+        default_headers = {"Accept": "application/json", "User-Agent": "pmbot-async/0.2"}
+        limits = httpx.Limits(max_connections=32, max_keepalive_connections=16)
         self._http = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=timeout,
             transport=transport,
-            headers={"Accept": "application/json", "User-Agent": "pmbot-async/0.2"},
-            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            headers=default_headers,
+            limits=limits,
+        )
+        self._read_http = (
+            httpx.AsyncClient(
+                base_url=self.read_base_url,
+                timeout=timeout,
+                transport=transport,
+                headers=default_headers,
+                limits=limits,
+            )
+            if self.read_base_url != self.base_url
+            else None
         )
 
     @classmethod
@@ -328,6 +343,8 @@ class AsyncKalshiExecutor:
 
     async def aclose(self) -> None:
         await self._http.aclose()
+        if self._read_http is not None:
+            await self._read_http.aclose()
 
     async def __aenter__(self) -> "AsyncKalshiExecutor":
         return self
@@ -542,10 +559,11 @@ class AsyncKalshiExecutor:
         full = API_PREFIX + path
         clean_params = {k: v for k, v in (params or {}).items() if v not in (None, "")}
         attempts = self.max_cancel_retries if retry else 1
+        http = self._read_http if self._read_http is not None else self._http
         for attempt in range(attempts):
             headers = self._auth_headers("GET", full) if auth else None
             try:
-                response = await self._http.request(
+                response = await http.request(
                     "GET",
                     full,
                     params=clean_params or None,
@@ -712,11 +730,13 @@ __all__ = [
     "AsyncKalshiExecutor",
     "BatchCancelItem",
     "DEMO",
+    "DEMO_READ",
     "FeeGuardViolation",
     "HourlyOrderLimiter",
     "OrderRateLimitError",
     "OrderRequest",
     "PROD",
+    "PROD_READ",
     "WriteTokenBucket",
     "is_zero_maker_fee",
 ]

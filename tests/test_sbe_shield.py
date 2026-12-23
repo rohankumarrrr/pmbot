@@ -16,10 +16,14 @@ from pmbot.kalshi.async_exec import (
     ADVANCED_WRITE_REFILL_PER_SEC,
     AsyncKalshiExecutor,
     BatchCancelItem,
+    DEMO,
+    DEMO_READ,
     FeeGuardViolation,
     HourlyOrderLimiter,
     OrderRateLimitError,
     OrderRequest,
+    PROD,
+    PROD_READ,
     WriteTokenBucket,
     is_zero_maker_fee,
 )
@@ -1057,5 +1061,47 @@ def test_async_exec_maker_fee_guard_and_read_isolation():
             assert bucket.available() == pytest.approx(900.0)
 
     asyncio.run(run())
+
+
+def test_async_exec_routes_reads_to_dedicated_read_hosts_and_writes_to_trading_hosts():
+    pub_key, pem = _make_ed25519_keypair()
+
+    for base_url, expected_read_url in ((PROD, PROD_READ), (DEMO, DEMO_READ)):
+        seen: list[tuple[str, str, str]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.method, f"{request.url.scheme}://{request.url.host}", request.url.path))
+            if "KALSHI-ACCESS-SIGNATURE" in request.headers:
+                ts = request.headers["KALSHI-ACCESS-TIMESTAMP"]
+                sig = request.headers["KALSHI-ACCESS-SIGNATURE"]
+                pub_key.verify(base64.b64decode(sig), f"{ts}{request.method}{request.url.path}".encode())
+            if request.method == "GET" and request.url.path == f"{API_PREFIX}/series/KXHIGHNY":
+                return httpx.Response(200, json={"series": {"ticker": "KXHIGHNY", "fee_type": "quadratic"}})
+            if request.method == "POST" and request.url.path == f"{API_PREFIX}/portfolio/order_groups/create":
+                return httpx.Response(201, json={"order_group_id": "og-99"})
+            return httpx.Response(404)
+
+        async def run() -> None:
+            async with AsyncKalshiExecutor(
+                base_url,
+                "test-key-id",
+                pem,
+                subaccount=2,
+                transport=httpx.MockTransport(handler),
+            ) as executor:
+                assert executor.base_url == base_url
+                assert executor.read_base_url == expected_read_url
+                assert executor._read_http is not None
+                meta = await executor.get_series("KXHIGHNY")
+                assert meta["ticker"] == "KXHIGHNY"
+                og = await executor.create_order_group(10)
+                assert og["order_group_id"] == "og-99"
+            assert executor._http.is_closed and executor._read_http.is_closed
+
+        asyncio.run(run())
+        assert seen == [
+            ("GET", expected_read_url, f"{API_PREFIX}/series/KXHIGHNY"),
+            ("POST", base_url, f"{API_PREFIX}/portfolio/order_groups/create"),
+        ]
 
 

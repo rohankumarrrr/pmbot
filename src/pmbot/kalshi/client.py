@@ -21,9 +21,25 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 PROD = "https://external-api.kalshi.com"
 DEMO = "https://external-api.demo.kalshi.co"
+PROD_READ = "https://external-api-read.kalshi.com"
+DEMO_READ = "https://external-api-read.demo.kalshi.co"
 API_PREFIX = "/trade-api/v2"
 
+_READ_BASE_URLS = {
+    PROD: PROD_READ,
+    "https://api.elections.kalshi.com": PROD_READ,
+    DEMO: DEMO_READ,
+    "https://demo-api.kalshi.co": DEMO_READ,
+}
+
 RETRY_STATUS = {429, 500, 502, 503, 504}
+
+
+def resolve_read_base_url(base_url: str, read_base_url: str | None = None) -> str:
+    if read_base_url is not None:
+        return read_base_url.rstrip("/")
+    clean = base_url.rstrip("/")
+    return _READ_BASE_URLS.get(clean, clean)
 
 
 class KalshiError(Exception):
@@ -61,8 +77,11 @@ class KalshiClient:
         timeout: float = 30.0,
         max_retries: int = 8,
         max_rps: float = 8.0,
+        read_base_url: str | None = None,
+        transport: httpx.BaseTransport | None = None,
     ):
         self.base_url = base_url.rstrip("/")
+        self.read_base_url = resolve_read_base_url(self.base_url, read_base_url)
         self.key_id = key_id
         # Set when the key is restricted to one subaccount: every portfolio read then names it, because
         # the exchange otherwise answers for the primary account (balance, positions) or all of them.
@@ -77,10 +96,22 @@ class KalshiClient:
         self._min_interval = 1.0 / max_rps
         self._next_slot = 0.0
         self._slot_lock = threading.Lock()
+        default_headers = {"Accept": "application/json", "User-Agent": "pmbot/0.1"}
         self._http = httpx.Client(
             base_url=self.base_url,
             timeout=timeout,
-            headers={"Accept": "application/json", "User-Agent": "pmbot/0.1"},
+            transport=transport,
+            headers=default_headers,
+        )
+        self._read_http = (
+            httpx.Client(
+                base_url=self.read_base_url,
+                timeout=timeout,
+                transport=transport,
+                headers=default_headers,
+            )
+            if self.read_base_url != self.base_url
+            else None
         )
 
     @classmethod
@@ -93,6 +124,8 @@ class KalshiClient:
 
     def close(self) -> None:
         self._http.close()
+        if self._read_http is not None:
+            self._read_http.close()
 
     # --- signing -----------------------------------------------------------
 
@@ -141,11 +174,12 @@ class KalshiClient:
         if json is None and method in ("POST", "PUT"):
             json = {}       # the exchange rejects body-less writes with invalid_content_type
         attempts = self.max_retries if retry else 1
+        http = self._read_http if (method.upper() == "GET" and self._read_http is not None) else self._http
         for attempt in range(attempts):
             self._throttle()
             headers = self._auth_headers(method, full) if auth else {}
             try:
-                r = self._http.request(method, full, params=params, json=json, headers=headers)
+                r = http.request(method, full, params=params, json=json, headers=headers)
             except httpx.TransportError:
                 if attempt == attempts - 1:
                     raise
