@@ -1438,3 +1438,80 @@ def test_live_runner_caps_lip_to_one_market_per_family(tmp_path):
 
     asyncio.run(scenario())
 
+
+def test_live_runner_denylists_bursty_lip_families_by_default(tmp_path):
+    from pmbot import catalog, lp
+
+    pem = _pem()
+    cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "live_deny.sqlite"), bankroll_usd=250.0)
+    expected = ("KXRT-", "KXTRUTHSOCIAL-", "KXAPRPOTUS-", "KXTRUMPPHOTO-")
+    assert cfg.lp_exclude_families == expected
+
+    async def scenario() -> None:
+        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(
+            DEMO,
+            key_id="k",
+            private_key_pem=pem,
+            transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"orders": []})),
+        )
+        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        inner = live.build_execution_runner()
+        try:
+            assert inner.cfg.lp_exclude_families == expected
+            lp_cfg = inner._build_prod_lp_cfg()
+            assert lp_cfg.get("exclude_families") == list(expected)
+            now_ts = 1_800_000_000.0
+            for ticker, blocked in (
+                ("KXRT-JUM-30", True),
+                ("KXTRUTHSOCIAL-26DEC24-1", True),
+                ("KXAPRPOTUS-26DEC28", True),
+                ("KXTRUMPPHOTO-26DEC24", True),
+                ("KXCLEAN-26DEC31", False),
+            ):
+                prog = lp.Program(
+                    ticker=ticker,
+                    series_ticker=ticker.split("-", 1)[0],
+                    reward_day=100.0,
+                    target=100.0,
+                    discount=0.9,
+                    start_ts=now_ts - 3600.0,
+                    end_ts=now_ts + 86400.0 * 7,
+                )
+                quote = catalog.Quote(
+                    ticker=ticker,
+                    event_ticker=ticker,
+                    series_ticker=ticker.split("-", 1)[0],
+                    category="Economics",
+                    fee_type="quadratic",
+                    fee_multiplier=1.0,
+                    title="t",
+                    yes_sub_title="y",
+                    mutually_exclusive=False,
+                    n_event_markets=1,
+                    yes_bid=0.45,
+                    yes_ask=0.48,
+                    yes_bid_size=50.0,
+                    yes_ask_size=50.0,
+                    last_price=0.46,
+                    volume=100.0,
+                    volume_24h=100.0,
+                    open_interest=100.0,
+                    open_ts=now_ts - 86400.0,
+                    close_ts=now_ts + 86400.0 * 10,
+                    expected_expiration_ts=now_ts + 86400.0 * 10,
+                    can_close_early=False,
+                    rules="",
+                    price_ranges=[(0.01, 0.99, 0.01)],
+                    previous_price=0.46,
+                    exchange_index=0,
+                )
+                reasons = lp.market_reasons(prog, quote, lp_cfg, now_ts)
+                assert ("family_paused" in reasons) is blocked
+        finally:
+            inner.store.close()
+            await live.aclose()
+
+    asyncio.run(scenario())
+
+

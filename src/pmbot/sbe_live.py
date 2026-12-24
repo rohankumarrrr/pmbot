@@ -108,6 +108,12 @@ class LiveSBEConfig:
     prefer_no_side: bool = True
     lp_no_only: bool = True
     lp_max_markets_per_family: int = 1
+    lp_exclude_families: tuple[str, ...] = (
+        "KXRT-",
+        "KXTRUTHSOCIAL-",
+        "KXAPRPOTUS-",
+        "KXTRUMPPHOTO-",
+    )
     yes_yield_multiplier: float = 3.0
     max_volume_24h: float = 2000.0
     max_day_move: float = 0.08
@@ -530,6 +536,7 @@ class SBELiveRunner:
             prefer_no_side=self.cfg.prefer_no_side,
             lp_no_only=self.cfg.lp_no_only,
             lp_max_markets_per_family=self.cfg.lp_max_markets_per_family,
+            lp_exclude_families=self.cfg.lp_exclude_families,
             yes_yield_multiplier=self.cfg.yes_yield_multiplier,
             max_volume_24h=self.cfg.max_volume_24h,
             max_day_move=self.cfg.max_day_move,

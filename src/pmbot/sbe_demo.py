@@ -49,7 +49,7 @@ from .kalshi.async_exec import (
     FeeGuardViolation,
     OrderRequest,
 )
-from .kalshi.client import KalshiClient, KalshiError, count, dollars
+from .kalshi.client import KalshiClient, KalshiError, RETRY_STATUS, count, dollars
 from .kalshi.ws import ControlMessage, KalshiSBEStream
 from .microstructure import cross_strike_consistency, logit_reservation_price
 from .orderbook import BookManager
@@ -175,6 +175,7 @@ class DemoGateConfig:
     lp_min_hours_left_in_program: float = 6.0
     lp_max_markets_per_family: int = 2
     lp_exclude_categories: tuple[str, ...] = ("Sports", "Crypto", "Mentions")
+    lp_exclude_families: tuple[str, ...] = ()
     lp_yes_min_price: float = 0.35
     # Engine 3 replay-validated gates
     crypto_assets: tuple[str, ...] = ("BTC",)
@@ -735,9 +736,13 @@ def select_weather_execution_candidates(
             continue
         if rep.remaining_hours <= 0.0 or rep.remaining_hours > max_remaining_hours:
             continue
-        if max_ladder_disagreement is not None and rep.ladder_gap > max_ladder_disagreement + 1e-9:
-            continue
         for sig in rep.signals:
+            if (
+                max_ladder_disagreement is not None
+                and sig.hard_bound_state != "dead"
+                and rep.ladder_gap > max_ladder_disagreement + 1e-9
+            ):
+                continue
             if (
                 open_max_remaining_hours is not None
                 and sig.hard_bound_state == "open"
@@ -889,6 +894,7 @@ class SBEDemoGateRunner:
         self._last_trade_ts: dict[str, float] = {}
         self._last_opening_fill_ts: dict[str, float] = {}
         self._last_any_fill_ts: float = 0.0
+        self._last_place_error_status: int | None = None
         self._main_ws: KalshiSBEStream | None = None
         self._feeds_ws: KalshiSBEStream | None = None
 
@@ -1069,9 +1075,11 @@ class SBEDemoGateRunner:
             exchange_index=exchange_index if exchange_index != 0 else None,
         )
         t0 = time.perf_counter()
+        self._last_place_error_status = None
         try:
             resp = await self.executor.create_order(req)
         except Exception as exc:
+            self._last_place_error_status = exc.status if isinstance(exc, KalshiError) else None
             self.store.log_event("order_rejected", {"engine": engine, "ticker": ticker, "side": side, "price": price, "err": (str(exc) or repr(exc))[:300]})
             self.store.commit()
             return None
@@ -1284,7 +1292,7 @@ class SBEDemoGateRunner:
                 "keep_committed_while_accrued": True,
                 "stay_until_payout": True,
                 "exclude_categories": list(self.cfg.lp_exclude_categories),
-                "exclude_families": [],
+                "exclude_families": list(self.cfg.lp_exclude_families),
                 "min_bid_price": self.cfg.min_bid_price,
                 "max_markets_per_family": self.cfg.lp_max_markets_per_family,
                 "family_prefix_len": self.cfg.shield.family_prefix_len,
@@ -1482,6 +1490,8 @@ class SBEDemoGateRunner:
                             spent_this_pass += risk
                             if ticker not in self._subscribed_tickers:
                                 new_tickers.append(ticker)
+                        elif self._last_place_error_status in RETRY_STATUS:
+                            break
                     if new_tickers and main_ws.connected:
                         await main_ws.subscribe(["orderbook_delta", "trade"], market_tickers=new_tickers)
                         self._subscribed_tickers.update(new_tickers)
@@ -1506,7 +1516,10 @@ class SBEDemoGateRunner:
                     shard2_bal = self._shard_balances.get(2, 0.0)
                     active_cry = [o for o in self.live_orders.values() if o.engine == "cry"]
                     held = {o.ticker for o in self.live_orders.values()}
+                    transient_err = False
                     for surf in surfaces:
+                        if transient_err:
+                            break
                         approved = filter_crypto_surface_with_replay_gates(
                             surf,
                             allowed_assets=self.cfg.crypto_assets,
@@ -1553,6 +1566,9 @@ class SBEDemoGateRunner:
                                 if opp.ticker not in self._subscribed_tickers and main_ws.connected:
                                     await main_ws.subscribe(["trade"], market_tickers=[opp.ticker])
                                     self._subscribed_tickers.add(opp.ticker)
+                            elif self._last_place_error_status in RETRY_STATUS:
+                                transient_err = True
+                                break
             except Exception as exc:
                 self.store.log_event("crypto_loop_error", repr(exc))
                 self.store.commit()
@@ -1667,6 +1683,8 @@ class SBEDemoGateRunner:
                             self.weather_orders_placed += 1
                             if sig.ticker not in self._subscribed_tickers:
                                 new_tickers.append(sig.ticker)
+                        elif self._last_place_error_status in RETRY_STATUS:
+                            break
                     if new_tickers and main_ws.connected:
                         await main_ws.subscribe(["orderbook_delta", "trade"], market_tickers=new_tickers)
                         self._subscribed_tickers.update(new_tickers)

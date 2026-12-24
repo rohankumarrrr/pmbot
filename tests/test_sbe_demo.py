@@ -901,4 +901,107 @@ def test_halted_reconcile_still_clears_settled_positions(tmp_path):
     asyncio.run(run())
 
 
+def test_weather_ladder_disagreement_exempts_dead_brackets_without_sensor_anomaly():
+    import dataclasses
+    import datetime as dt
+
+    station = weather_anchor.STATIONS_BY_ICAO["KMIA"]
+    target_date = dt.date(2026, 12, 16)
+    _, end_ts = weather_anchor.climate_day_window_utc(target_date, station.lst_utc_offset_hours)
+    now_ts = end_ts - 4.0 * 3600.0
+    summary = weather_anchor.DailyObservationSummary(
+        icao="KMIA",
+        target_date=target_date,
+        observed_max_f=70.0,
+        observed_min_f=64.0,
+        latest_temp_f=69.5,
+        latest_obs_ts=now_ts - 300.0,
+        obs_count=18,
+        has_24h_summary=False,
+        total_precip_in=0.0,
+    )
+    forecast_hourly = [(now_ts + 3600.0, 70.5)]
+    brackets = [
+        weather_anchor.WeatherBracket("KXHIGHMIA-26DEC16-B67.5", "KXHIGHMIA-26DEC16", "KXHIGHMIA", "high", "between", 67.0, 68.0, 0.01, 0.02),
+        weather_anchor.WeatherBracket("KXHIGHMIA-26DEC16-B73.5", "KXHIGHMIA-26DEC16", "KXHIGHMIA", "high", "between", 73.0, 74.0, 0.03, 0.08),
+        weather_anchor.WeatherBracket("KXHIGHMIA-26DEC16-B71.5", "KXHIGHMIA-26DEC16", "KXHIGHMIA", "high", "between", 71.0, 72.0, 0.88, 0.95),
+    ]
+    rep = weather_anchor.evaluate_weather_event(
+        brackets,
+        station,
+        target_date,
+        summary,
+        now_ts=now_ts,
+        forecast_hourly=forecast_hourly,
+    )
+    sig_dead = next(s for s in rep.signals if s.ticker.endswith("B67.5"))
+    assert sig_dead.hard_bound_state == "dead"
+    assert rep.ladder_gap > 0.40
+    assert not rep.has_sensor_anomaly
+
+    gated = select_weather_execution_candidates(
+        [rep],
+        open_max_remaining_hours=None,
+        max_market_disagreement=0.12,
+        max_ladder_disagreement=0.12,
+    )
+    assert [s.ticker for s, _, _, _ in gated] == ["KXHIGHMIA-26DEC16-B67.5"]
+
+    anom_rep = dataclasses.replace(rep, has_sensor_anomaly=True)
+    assert (
+        select_weather_execution_candidates(
+            [anom_rep],
+            open_max_remaining_hours=None,
+            max_market_disagreement=0.12,
+            max_ladder_disagreement=0.12,
+        )
+        == []
+    )
+
+
+def test_lp_refresh_loop_bails_early_on_transient_503(tmp_path):
+    pem = _pem()
+    db_path = tmp_path / "lp_503.sqlite"
+    post_calls: list[str] = []
+    stop_event = asyncio.Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and "/orders" in request.url.path:
+            post_calls.append(request.url.path)
+            stop_event.set()
+            return httpx.Response(503, text="service unavailable")
+        return httpx.Response(200, json={"orders": []})
+
+    class StubWS:
+        connected = False
+
+    async def run() -> None:
+        sc = KalshiClient(DEMO, key_id="demo-k", private_key_pem=pem)
+        ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
+        runner = SBEDemoGateRunner(
+            DemoGateConfig(db_path=str(db_path), bankroll_usd=200.0, min_free_cash_usd=10.0, lp_refresh_s=0.05),
+            sync_client=sc,
+            executor=ex,
+        )
+        try:
+            runner._refresh_balances_sync = lambda: {0: 500.0}
+            runner._select_demo_lip_candidates_sync = lambda: [
+                (f"KXMKT-503-{i}", "no", 0.50, 4.0, 0.10 - 0.01 * i) for i in range(5)
+            ]
+            await runner._lp_refresh_loop(StubWS(), stop_event)
+            assert len(post_calls) == 1
+            assert runner._last_place_error_status == 503
+            rej = runner.store.con.execute(
+                "SELECT COUNT(*) FROM sbe_demo_events WHERE kind = 'order_rejected'"
+            ).fetchone()[0]
+            assert rej == 1
+        finally:
+            await ex.aclose()
+            sc.close()
+            runner.store.close()
+
+    asyncio.run(run())
+
+
+
 
