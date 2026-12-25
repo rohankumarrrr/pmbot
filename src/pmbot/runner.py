@@ -14,7 +14,7 @@ from .execution.brokers import Broker, KalshiBroker, ShadowBroker
 from .kalshi.client import DEMO, PROD, KalshiClient
 from .kalshi.fees import fee_per_contract
 from .ledger.db import Ledger, new_id, now
-from .llm.pipeline import PIPELINE_VERSION, EventForecast, Forecaster
+from .llm.pipeline import FAILED, PIPELINE_VERSION, EventForecast, Forecaster
 from .lp_runner import LiquidityProvider
 from .portfolio import account, mark_to_market
 from .risk import RiskManager
@@ -197,11 +197,11 @@ class Runner:
         Slots are paced: at most `max_events_per_cycle` forecasts per equal share of the day, so the
         budget is spread across the day instead of being spent in its first hour. Runs that were
         skipped (screened out, rules unclear) cost almost nothing and do not use a slot; the dollar
-        cap still counts them.
+        cap still counts them. Runs that failed use a slot, so an outage cannot run through every event.
         """
         f = self.cfg.forecast
         pace_s = 86400 * f.max_events_per_cycle / f.daily_event_budget
-        made = "SELECT COUNT(*) AS n FROM forecast_runs WHERE skipped IS NULL AND created_ts>?"
+        made = f"SELECT COUNT(*) AS n FROM forecast_runs WHERE (skipped IS NULL OR skipped LIKE '{FAILED}%') AND created_ts>?"
         in_day = self.ledger.one(made, [now() - 86400])["n"]
         in_pace = self.ledger.one(made, [now() - pace_s])["n"]
         spent = self.ledger.one("SELECT COALESCE(SUM(cost_usd),0) AS c FROM forecast_runs WHERE created_ts>?", [now() - 86400])["c"]
@@ -253,6 +253,8 @@ class Runner:
             stats["forecast_cost"] += fc.cost_usd
             log(f"forecast {cand.event_ticker} ${fc.cost_usd:.2f}", fc.skipped or "ok")
             if fc.skipped:
+                if fc.skipped.startswith(FAILED):
+                    self.ledger.risk_event("forecast_error", f"{cand.event_ticker}: {fc.skipped.removeprefix(FAILED)}")
                 continue
             # Research takes minutes: re-read prices before deciding.
             fresh = self.refresh(cand.quotes)

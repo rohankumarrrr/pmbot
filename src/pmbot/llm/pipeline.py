@@ -88,6 +88,9 @@ FORECAST_SCHEMA = {
 }
 
 
+FAILED = "error:"
+
+
 @dataclass
 class EventForecast:
     event_ticker: str
@@ -96,6 +99,11 @@ class EventForecast:
     samples: list[dict[str, Any]] = field(default_factory=list)   # {model, sample_idx, probs{ticker: p}, reasoning, cost, duration}
     cost_usd: float = 0.0
     skipped: str | None = None
+
+    def failed(self, error: LLMError) -> "EventForecast":
+        self.skipped = FAILED + str(error)[:300]
+        self.cost_usd += error.cost_usd
+        return self
 
     def median(self, ticker: str) -> float | None:
         ps = [s["probs"][ticker] for s in self.samples if ticker in s["probs"]]
@@ -182,7 +190,10 @@ class Forecaster:
     def run(self, quotes: list[Quote], skip_screen: bool = False) -> EventForecast:
         out = EventForecast(event_ticker=quotes[0].event_ticker, screen=None, dossier=None)
         if not skip_screen:
-            s = self.screen(quotes)
+            try:
+                s = self.screen(quotes)
+            except LLMError as e:
+                return out.failed(e)
             out.screen, out.cost_usd = s.data, out.cost_usd + s.cost_usd
             if not s.data["forecastable"] or not s.data["rules_clear"]:
                 out.skipped = "screen:" + ("not_forecastable" if not s.data["forecastable"] else "rules_unclear")
@@ -190,7 +201,10 @@ class Forecaster:
             if s.data["information_edge"] < self.min_information_edge:
                 out.skipped = "screen:no_information_edge"
                 return out
-        r = self.research(quotes)
+        try:
+            r = self.research(quotes)
+        except LLMError as e:
+            return out.failed(e)
         out.dossier = {**r.data, "_model": r.model, "_cost_usd": r.cost_usd, "_duration_s": r.duration_s}
         out.cost_usd += r.cost_usd
         status = r.data["resolution"]["already_determined"]
@@ -204,6 +218,7 @@ class Forecaster:
                     f = self.forecast_once(quotes, r.data, model)
                 except LLMError as e:
                     out.samples.append({"model": model, "sample_idx": i, "probs": {}, "error": str(e)[:200]})
+                    out.cost_usd += e.cost_usd
                     continue
                 probs = {p["ticker"]: min(0.97, max(0.03, float(p["p_yes"])))
                          for p in f.data["probabilities"] if p["ticker"] in tickers}
