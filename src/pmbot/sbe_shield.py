@@ -125,6 +125,11 @@ class TrackedQuote:
     initial_queue_ahead: float
     placed_ts: float
     closing: bool = False
+    filled: float = 0.0
+
+    @property
+    def resting(self) -> float:
+        return max(0.0, self.contracts - self.filled)
 
 
 @dataclass(frozen=True)
@@ -236,14 +241,14 @@ class RealtimeAccrualTracker:
         yes = _sorted_levels(book.yes_levels())
         no = _sorted_levels(book.no_levels())
         mine, other = (yes, no) if quote.side == "yes" else (no, yes)
-        mine_scored = mine if use_in_book else lp.with_order(mine, quote.price, quote.contracts)
+        mine_scored = mine if use_in_book else lp.with_order(mine, quote.price, quote.resting)
         both_qualify = (
-            quote.contracts > 0.0
+            quote.resting > 0.0
             and lp.score_side(mine_scored, program.target, program.discount, tick).qualifies
             and lp.score_side(other, program.target, program.discount, tick).qualifies
         )
         new_share = (
-            lp.my_share(mine, program.target, program.discount, tick, quote.price, quote.contracts, use_in_book)
+            lp.my_share(mine, program.target, program.discount, tick, quote.price, quote.resting, use_in_book)
             if both_qualify
             else 0.0
         )
@@ -370,6 +375,17 @@ class ToxicFlowShield:
             if not family_ids:
                 self._quotes_by_family.pop(quote.family, None)
         return quote
+
+    def record_part_fill(
+        self, client_order_id: str, contracts: float, book: OrderbookView | None, *, now: float | None = None
+    ) -> None:
+        quote = self._quotes.get(client_order_id)
+        if quote is None:
+            return
+        quote.filled += contracts
+        program = self._programs.get(quote.ticker)
+        if book is not None and program is not None and client_order_id not in self._pending_cancels:
+            self.accrual.update(quote, book, program, self.tick_for(quote.ticker), time.time() if now is None else now)
 
     def active_quotes(self, ticker: str | None = None) -> list[TrackedQuote]:
         if ticker is None:

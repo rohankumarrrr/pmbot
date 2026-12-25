@@ -1984,6 +1984,16 @@ class SBEDemoGateRunner:
                 exchange_index=0,
             )
 
+    def _fully_filled_by(self, lo: _LiveOrder, contracts: float, now_ts: float) -> bool:
+        lo.remaining = max(0.0, lo.remaining - contracts)
+        if lo.remaining > EPS:
+            self.shield.record_part_fill(lo.client_order_id, contracts, self.books.get(lo.ticker), now=now_ts)
+            return False
+        self.live_orders.pop(lo.client_order_id, None)
+        self._recently_closed_cids[lo.client_order_id] = now_ts
+        self.shield.remove_quote(lo.client_order_id, now=now_ts)
+        return True
+
     async def _reconcile_once(self) -> None:
         min_ts = max(0, int(self._last_fill_sync_ts) - 120) if self._last_fill_sync_ts > 0 else 0
         pre_reconcile_cids = set(self.live_orders.keys())
@@ -2036,15 +2046,7 @@ class SBEDemoGateRunner:
                 source="rest_reconcile",
             )
             lo = self.live_orders.get(coid)
-            is_fully_filled = lo is None
-            if lo is not None:
-                lo.remaining = max(0.0, lo.remaining - qty)
-                if lo.remaining <= EPS:
-                    is_fully_filled = True
-                    self.live_orders.pop(coid, None)
-                    self._recently_closed_cids[coid] = now_ts
-                    self.shield.remove_quote(coid, now=now_ts)
-            if is_fully_filled:
+            if lo is None or self._fully_filled_by(lo, qty, now_ts):
                 fully_filled_cids_this_pass.add(coid)
                 self.store.mark_order_closed(coid, status="filled", cancel_reason="rest_fill_sync", closed_ts=fts)
         if rest_synced_here > 0:
@@ -2233,11 +2235,7 @@ class SBEDemoGateRunner:
                 source="sbe_fill",
             )
             if lo is not None:
-                lo.remaining = max(0.0, lo.remaining - item.count)
-                if lo.remaining <= EPS:
-                    self.live_orders.pop(coid, None)
-                    self._recently_closed_cids[coid] = now_ts
-                    self.shield.remove_quote(coid, now=now_ts)
+                if self._fully_filled_by(lo, item.count, now_ts):
                     self.store.mark_order_closed(coid, status="filled", closed_ts=now_ts)
                 # Defer LIP unwind to `_unwind_open_inventory()` after `unwind_cooldown_s`
                 # so passive market makers refill post-sweep air pockets instead of fire-selling
