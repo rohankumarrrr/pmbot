@@ -40,6 +40,7 @@ class RiskManager:
         return self.ledger.get_state(f"halted:{self.mode}")
 
     def halt(self, reason: str) -> None:
+        reason = reason or "manual"
         self.ledger.set_state(f"halted:{self.mode}", reason)
         self.ledger.risk_event("halt", f"{self.mode}: {reason}")
 

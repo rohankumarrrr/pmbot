@@ -48,7 +48,7 @@ pmbot lp                    # reward-strategy report
 pmbot dashboard             # write data/dashboard.html: equity, positions, quotes, fills, rewards
 pmbot dashboard-server      # run the live read-only web dashboard (plain-English tabs, live orders and payouts, 2s updates)
 pmbot universe              # events the forecaster would consider
-pmbot halt "reason"         # kill switch: cancel everything and stop
+pmbot halt "reason"         # kill switch: cancel everything and stop; exits non-zero and says why if a cancel was not confirmed
 pmbot resume
 pmbot settings              # reward-strategy settings in force, and what was changed while running
 pmbot set lp.max_markets_per_family 2 --why "reason"    # takes effect on the next cycle, no restart
