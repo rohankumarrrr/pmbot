@@ -105,7 +105,7 @@ def decide(ledger: Ledger, ticker: str, mode="shadow") -> None:
 def bot(exchange: Exchange, clock, halted: str | None = "drawdown: test") -> Runner:
     clock.now, clock.ids = T0, 0
     ledger = Ledger(":memory:")
-    ledger.insert_many("series", [{"ticker": m["event_ticker"].split("-")[0], "category": "Economics", "fee_type": "quadratic",
+    ledger.insert_many("series", [{"ticker": m["event_ticker"].split("-")[0], "category": "Economics", "fee_type": "quadratic", "updated_ts": T0,
                                    "fee_multiplier": 1.0} for m in exchange.markets.values()])
     client = KalshiClient("https://fake.exchange", max_rps=1e9, transport=httpx.MockTransport(exchange.handler))
     catalog.pull_open_quotes(client, ledger)
@@ -369,7 +369,7 @@ def test_a_resume_during_a_halted_cycle_does_not_have_its_order_group_tripped_ag
 
 def test_an_order_that_filled_just_before_the_halt_is_valued_at_todays_price(clock, demo):
     exchange, orders, runner = demo
-    runner.ledger.insert_many("series", [{"ticker": m["event_ticker"].split("-")[0], "category": "Economics", "fee_type": "quadratic",
+    runner.ledger.insert_many("series", [{"ticker": m["event_ticker"].split("-")[0], "category": "Economics", "fee_type": "quadratic", "updated_ts": T0,
                                           "fee_multiplier": 1.0} for m in exchange.markets.values()])
     runner.ledger.execute("DELETE FROM fills")
     runner.ledger.execute("DELETE FROM orders")

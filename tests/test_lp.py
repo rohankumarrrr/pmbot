@@ -362,6 +362,54 @@ def test_rewards_are_counted_once_when_a_step_fails_partway(monkeypatch):
     assert ledger.get_state("lp_last_step:shadow") == clock[0]
 
 
+def test_ended_programs_are_replaced_without_waiting_for_the_hourly_refresh(monkeypatch):
+    provider, _ = sticky_provider()
+    midnight, loads, clock = 1_800_000_000.0, [], [1_800_000_000.0 - 600]
+    monkeypatch.setattr("pmbot.lp_runner.time.time", lambda: clock[0])
+
+    def active_programs(client):
+        loads.append(clock[0])
+        day = 0 if clock[0] < midnight else 1
+        return {"T-1": program(start_ts=midnight + (day - 1) * 86400, end_ts=midnight + day * 86400)}
+    monkeypatch.setattr(lp, "load_programs", active_programs)
+
+    assert provider.programs()["T-1"].end_ts == midnight
+    clock[0] += 300
+    provider.programs()
+    assert len(loads) == 1
+    clock[0] = midnight + 60
+    assert provider.programs()["T-1"].start_ts == midnight
+    clock[0] += 300
+    provider.programs()
+    assert len(loads) == 2
+
+
+@pytest.mark.parametrize("still_resting", [True, False])
+def test_a_quote_carried_into_a_new_period_keeps_its_market_committed(still_resting):
+    from pmbot.ledger.db import now
+    provider, ledger = sticky_provider()
+    quotes, books = {"T-1": quote(), "T-2": quote(ticker="T-2")}, {"T-1": (YES, NO), "T-2": (YES, NO)}
+    assert provider.place({"T-1": program()}, quotes, books, 0.0) == 2
+    ledger.execute("UPDATE orders SET created_ts=?", [now() - 7200])
+    new_period = {"T-1": program(start_ts=now() - 3600), "T-2": program(ticker="T-2", start_ts=now() - 3600)}
+    if not still_resting:
+        ledger.insert("lp_accruals", {"ts": now() - 60, "mode": "shadow", "ticker": "T-1", "side": "yes", "seconds": 300, "share": 0.1, "usd": 0.80})
+        for o in provider.my_orders():
+            provider.broker.cancel(o["client_order_id"], "reference_moved")
+    assert provider.committed(new_period) == {"T-1"}
+
+
+def test_a_market_quoted_only_in_the_last_period_is_not_committed_in_the_new_one():
+    from pmbot.ledger.db import now
+    provider, ledger = sticky_provider()
+    assert provider.place({"T-1": program()}, {"T-1": quote()}, {"T-1": (YES, NO)}, 0.0) == 2
+    ledger.execute("UPDATE orders SET created_ts=?", [now() - 7200])
+    ledger.insert("lp_accruals", {"ts": now() - 3700, "mode": "shadow", "ticker": "T-1", "side": "yes", "seconds": 300, "share": 0.1, "usd": 0.80})
+    for o in provider.my_orders():
+        provider.broker.cancel(o["client_order_id"], "cannot_reach_payout")
+    assert provider.committed({"T-1": program(start_ts=now() - 3600)}) == set()
+
+
 def test_a_committed_quote_stays_through_the_programs_last_hours():
     """Pulled 6 hours early at $0.86, a program forfeits what it earned; held, it pays."""
     provider, ledger = sticky_provider()

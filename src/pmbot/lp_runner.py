@@ -35,7 +35,8 @@ class LiquidityProvider:
         self.earned: dict[str, float] = {}      # estimated dollars accrued per program this period; set each step
 
     def programs(self) -> dict[str, lp.Program]:
-        if time.time() - self._programs_ts > self.c.refresh_programs_minutes * 60:
+        ended = any(p.end_ts <= time.time() for p in self._programs.values())
+        if ended or time.time() - self._programs_ts > self.c.refresh_programs_minutes * 60:
             self._programs = lp.load_programs(self.data)
             self._programs_ts = time.time()
         return self._programs
@@ -96,9 +97,11 @@ class LiquidityProvider:
     def committed(self, programs: dict[str, lp.Program]) -> set[str]:
         """Markets where an order of ours has rested during the program's current period."""
         rows = self.ledger.query(
-            "SELECT o.ticker, MAX(o.created_ts) AS t FROM orders o JOIN decisions d ON d.id = o.decision_id "
-            "WHERE o.mode=? AND d.strategy='lp' AND o.status != 'rejected' AND o.created_ts>? GROUP BY o.ticker",
-            [self.mode, now() - 8 * DAY])
+            f"SELECT o.ticker, MAX(CASE WHEN o.status IN {LIVE_STATUSES} THEN ? ELSE o.created_ts END) AS t "
+            "FROM orders o JOIN decisions d ON d.id = o.decision_id "
+            "WHERE o.mode=? AND d.strategy='lp' AND o.status != 'rejected' AND o.created_ts>? GROUP BY o.ticker "
+            "UNION ALL SELECT ticker, MAX(ts) FROM lp_accruals WHERE mode=? AND ts>? GROUP BY ticker",
+            [now(), self.mode, now() - 8 * DAY, self.mode, now() - 8 * DAY])
         return {r["ticker"] for r in rows if r["ticker"] in programs and r["t"] >= programs[r["ticker"]].start_ts}
 
     def accrued(self, programs: dict[str, lp.Program]) -> dict[str, float]:
