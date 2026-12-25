@@ -615,7 +615,7 @@ def test_collect_sbe_demo_and_dynamic_demo_gate_card(tmp_path):
     gate_by_id = {g["id"]: g for g in gates_res["gates"]}
     assert gate_by_id["sbe_demo_exec"]["status"] == "RUNNING"
     assert gate_by_id["sbe_demo_exec"]["criteria"][1]["met"] is True
-    assert gate_by_id["sbe_demo_exec"]["criteria"][3]["met"] is True
+    assert gate_by_id["sbe_demo_exec"]["criteria"][3]["met"] is False
 
 
 def test_bot_ledger_lists_every_resting_order_and_open_position_its_counts_report(tmp_path):

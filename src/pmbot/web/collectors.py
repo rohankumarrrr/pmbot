@@ -43,6 +43,7 @@ TAPE_NEWEST_FILES_RECHECKED = 4
 TAPE_FOLDER_SETTLED_AFTER_S = 1.0
 HEARTBEAT_CHART_POINTS = 360
 SBE_LIVE_STALE_AFTER_S = 300.0
+MAX_GAP_BETWEEN_DEMO_CHECKS_S = 3600.0
 SBE_LIVE_EXPIRED_GRACE_S = 120.0
 SBE_LIVE_CANCEL_STATUSES = ("cancelled", "canceled", "expired", "closed_on_exchange")
 SBE_LIVE_CREDITS_FILENAME = "sbe_live_credits.json"
@@ -1778,8 +1779,7 @@ def collect_sbe_demo(root_dir: Path, demo_db: Path | None = None) -> dict[str, A
             cls_resting = db.one("SELECT COUNT(*) AS c FROM sbe_demo_orders WHERE status = 'resting' AND closing = 1")
             rtts = db.one(
                 """SELECT AVG(place_rtt_ms) AS avg_place, MAX(place_rtt_ms) AS max_place,
-                          AVG(cancel_rtt_ms) AS avg_cancel, MAX(cancel_rtt_ms) AS max_cancel,
-                          MIN(placed_ts) AS first_ord_ts, MAX(placed_ts) AS last_ord_ts
+                          AVG(cancel_rtt_ms) AS avg_cancel, MAX(cancel_rtt_ms) AS max_cancel
                    FROM sbe_demo_orders"""
             )
             fills = db.one(
@@ -1793,8 +1793,25 @@ def collect_sbe_demo(root_dir: Path, demo_db: Path | None = None) -> dict[str, A
                           COALESCE(SUM(drift), 0) AS total_drift,
                           COALESCE(SUM(CASE WHEN drift = 0 THEN 1 ELSE 0 END), 0) AS zero_drift_checks,
                           MIN(ts) AS first_ts,
-                          MAX(ts) AS last_ts
+                          MAX(ts) AS last_ts,
+                          MAX(CASE WHEN drift != 0 THEN ts END) AS last_mismatch_ts
                    FROM sbe_demo_reconcile"""
+            )
+            after_last_gap = db.one(
+                """SELECT MAX(ts) AS ts
+                   FROM (SELECT ts, ts - LAG(ts) OVER (ORDER BY ts) AS gap FROM sbe_demo_reconcile)
+                   WHERE gap > ?""",
+                [MAX_GAP_BETWEEN_DEMO_CHECKS_S],
+            )
+            last_check_ts = rec_tot["last_ts"] or 0.0
+            now = max(time.time(), last_check_ts)
+            if now - last_check_ts > MAX_GAP_BETWEEN_DEMO_CHECKS_S:
+                checked_since = now
+            else:
+                checked_since = after_last_gap["ts"] or rec_tot["first_ts"]
+            clean_since = max(checked_since, rec_tot["last_mismatch_ts"] or 0.0)
+            clean_checks = db.one(
+                "SELECT COUNT(*) AS c FROM sbe_demo_reconcile WHERE drift = 0 AND ts >= ?", [clean_since]
             )
             fee_ev = db.one(
                 "SELECT kind, detail FROM sbe_demo_events WHERE kind IN ('fee_guard', 'fee_guard_error') ORDER BY id DESC LIMIT 1"
@@ -1802,20 +1819,13 @@ def collect_sbe_demo(root_dir: Path, demo_db: Path | None = None) -> dict[str, A
     except Exception as exc:
         return {"available": False, "error": sanitize_text(repr(exc))}
 
-    first_ts = _float_or_none(rec_tot["first_ts"] if rec_tot else None) or _float_or_none(
-        rtts["first_ord_ts"] if rtts else None
-    )
-    last_ts = _float_or_none(rec_tot["last_ts"] if rec_tot else None) or _float_or_none(
-        rtts["last_ord_ts"] if rtts else None
-    )
-    uptime_hours = round(max(0.0, (last_ts - first_ts) / 3600.0), 2) if (first_ts and last_ts) else 0.0
     fee_check = "not_checked"
     if fee_ev is not None and fee_ev["kind"] == "fee_guard":
         fee_check = "passed" if (_json_state_value(fee_ev["detail"]) or {}).get("ok") else "failed"
     return {
         "available": True,
         "fake_money": True,
-        "uptime_hours": uptime_hours,
+        "uptime_hours": (now - checked_since) / 3600.0,
         "orders_by_status": {str(r["status"]): int(r["c"]) for r in ord_rows},
         "orders_by_engine": {str(r["engine"]): int(r["c"]) for r in eng_rows},
         "closing_resting": int(cls_resting["c"]) if cls_resting else 0,
@@ -1837,6 +1847,8 @@ def collect_sbe_demo(root_dir: Path, demo_db: Path | None = None) -> dict[str, A
             "checks": int(rec_tot["checks"]) if rec_tot else 0,
             "total_drift": int(rec_tot["total_drift"]) if rec_tot else 0,
             "zero_drift_checks": int(rec_tot["zero_drift_checks"]) if rec_tot else 0,
+            "clean_run_checks": int(clean_checks["c"]) if clean_checks else 0,
+            "clean_run_hours": (now - clean_since) / 3600.0,
         },
     }
 
@@ -2238,7 +2250,8 @@ def collect_gates_and_research(
         demo_h = float(sbe_demo.get("uptime_hours") or 0.0)
         rec_lat = sbe_demo.get("reconcile_latest") or {}
         rec_tot = sbe_demo.get("reconcile_totals") or {}
-        demo_drift = int(rec_lat.get("drift") or 0)
+        clean_hours = float(rec_tot.get("clean_run_hours") or 0.0)
+        records_match = clean_hours >= 48.0 and int(rec_tot.get("clean_run_checks") or 0) >= 20
         demo_checks = int(rec_tot.get("checks") or 0)
         demo_fills = int((sbe_demo.get("fills") or {}).get("count") or 0)
         demo_fee_ok = sbe_demo.get("fee_check") == "passed"
@@ -2247,8 +2260,7 @@ def collect_gates_and_research(
         c_ms = lat_ms.get("avg_cancel")
         demo_passed = (
             demo_h >= 48.0
-            and demo_checks >= 20
-            and demo_drift == 0
+            and records_match
             and demo_fills >= 10
             and demo_fee_ok
         )
@@ -2261,13 +2273,13 @@ def collect_gates_and_research(
             "summary": (
                 f"{demo_h:.1f}h / 48h Demo soak · {demo_fills} Demo fills · "
                 f"RTT {p_ms if p_ms is not None else '-'}ms place / {c_ms if c_ms is not None else '-'}ms cancel · "
-                f"{demo_checks} reconcile checks (latest drift {demo_drift})"
+                f"{demo_checks} reconcile checks (latest drift {int(rec_lat.get('drift') or 0)}, none for {clean_hours:.1f}h)"
             ),
             "criteria": [
                 {"label": "AsyncKalshiExecutor V2, order_groups & maker-fee guard active", "met": demo_fee_ok},
                 {"label": "Engine 1 + 3 + logit unwind live on Kalshi Demo (≥10 fills)", "met": demo_fills >= 10},
                 {"label": "≥48h continuous SBE Demo execution soak", "met": demo_h >= 48.0},
-                {"label": "REST-vs-WS parity 0-drift across ≥20 checks", "met": demo_checks >= 20 and demo_drift == 0},
+                {"label": "REST-vs-WS parity 0-drift in every check of the last ≥48h (≥20 checks)", "met": records_match},
             ],
         }
     else:
