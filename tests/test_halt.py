@@ -5,6 +5,7 @@ import sqlite3
 import sys
 import threading
 import time
+from contextlib import nullcontext
 
 import httpx
 import pytest
@@ -13,8 +14,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from pmbot import cli, config, halt
-from pmbot.execution.brokers import KalshiBroker
-from pmbot.kalshi.client import KalshiClient
+from pmbot.execution.brokers import KalshiBroker, client_order_id
+from pmbot.kalshi.client import KalshiClient, KalshiError
 from pmbot.ledger.db import Ledger, now
 from pmbot.risk import RiskManager
 from test_core import sizing
@@ -180,6 +181,79 @@ def test_a_running_bot_reads_the_flag_and_resume_clears_it(rig):
     rig.exchange.before = lambda key: httpx.Response(200, json={}) if key == reset else None
     rig.run("resume")
     assert risk.halted is None and rig.exchange.sent(reset) == 1
+
+
+RESET = ("PUT", f"{P}/portfolio/order_groups/grp-1/reset")
+DROPPED = "the exchange acts on the trigger but its answer is lost"
+
+
+@pytest.mark.parametrize("cancel_all", ["accepted", "refused"])
+@pytest.mark.parametrize("resumed", [
+    "before the bot's cancel-all",
+    "during the bot's cancel-all",
+    "during the bot's trigger",
+    "between two tries of the bot's trigger",
+    DROPPED,
+    "after the bot's cancel-all",
+])
+def test_orders_rest_again_after_a_self_halt_is_resumed(rig, monkeypatch, cancel_all, resumed):
+    RiskManager(rig.ledger, rig.cfg, "demo", 1000.0).halt("daily loss")
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    resumes = []
+
+    def resume_once():
+        if not resumes:
+            resumes.append(1)
+            rig.run("resume")
+
+    def exchange(key):
+        if key == RESET:
+            rig.exchange.group_triggered = False
+            return httpx.Response(200, json={})
+        if key == CANCEL_ALL:
+            if resumed == "during the bot's cancel-all":
+                resume_once()
+            return UNAVAILABLE if cancel_all == "refused" else None
+        if key == TRIGGER and resumed == "during the bot's trigger":
+            resume_once()
+        if key == TRIGGER and resumed == "between two tries of the bot's trigger" and not resumes:
+            resume_once()
+            return UNAVAILABLE
+
+    def answer_lost(key):
+        if key == TRIGGER and resumed == DROPPED:
+            resume_once()
+            rig.exchange.group_triggered = True
+            raise httpx.ReadError("connection reset")
+
+    rig.exchange.before, rig.exchange.after = exchange, answer_lost
+    if resumed.startswith("before"):
+        resume_once()
+    with nullcontext() if cancel_all == "accepted" and resumed != DROPPED else pytest.raises((KalshiError, httpx.ReadError)):
+        rig.bot_in_another_process().cancel_all("daily loss")
+    if resumed.startswith("after"):
+        assert rig.exchange.group_triggered
+        resume_once()
+    rig.exchange.before = rig.exchange.after = lambda key: None
+    assert resumes and not rig.exchange.group_triggered
+    assert rig.bot_in_another_process().place("d3", "T-1", "yes", 0.40, 10, 3600)
+    assert rig.exchange.resting[-1:] == [client_order_id("d3")]
+
+
+def test_a_halt_typed_while_the_bot_undoes_its_trigger_leaves_the_group_triggered(rig):
+    risk = RiskManager(rig.ledger, rig.cfg, "demo", 1000.0)
+    risk.halt("daily loss")
+
+    def exchange(key):
+        if key == TRIGGER and rig.exchange.sent(TRIGGER) == 0:
+            risk.resume()
+        if key == RESET:
+            risk.halt("typed by hand")
+            rig.exchange.group_triggered = False
+            return httpx.Response(200, json={})
+    rig.exchange.before = exchange
+    rig.bot_in_another_process().cancel_all("daily loss")
+    assert risk.halted == "typed by hand" and rig.exchange.group_triggered
 
 
 def start_sending(rig, decision, stuck_at):

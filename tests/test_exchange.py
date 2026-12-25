@@ -210,7 +210,9 @@ def test_kill_switch_cancels_on_exchange_and_blocks_new_orders(rig):
     exchange, broker, ledger = rig
     broker.place("d1", "T-1", "yes", 0.40, 10, 3600)
     broker.place("d2", "T-1", "yes", 0.39, 10, 3600)
+    ledger.set_state("halted:demo", "test")
     broker.cancel_all("test")
+    ledger.set_state("halted:demo", None)
     assert all(o["status"] == "canceled" for o in exchange.orders.values())
     assert exchange.group_triggered
     assert status(ledger, "d1") == status(ledger, "d2") == "cancelled"
@@ -366,6 +368,29 @@ def test_cancel_all_is_never_retried(rig):
         broker.client.cancel_all(subaccount=0)
     assert exc_info.value.status == 429
     assert attempts == 1
+
+
+@pytest.mark.parametrize("refusal", [429, 503, "dropped"])
+def test_a_refused_cancel_all_still_triggers_the_order_group(rig, refusal):
+    exchange, broker, ledger = rig
+    broker.place("d1", "T-1", "yes", 0.40, 10, 3600)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if (req.method, req.url.path) == ("DELETE", f"{P}/portfolio/events/orders"):
+            if refusal == "dropped":
+                raise httpx.ConnectError("connection refused", request=req)
+            return httpx.Response(refusal, json={"error": {"code": "refused"}})
+        return exchange.handler(req)
+
+    broker.client._http = httpx.Client(base_url="https://fake.exchange", transport=httpx.MockTransport(handler))
+    ledger.set_state("halted:demo", "daily loss")
+    with pytest.raises((KalshiError, httpx.ConnectError), match="refused"):
+        broker.cancel_all("daily loss")
+    assert exchange.group_triggered
+    assert [o["status"] for o in exchange.orders.values()] == ["canceled"]
+    assert ledger.get_state("last_cancel_all:demo") is None
+    broker.sync()
+    assert status(ledger, "d1") == "cancelled"
 
 
 def test_kalshi_client_routes_gets_to_dedicated_read_hosts_and_writes_to_trading_hosts():
