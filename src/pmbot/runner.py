@@ -114,15 +114,23 @@ class Runner:
         since = now() - (self.ledger.get_state(f"last_cancel_all:{self.mode}") or 0)
         if since < 75:
             time.sleep(75 - since)
-        quotes = catalog.pull_open_quotes(self.data, self.ledger)
-        by_ticker = {q.ticker: q for q in quotes}
-        cands = candidates(quotes, self.cfg.universe)
-        watched = catalog.watched(self.ledger, self.mode)
-        catalog.snapshot(self.ledger, [q for c in cands for q in c.quotes] + [by_ticker[t] for t in watched if t in by_ticker])
-        stats.update(open_markets=len(quotes), candidate_events=len(cands))
+        halted_at_start = self.risk.halted
+        if halted_at_start:
+            open_tickers = catalog.pull_followed(self.data, self.ledger, self.mode)
+            stats.update(open_markets=len(open_tickers), candidate_events=0)
+        else:
+            quotes = catalog.pull_open_quotes(self.data, self.ledger)
+            by_ticker = {q.ticker: q for q in quotes}
+            open_tickers = set(by_ticker)
+            cands = candidates(quotes, self.cfg.universe)
+            watched = catalog.watched(self.ledger, self.mode)
+            catalog.snapshot(self.ledger, [q for c in cands for q in c.quotes] + [by_ticker[t] for t in watched if t in by_ticker])
+            stats.update(open_markets=len(quotes), candidate_events=len(cands))
 
         stats["fills"] = self.broker.sync()
-        stats["settled"] = catalog.sync_settlements(self.data, self.ledger, catalog.unsettled(self.ledger, set(by_ticker)))
+        stats["settled"] = catalog.sync_settlements(
+            self.data, self.ledger,
+            catalog.unsettled(self.ledger, open_tickers, empty_means_all_closed=bool(halted_at_start)))
 
         if self.mode != "shadow":
             from .consistency import check_and_react
@@ -136,11 +144,12 @@ class Runner:
         except Exception as e:      # bookkeeping for the dashboard must never stop a trading cycle
             log("equity point not recorded:", repr(e)[:200])
 
-        halted = self.risk.check_account()
-        if halted:
-            self.broker.cancel_all(halted)
-            stats["halted"] = halted
-            log("HALTED:", halted)
+        halted_now = self.risk.check_account()
+        if halted_now:
+            self.broker.cancel_all(halted_now)
+        if halted_now or halted_at_start:
+            stats["halted"] = halted_now or halted_at_start
+            log("HALTED:", stats["halted"])
             return stats
 
         stats["cancelled_stale"] = self.cancel_stale(by_ticker)
