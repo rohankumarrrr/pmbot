@@ -20,6 +20,7 @@ from .collectors import (
     collect_sbe_live,
     collect_sbe_fast,
 )
+from .shadow_totals import ShadowTotals
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -47,6 +48,7 @@ class DashboardStore:
         self.live_interval_s = live_interval_s
         self.allow_ssh = allow_ssh
         self.market_cache = market_cache or MarketMetaCache()
+        self.shadow_totals = ShadowTotals()
 
         self.started_ts = time.time()
         self._lock = threading.Lock()
@@ -80,7 +82,7 @@ class DashboardStore:
             pulse = dict(self._pulse) if self._pulse else None
         if pulse is None:
             pulse = self.refresh_pulse()
-        engines = collect_sbe_engines(self.sbe_db, self.tape_dir, self.market_cache)
+        engines = collect_sbe_engines(self.sbe_db, self.tape_dir, self.market_cache, self.shadow_totals)
         sbe_demo = collect_sbe_demo(self.root_dir)
         fleet = collect_rest_fleet(self.root_dir, live_snapshot=live_snap)
         fleet["sbe_live"] = collect_sbe_live(self.root_dir, market_cache=self.market_cache)

@@ -25,6 +25,7 @@ from ..kalshi.client import PROD, KalshiClient
 from ..lp import match_accruals_to_periods
 from ..sbe_live import LiveSBEConfig
 from .readonly_db import ReadOnlySQLite, open_readonly
+from .shadow_totals import AccrualTotals, RfqTotals, ShadowTotals, WeatherTotals
 
 POST_ADVERSE_ONLY_TS = 1796417700.0
 POST_QUEUE_AHEAD_TS = 1796460840.0
@@ -716,9 +717,11 @@ def collect_sbe_engines(
     sbe_db: Path,
     tape_dir: Path,
     market_cache: MarketMetaCache,
+    shadow_totals: ShadowTotals | None = None,
 ) -> dict[str, Any]:
     if not sbe_db.exists():
         return {"available": False}
+    shadow_totals = shadow_totals or ShadowTotals()
     with open_readonly(sbe_db) as db:
         hb_bounds = db.one("SELECT MIN(ts) AS t0, MAX(ts) AS t1 FROM sbe_heartbeats")
         uptime_hours = (
@@ -727,16 +730,7 @@ def collect_sbe_engines(
             else 0.0
         )
 
-        lp_accrual_rows = db.query(
-            "SELECT CAST(ts / 300 AS INTEGER) * 300 AS bucket, SUM(delta_usd) AS d FROM sbe_lp_accruals GROUP BY bucket ORDER BY bucket ASC"
-        )
-        lp_market_rows = db.query(
-            """SELECT ticker, SUM(delta_usd) AS accrued_usd, MAX(ts) AS last_ts,
-                      MAX(active_quotes) AS max_quotes
-               FROM sbe_lp_accruals
-               GROUP BY ticker
-               ORDER BY accrued_usd DESC"""
-        )
+        lp_accrual_rows, lp_market_rows = shadow_totals.read(db, AccrualTotals)
         lp_quote_rows = db.query(
             """SELECT client_order_id, ticker, family, side, price, contracts, closing,
                       initial_queue, reward_day, placed_ts, closed_ts, status, cancel_reason
@@ -752,40 +746,7 @@ def collect_sbe_engines(
                ORDER BY n DESC"""
         )
 
-        rfq_summary_row = db.one(
-            """SELECT COUNT(*) AS evaluated,
-                      SUM(should_quote) AS quoted,
-                      AVG(leg_count) AS avg_legs
-               FROM sbe_rfq_signals"""
-        )
-        rfq_leg_rows = db.query(
-            """SELECT leg_count, COUNT(*) AS evaluated, SUM(should_quote) AS quoted
-               FROM sbe_rfq_signals
-               GROUP BY leg_count
-               ORDER BY leg_count ASC"""
-        )
-        rfq_spread_rows = db.query(
-            """SELECT ROUND(1.0 - yes_bid - no_bid, 2) AS spread, COUNT(*) AS n
-               FROM sbe_rfq_signals
-               WHERE should_quote = 1 AND yes_bid > 0 AND no_bid > 0
-               GROUP BY spread
-               ORDER BY spread ASC"""
-        )
-        rfq_reject_rows = db.query(
-            """SELECT reject_reasons, COUNT(*) AS n
-               FROM sbe_rfq_signals
-               WHERE should_quote = 0
-               GROUP BY reject_reasons
-               ORDER BY n DESC
-               LIMIT 10"""
-        )
-        rfq_recent_rows = db.query(
-            """SELECT rfq_id, ts, market_ticker, collection_ticker, leg_count, allowed_leg_misses,
-                      contracts, target_cost, p_low, p_mid, p_high, yes_bid, no_bid, should_quote, reject_reasons
-               FROM sbe_rfq_signals
-               ORDER BY ts DESC
-               LIMIT 40"""
-        )
+        rfq_summary_row, rfq_leg_rows, rfq_spread_rows, rfq_reject_rows, rfq_recent_rows = shadow_totals.read(db, RfqTotals)
         hb_rfq_totals = db.one(
             """SELECT MAX(rfqs_seen) AS session_seen,
                       MAX(rfqs_independent) AS session_indep,
@@ -836,45 +797,7 @@ def collect_sbe_engines(
             "SELECT status, COUNT(*) AS n FROM sbe_crypto_signals GROUP BY status"
         )
 
-        weather_latest_date_row = db.one("SELECT MAX(target_date) AS d FROM sbe_weather_signals")
-        latest_w_date = weather_latest_date_row["d"] if weather_latest_date_row else None
-        weather_city_rows = db.query(
-            """SELECT icao, target_date,
-                      MAX(ts) AS last_ts,
-                      MAX(observed_max_f) AS observed_max_f,
-                      MAX(forecast_rem_max_f) AS forecast_rem_max_f,
-                      COUNT(DISTINCT CASE WHEN hard_state = 'dead' THEN ticker END) AS dead_tickers,
-                      COUNT(DISTINCT CASE WHEN hard_state = 'locked' THEN ticker END) AS locked_tickers,
-                      COUNT(DISTINCT CASE WHEN hard_state = 'open' THEN ticker END) AS open_tickers,
-                      MAX(ABS(edge)) AS max_abs_edge
-               FROM sbe_weather_signals
-               WHERE target_date = ?
-               GROUP BY icao, target_date
-               ORDER BY icao ASC""",
-            [latest_w_date or ""],
-        )
-        weather_recent_rows = db.query(
-            """SELECT ts, ticker, event_ticker, icao, target_date, observed_max_f, forecast_rem_max_f,
-                      hard_state, fair_prob, market_bid, market_ask, edge,
-                      recommended_side, recommended_price, is_favorite_maker
-               FROM sbe_weather_signals
-               WHERE id IN (
-                   SELECT MAX(id) FROM sbe_weather_signals
-                   WHERE target_date = ?
-                   GROUP BY ticker
-               )
-               ORDER BY ABS(edge) DESC
-               LIMIT 45""",
-            [latest_w_date or ""],
-        )
-        weather_eval_rows = db.query(
-            """SELECT ticker, target_date, hard_state, fair_prob, market_bid, market_ask,
-                      recommended_side, recommended_price, is_favorite_maker
-               FROM sbe_weather_signals
-               WHERE id IN (
-                   SELECT MAX(id) FROM sbe_weather_signals GROUP BY ticker
-               )"""
-        )
+        latest_w_date, weather_city_rows, weather_recent_rows, weather_eval_rows = shadow_totals.read(db, WeatherTotals)
 
     all_resolve_tickers = sorted(
         {r["ticker"] for r in lp_fill_rows}
