@@ -6,7 +6,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal, Sequence
+from typing import Any, Awaitable, Callable, Iterator, Literal, Sequence
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
@@ -165,6 +165,19 @@ class BatchCancelItem:
         return entry
 
 
+def _cancel_errors(responses: Sequence[dict[str, Any]]) -> Iterator[tuple[str, str]]:
+    for response in responses:
+        for entry in response.get("orders") or []:
+            error = entry.get("error") if isinstance(entry, dict) else None
+            if error:
+                code = str(error.get("code") or error) if isinstance(error, dict) else str(error)
+                yield str(entry.get("order_id") or ""), code
+
+
+def any_not_found(responses: Sequence[dict[str, Any]]) -> bool:
+    return any(code == "not_found" for _, code in _cancel_errors(responses))
+
+
 def refused_cancels(responses: Sequence[dict[str, Any]]) -> dict[str, str]:
     """Order IDs a batch cancel left open, with the exchange's error code for each.
 
@@ -172,16 +185,7 @@ def refused_cancels(responses: Sequence[dict[str, Any]]) -> dict[str, str]:
     entry. `not_found` means the order is already filled, cancelled or expired, so it
     isn't a refusal.
     """
-    refused: dict[str, str] = {}
-    for response in responses:
-        for entry in response.get("orders") or []:
-            error = entry.get("error") if isinstance(entry, dict) else None
-            if not error:
-                continue
-            code = str(error.get("code") or error) if isinstance(error, dict) else str(error)
-            if code != "not_found":
-                refused[str(entry.get("order_id") or "")] = code
-    return refused
+    return {order_id: code for order_id, code in _cancel_errors(responses) if code != "not_found"}
 
 
 class WriteTokenBucket:

@@ -32,8 +32,10 @@ import json
 import math
 import signal
 import sqlite3
+import threading
 import time
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -48,6 +50,7 @@ from .kalshi.async_exec import (
     DEMO,
     FeeGuardViolation,
     OrderRequest,
+    any_not_found,
     refused_cancels,
 )
 from .kalshi.client import KalshiClient, KalshiError, RETRY_STATUS, count, dollars
@@ -60,6 +63,9 @@ DEFAULT_DEMO_DB = "data/sbe_demo.sqlite"
 DEFAULT_DEMO_KEY_DIR = "~/.config/pmbot/demo"
 SBE_CLIENT_PREFIX = "sbe-"
 EPS = 1e-9
+MAX_STOP_CANCEL_S = 30.0
+MAX_STOP_READ_WAIT_S = 5.0
+MAY_STILL_BOOK_S = 15.0
 
 DEMO_SCHEMA = """
 CREATE TABLE IF NOT EXISTS sbe_demo_orders (
@@ -824,6 +830,27 @@ def load_demo_clients(
     return sync_client, async_exec
 
 
+class _DaemonThreadExecutor(ThreadPoolExecutor):
+    def submit(self, fn, /, *args, **kwargs):
+        fut: Future = Future()
+
+        def work() -> None:
+            if not fut.set_running_or_notify_cancel():
+                return
+            try:
+                result = fn(*args, **kwargs)
+            except BaseException as exc:
+                fut.set_exception(exc)
+            else:
+                fut.set_result(result)
+
+        threading.Thread(target=work, name="sbe-read", daemon=True).start()
+        return fut
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        pass
+
+
 class SBEDemoGateRunner:
     """Async SBE Demo execution engine for Engines 1 + 3 + 2."""
 
@@ -899,6 +926,8 @@ class SBEDemoGateRunner:
         self._last_opening_fill_ts: dict[str, float] = {}
         self._last_any_fill_ts: float = 0.0
         self._last_place_error_status: int | None = None
+        self._unanswered_posts: dict[str, asyncio.Future[None]] = {}
+        self._stopping: bool = False
         self._main_ws: KalshiSBEStream | None = None
         self._feeds_ws: KalshiSBEStream | None = None
 
@@ -1059,6 +1088,8 @@ class SBEDemoGateRunner:
         adverse_sign: int = 1,
         initial_queue_ahead: float = 0.0,
     ) -> _LiveOrder | None:
+        if self._stopping:
+            return None
         if not closing and self.risk_guard is not None and (
             self.risk_guard.halted_reason or self.risk_guard.consecutive_equity_breaches > 0
         ):
@@ -1080,13 +1111,20 @@ class SBEDemoGateRunner:
         )
         t0 = time.perf_counter()
         self._last_place_error_status = None
+        answered = self._unanswered_posts[coid] = asyncio.get_running_loop().create_future()
         try:
             resp = await self.executor.create_order(req)
         except Exception as exc:
             self._last_place_error_status = exc.status if isinstance(exc, KalshiError) else None
             self.store.log_event("order_rejected", {"engine": engine, "ticker": ticker, "side": side, "price": price, "err": (str(exc) or repr(exc))[:300]})
             self.store.commit()
-            return None
+            refused = isinstance(exc, KalshiError) and exc.status < 500
+            if refused or not self._stopping:
+                return None
+            resp = {}
+        finally:
+            del self._unanswered_posts[coid]
+            answered.set_result(None)
         rtt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         order_obj = resp.get("order") if isinstance(resp, dict) and isinstance(resp.get("order"), dict) else (resp if isinstance(resp, dict) else {})
         ex_id = str(order_obj.get("order_id") or "")
@@ -2355,30 +2393,98 @@ class SBEDemoGateRunner:
             self.flush_accruals()
             print(json.dumps({"sbe_demo_heartbeat": self.heartbeat_dict()}), flush=True)
 
-    async def shutdown_own_orders(self) -> None:
-        """Cancel ONLY our own prefixed orders / owned order groups on clean exit."""
-        self.flush_accruals()
+    def _own_group_ids(self) -> set[str]:
         gids = set(self._shard_order_groups.values())
         if self.order_group_id:
             gids.add(self.order_group_id)
-        for gid in gids:
+        return gids
+
+    async def _delete_order_groups(self) -> None:
+        for gid in self._own_group_ids():
             with contextlib.suppress(Exception):
                 await self.executor.delete_order_group(gid, ignore_not_found=True)
         self._shard_order_groups.clear()
         self.order_group_id = None
-        remaining_ids = [o.exchange_order_id for o in self.live_orders.values() if o.exchange_order_id]
-        if remaining_ids:
-            with contextlib.suppress(Exception):
-                await self.executor.batch_cancel_orders(remaining_ids)
+
+    async def shutdown_own_orders(self) -> None:
+        """Cancel ONLY our own prefixed orders / owned order groups. An unconfirmed order stays tracked for the next try."""
+        await self._delete_order_groups()
+        await self._cancel_tracked_orders_once()
+
+    async def _cancel_tracked_orders_once(self) -> bool:
+        orders = list(self.live_orders.values())
+        self._pending_cancel_cids.update(o.client_order_id for o in orders)
+        known = [o for o in orders if o.exchange_order_id]
+        unanswered = [o for o in orders if not o.exchange_order_id]
+        results = await asyncio.gather(
+            self.executor.batch_cancel_orders(
+                [BatchCancelItem(order_id=o.exchange_order_id, market_ticker=o.ticker) for o in known]
+            ),
+            self.executor.batch_cancel_orders(
+                [BatchCancelItem(client_order_id=o.client_order_id, market_ticker=o.ticker) for o in unanswered]
+            ),
+            return_exceptions=True,
+        )
+        self.flush_accruals()
         now_ts = time.time()
-        for coid in list(self.live_orders.keys()):
-            self.live_orders.pop(coid, None)
-            self._recently_closed_cids[coid] = now_ts
-            self.store.mark_order_closed(coid, status="cancelled", cancel_reason="shutdown", closed_ts=now_ts)
+        for sent, result in zip((known, unanswered), results):
+            if isinstance(result, BaseException):
+                self.store.log_event("cancel_error", {"err": repr(result)[:300], "orders": len(sent)})
+                continue
+            refused = refused_cancels(result)
+            if refused:
+                self.store.log_event("cancel_error", {"err": ", ".join(sorted(set(refused.values()))), "orders": len(refused)})
+            for o in sent:
+                may_be_refused_one = not o.exchange_order_id or o.exchange_order_id in refused
+                if refused and may_be_refused_one:
+                    continue
+                may_still_book = not o.exchange_order_id and now_ts - o.placed_ts < MAY_STILL_BOOK_S
+                if may_still_book and any_not_found(result):
+                    continue
+                self._forget_pending_cancel(o.client_order_id)
+                if self.live_orders.pop(o.client_order_id, None) is not None:
+                    self._recently_closed_cids[o.client_order_id] = now_ts
+                    self.shield.remove_quote(o.client_order_id, now=now_ts)
+                    self.store.mark_order_closed(
+                        o.client_order_id, status="cancelled", cancel_reason="shutdown", closed_ts=now_ts
+                    )
         self.store.commit()
+        return not self.live_orders and not self._unanswered_posts
+
+    async def _cancel_then_end_tasks(self, tasks: Sequence[asyncio.Task[Any]]) -> None:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        triggers = asyncio.gather(
+            *(self.executor.trigger_order_group(gid) for gid in self._own_group_ids()), return_exceptions=True
+        )
+        try:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(MAX_STOP_CANCEL_S):
+                    while not await self._cancel_tracked_orders_once():
+                        if self._unanswered_posts:
+                            await asyncio.wait(self._unanswered_posts.values(), timeout=1.0, return_when=asyncio.FIRST_COMPLETED)
+                        else:
+                            await asyncio.sleep(1.0)
+            if self.live_orders or self._unanswered_posts:
+                self.store.log_event(
+                    "stop_unconfirmed",
+                    {
+                        "resting": len(self.live_orders),
+                        "last_expiry_ts": max((o.expires_ts for o in self.live_orders.values()), default=None),
+                        "unanswered": list(self._unanswered_posts),
+                        "orders": list(self.live_orders),
+                    },
+                )
+                self.store.commit()
+        finally:
+            _, late = await asyncio.wait([*tasks, triggers], timeout=max(0.0, started + MAX_STOP_READ_WAIT_S - loop.time()))
+            for task in late:
+                task.cancel()
+            await asyncio.gather(*late, return_exceptions=True)
 
     async def run(self) -> dict[str, Any]:
         stop_event = asyncio.Event()
+        asyncio.get_running_loop().set_default_executor(_DaemonThreadExecutor())
         await self._init_order_group()
         with contextlib.suppress(Exception):
             await self._reconcile_once()
@@ -2401,10 +2507,13 @@ class SBEDemoGateRunner:
 
         loop = asyncio.get_running_loop()
         installed_sigs: list[signal.Signals] = []
+        winding_down: list[asyncio.Task[None]] = []
 
         def _request_graceful_stop() -> None:
             if not stop_event.is_set():
+                self._stopping = True
                 stop_event.set()
+                winding_down.append(asyncio.create_task(self._cancel_then_end_tasks(tasks)))
                 asyncio.create_task(main_ws.close())
                 asyncio.create_task(feeds_ws.close())
 
@@ -2442,11 +2551,15 @@ class SBEDemoGateRunner:
         try:
             await asyncio.gather(*tasks, return_exceptions=True)
         finally:
-            stop_event.set()
+            _request_graceful_stop()
+            await asyncio.gather(*winding_down, return_exceptions=True)
             for sig in installed_sigs:
                 with contextlib.suppress(Exception):
                     loop.remove_signal_handler(sig)
-            await self.shutdown_own_orders()
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(MAX_STOP_CANCEL_S):
+                    await self._delete_order_groups()
+                    await self._cancel_tracked_orders_once()
             hb = self.heartbeat_dict()
             print(json.dumps({"sbe_demo_shutdown": hb}), flush=True)
             await self.executor.aclose()
