@@ -76,7 +76,7 @@ def live(tmp_path, exchange):
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
     transport = httpx.MockTransport(exchange.handler)
     runner = SBELiveRunner(
-        LiveSBEConfig(env="demo", db_path=str(tmp_path / "live.sqlite"), bankroll_usd=500.0),
+        LiveSBEConfig(env="demo", db_path=str(tmp_path / "live.sqlite"), bankroll_usd=500.0, enable_crypto=True),
         sync_client=KalshiClient(DEMO, key_id="k", private_key_pem=pem, transport=transport),
         executor=AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=transport),
     )

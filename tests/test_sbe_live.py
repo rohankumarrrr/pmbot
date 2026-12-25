@@ -128,6 +128,7 @@ def test_sbe_live_runner_per_shard_order_groups_and_halt_wipe(tmp_path):
             env="demo",
             db_path=str(tmp_path / "live_drill.sqlite"),
             bankroll_usd=500.0,
+            enable_crypto=True,
             watched_zero_fee_series=("KXBTCD", "KXHIGHNY"),
         )
         runner = SBELiveRunner(cfg, sync_client=sc, executor=ex)

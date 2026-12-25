@@ -589,7 +589,7 @@ def test_live_runner_stop_covers_both_shard_groups(tmp_path):
 
     async def scenario() -> dict:
         live = SBELiveRunner(
-            LiveSBEConfig(env="demo", db_path=str(tmp_path / "live.sqlite"), bankroll_usd=250.0, enable_weather=False),
+            LiveSBEConfig(env="demo", db_path=str(tmp_path / "live.sqlite"), bankroll_usd=250.0, enable_weather=False, enable_crypto=True),
             sync_client=KalshiClient(DEMO, key_id="k", private_key_pem=pem),
             executor=_executor(exchange, pem),
         )

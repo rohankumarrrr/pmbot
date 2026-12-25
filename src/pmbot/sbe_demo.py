@@ -66,6 +66,8 @@ EPS = 1e-9
 MAX_STOP_CANCEL_S = 30.0
 MAX_STOP_READ_WAIT_S = 5.0
 MAY_STILL_BOOK_S = 15.0
+CRYPTO_SERIES = ("KXBTCD",)
+MAX_CONTRACT_COST_USD = 1.0
 
 DEMO_SCHEMA = """
 CREATE TABLE IF NOT EXISTS sbe_demo_orders (
@@ -908,6 +910,8 @@ class SBEDemoGateRunner:
         self.net_positions: dict[str, float] = collections.defaultdict(float, loaded_pos)
         self._last_fill_recorded_at: dict[str, float] = {}
         self._positions_read_from = math.inf
+        self._exchange_positions: dict[str, float] | None = None
+        self._exchange_positions_from = -math.inf
         self.open_inventory_cost: dict[str, float] = dict(loaded_cost)
         self._base_accrued_by_ticker: dict[str, float] = self.store.load_accrued_by_ticker()
         self._last_accrued_by_ticker: dict[str, float] = dict(self._base_accrued_by_ticker)
@@ -1612,6 +1616,32 @@ class SBEDemoGateRunner:
             with contextlib.suppress(asyncio.TimeoutError):
                 await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.lp_refresh_s)
 
+    def _believable_positions(self, ex_positions: dict[str, float] | None) -> dict[str, float] | None:
+        if ex_positions:
+            return ex_positions
+        holds_something = any(abs(qty) >= 0.5 for qty in self.net_positions.values())
+        if ex_positions is None or holds_something or self._exchange_portfolio_value_usd != 0.0:
+            return None
+        return ex_positions
+
+    @staticmethod
+    def _is_crypto(ticker: str) -> bool:
+        return ticker.split("-", 1)[0] in CRYPTO_SERIES
+
+    def _unrecorded_crypto_contracts(self, ex_positions: dict[str, float]) -> float:
+        contracts = 0.0
+        for ticker, qty in ex_positions.items():
+            if self._is_crypto(ticker):
+                recorded_same_side = max(0.0, math.copysign(1.0, qty) * self.net_positions.get(ticker, 0.0))
+                contracts += max(0.0, abs(qty) - recorded_same_side)
+        return contracts
+
+    def _crypto_filled_since_positions_read(self) -> bool:
+        return any(
+            self._is_crypto(ticker) and self._positions_may_miss_a_fill(ticker, self._exchange_positions_from)
+            for ticker in self._last_fill_recorded_at
+        )
+
     async def _crypto_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             try:
@@ -1622,11 +1652,28 @@ class SBEDemoGateRunner:
                     surfaces = await asyncio.to_thread(
                         crypto_pricer.scan_live_crypto,
                         self.client,
-                        series_tickers=("KXBTCD",),
+                        series_tickers=CRYPTO_SERIES,
                     )
+                    ex_positions = self._exchange_positions
+                    if ex_positions is None or self._crypto_filled_since_positions_read():
+                        self.store.log_event("crypto_waits_for_positions", {"last_read_usable": ex_positions is not None})
+                        self.store.commit()
+                        surfaces, ex_positions = [], {}
                     shard2_bal = self._shard_balances.get(2, 0.0)
+                    opening = [o for o in self.live_orders.values() if not o.closing]
+                    resting_risk = sum(o.price * o.remaining for o in opening)
+                    shard2_resting_risk = sum(o.price * o.remaining for o in opening if o.exchange_index == 2)
+                    cash_headroom = shard2_bal - shard2_resting_risk - self.cfg.min_free_cash_usd
+                    held_cost = self._total_open_inventory_cost()
+                    held_cost += MAX_CONTRACT_COST_USD * self._unrecorded_crypto_contracts(ex_positions)
+                    budget_headroom = self.cfg.bankroll_usd - (resting_risk + held_cost)
+                    deployable = min(cash_headroom, budget_headroom)
+                    spent = 0.0
                     active_cry = [o for o in self.live_orders.values() if o.engine == "cry"]
                     held = {o.ticker for o in self.live_orders.values()}
+                    if self.cfg.skip_held_markets:
+                        held |= {t for t, qty in self.net_positions.items() if abs(qty) >= 0.5}
+                        held |= {t for t, qty in ex_positions.items() if abs(qty) >= 0.5}
                     transient_err = False
                     for surf in surfaces:
                         if transient_err:
@@ -1643,7 +1690,7 @@ class SBEDemoGateRunner:
                             if len(active_cry) >= self.cfg.crypto_max_quotes or opp.ticker in held:
                                 break
                             qty = float(min(self.cfg.contracts_per_side, max(1, int(self.cfg.max_quote_usd / price))))
-                            if shard2_bal < price * qty + 1.0:
+                            if spent + price * qty > deployable:
                                 self.store.log_event(
                                     "crypto_shard2_unfunded_skip",
                                     {
@@ -1652,6 +1699,7 @@ class SBEDemoGateRunner:
                                         "price": price,
                                         "rvol": round(surf.realized_vol or 0.0, 3),
                                         "shard2_bal": shard2_bal,
+                                        "deployable": round(deployable - spent, 2),
                                     },
                                 )
                                 self.store.commit()
@@ -1673,6 +1721,7 @@ class SBEDemoGateRunner:
                             )
                             if lo is not None:
                                 active_cry.append(lo)
+                                spent += price * qty
                                 held.add(opp.ticker)
                                 if opp.ticker not in self._subscribed_tickers and main_ws.connected:
                                     await main_ws.subscribe(["trade"], market_tickers=[opp.ticker])
@@ -2006,8 +2055,14 @@ class SBEDemoGateRunner:
         min_ts = max(0, int(self._last_fill_sync_ts) - 120) if self._last_fill_sync_ts > 0 else 0
         pre_reconcile_cids = set(self.live_orders.keys())
         self._positions_read_from = time.monotonic()
-        ex_cids, by_cid, bals, raw_fills, ex_positions = await asyncio.to_thread(self._reconcile_sync, min_ts)
+        try:
+            ex_cids, by_cid, bals, raw_fills, ex_positions = await asyncio.to_thread(self._reconcile_sync, min_ts)
+        except Exception:
+            self._exchange_positions = None
+            raise
         self._shard_balances = bals
+        self._exchange_positions = self._believable_positions(ex_positions)
+        self._exchange_positions_from = self._positions_read_from
         now_ts = time.time()
 
         rest_synced_here = 0
