@@ -128,6 +128,7 @@ def test_sbe_live_runner_per_shard_order_groups_and_halt_wipe(tmp_path):
             env="demo",
             db_path=str(tmp_path / "live_drill.sqlite"),
             bankroll_usd=500.0,
+            enable_crypto=True,
             watched_zero_fee_series=("KXBTCD", "KXHIGHNY"),
         )
         runner = SBELiveRunner(cfg, sync_client=sc, executor=ex)
@@ -473,6 +474,7 @@ def test_sbe_live_persists_lp_accruals_across_restarts_and_collect_sbe_live(tmp_
         try:
             live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
+            inner._shard_balances = {0: 250.0}
             inner.shield.set_program(prog)
             # Place live LIP quote and deliver an SBE OrderbookSnapshot
             lo = await inner._place_live_order(
@@ -672,6 +674,7 @@ def test_post_sweep_closing_offer_avoids_air_pocket_and_reprices(tmp_path):
         try:
             live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
+            inner._shard_balances = {0: 250.0}
             lo = await inner._place_live_order(
                 engine="lip", ticker="KXRT-ART-90", side="no", price=0.58, contracts=25.0, closing=False
             )
@@ -753,6 +756,7 @@ def test_weather_cancels_stale_behind_book_orders(tmp_path):
         try:
             live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
+            inner._shard_balances = {0: 250.0}
             lo = await inner._place_live_order(
                 engine="wth", ticker="KXHIGHNY-26DEC13-T53", side="no", price=0.98, contracts=15.0
             )

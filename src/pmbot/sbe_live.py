@@ -96,10 +96,10 @@ class LiveSBEConfig:
     # Per-shard rolling 15s order-group contract limits
     shard0_group_contracts_limit: int = 250
     shard2_group_contracts_limit: int = 100
-    # Phased engine switches (recommended Day-1 live mix: Weather + NO-only LIP + gated BTC; RFQ off)
+    # Phased engine switches (live mix: Weather + NO-only LIP; RFQ off; crypto off until proven on demo)
     enable_weather: bool = True
     enable_lip: bool = True
-    enable_crypto: bool = True
+    enable_crypto: bool = False
     enable_rfq: bool = False
     # Per-engine quote caps
     max_lp_quotes: int = 8
@@ -372,6 +372,9 @@ class SBELiveRunner:
       - Durable `LiveRiskGuard` (20% drawdown, 8% daily loss, 2x drift halt).
       - Per-shard `order_group_id` lifecycle (`shard 0` and `shard 2`).
       - Engine enable switches (`enable_weather`, `enable_lip`, `enable_crypto`).
+        Crypto is off unless `--crypto` is given, and stays off on prod until a crypto
+        order has been placed and tracked correctly on demo. Turning it on is the
+        owner's decision.
       - `sbel-` client-order-id isolation.
     """
 
@@ -502,6 +505,14 @@ class SBELiveRunner:
             await self.emergency_wipe_own_groups(reason)
         return reason
 
+    def engines_enabled(self) -> dict[str, bool]:
+        return {
+            "weather": self.cfg.enable_weather,
+            "lip": self.cfg.enable_lip,
+            "crypto": self.cfg.enable_crypto,
+            "rfq": self.cfg.enable_rfq,
+        }
+
     async def run_preflight(self) -> dict[str, Any]:
         """Run a non-trading preflight check: risk state, fee guard, balances, shard groups."""
         violations = await self.executor.check_maker_fee_guard(self.check_fee_guard_series())
@@ -518,12 +529,7 @@ class SBELiveRunner:
             "fee_guard_ok": len(violations) == 0,
             "fee_violations": [v.series_ticker for v in violations],
             "shard_balances": shards,
-            "engines_enabled": {
-                "weather": self.cfg.enable_weather,
-                "lip": self.cfg.enable_lip,
-                "crypto": self.cfg.enable_crypto,
-                "rfq": self.cfg.enable_rfq,
-            },
+            "engines_enabled": self.engines_enabled(),
             "hard_limits": {
                 "bankroll_usd": self.cfg.bankroll_usd,
                 "max_drawdown": self.cfg.max_drawdown,
@@ -663,6 +669,8 @@ class SBELiveRunner:
     async def run(self) -> dict[str, Any]:
         """Run the full Gate 2 multi-engine SBE execution loop with durable risk circuit breakers."""
         halted = self.risk.halted_reason
+        start = {"env": self.cfg.env, "engines_enabled": self.engines_enabled(), "halted_reason": halted}
+        print(json.dumps({"sbe_live_start": start}), flush=True)
         self.risk.record_start(halted=bool(halted))
         if halted:
             return await self._run_halted_monitor(halted)

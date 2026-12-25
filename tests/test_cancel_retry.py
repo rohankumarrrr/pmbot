@@ -113,6 +113,7 @@ def run_with_worker(tmp_path, scenario: Scenario, **cfg: Any) -> None:
         runner = SBEDemoGateRunner(
             DemoGateConfig(db_path=str(tmp_path / "gate.sqlite"), **settings), sync_client=client, executor=executor
         )
+        runner._shard_balances = {0: 500.0, 2: 500.0}
         stop = asyncio.Event()
         worker = asyncio.create_task(runner._cancel_worker_loop(stop))
         try:

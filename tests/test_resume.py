@@ -76,7 +76,7 @@ def live(tmp_path, exchange):
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
     transport = httpx.MockTransport(exchange.handler)
     runner = SBELiveRunner(
-        LiveSBEConfig(env="demo", db_path=str(tmp_path / "live.sqlite"), bankroll_usd=500.0),
+        LiveSBEConfig(env="demo", db_path=str(tmp_path / "live.sqlite"), bankroll_usd=500.0, enable_crypto=True),
         sync_client=KalshiClient(DEMO, key_id="k", private_key_pem=pem, transport=transport),
         executor=AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=transport),
     )
@@ -85,12 +85,13 @@ def live(tmp_path, exchange):
 
 
 def on_exchange(engine, positions):
-    engine._reconcile_sync = lambda _min_ts: (set(), {}, {0: 500.0, 2: 0.0}, [], positions)
+    engine._reconcile_sync = lambda _min_ts: (set(), {}, {0: 500.0, 2: 500.0}, [], positions)
 
 
 async def trading_engine(live):
     await live.init_shard_order_groups()
     engine = live.build_execution_runner()
+    engine._shard_balances = {0: 500.0, 2: 500.0}
     on_exchange(engine, {})
     await engine._init_order_group()
     return engine
@@ -233,7 +234,7 @@ def test_a_stop_during_the_check_after_a_resume_opens_no_more_groups(live, excha
             engine._stopping = True
 
         if stop_arrives == "while the check reads":
-            engine._reconcile_sync = lambda _min_ts: (stop(), set(), {}, {0: 500.0, 2: 0.0}, [], {})[1:]
+            engine._reconcile_sync = lambda _min_ts: (stop(), set(), {}, {0: 500.0, 2: 500.0}, [], {})[1:]
         else:
             exchange.on_group_create = stop
         await engine._reconcile_once()
