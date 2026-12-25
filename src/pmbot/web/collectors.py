@@ -4,11 +4,14 @@ import collections
 import gzip
 import json
 import math
+import os
 import re
 import sqlite3
 import statistics
 import subprocess
+import threading
 import time
+import zlib
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -31,6 +34,12 @@ MIN_PAYOUT_USD = 1.0
 MAX_SERIES_POINTS = 450
 BOT_ORDER_AND_POSITION_LIST_LIMIT = 200
 TAPE_QUOTA_BYTES = 2 * 1024 * 1024 * 1024
+TAPE_TICK_EVENT = "CfBenchmarks5HzEvent"
+TAPE_CHUNK_BYTES = 128 * 1024
+TAPE_OVERLAP_BYTES = 64
+TAPE_NEWEST_FILES_RECHECKED = 4
+TAPE_FOLDER_SETTLED_AFTER_S = 1.0
+HEARTBEAT_CHART_POINTS = 360
 SBE_LIVE_STALE_AFTER_S = 300.0
 SBE_LIVE_EXPIRED_GRACE_S = 120.0
 SBE_LIVE_CANCEL_STATUSES = ("cancelled", "canceled", "expired", "closed_on_exchange")
@@ -160,50 +169,57 @@ class MarketMetaCache:
         return merged
 
 
+def _systemctl_show(units: tuple[str, ...]) -> dict[str, dict[str, str]]:
+    try:
+        out = subprocess.run(
+            [
+                "systemctl",
+                "show",
+                *units,
+                "--property=Id,ActiveState,SubState,MemoryCurrent,ActiveEnterTimestampMonotonic,MainPID",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        ).stdout
+    except Exception:
+        return {}
+    props_by_unit: dict[str, dict[str, str]] = {}
+    for block in out.split("\n\n"):
+        props: dict[str, str] = {}
+        for line in block.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                props[k.strip()] = v.strip()
+        props_by_unit[props.get("Id", "").removesuffix(".service")] = props
+    return props_by_unit
+
+
 def collect_systemd_services(units: tuple[str, ...] = SYSTEMD_UNITS) -> list[dict[str, Any]]:
+    shown = _systemctl_show(units)
     rows: list[dict[str, Any]] = []
     for unit in units:
+        props = shown.get(unit, {})
         info = {
             "unit": unit,
-            "active_state": "unknown",
-            "sub_state": "unknown",
+            "active_state": props.get("ActiveState", "unknown"),
+            "sub_state": props.get("SubState", "unknown"),
             "memory_mb": None,
             "uptime_s": None,
             "pid": None,
         }
-        try:
-            proc = subprocess.run(
-                [
-                    "systemctl",
-                    "show",
-                    unit,
-                    "--property=ActiveState,SubState,MemoryCurrent,ActiveEnterTimestampMonotonic,MainPID",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-                check=False,
-            )
-            props: dict[str, str] = {}
-            for line in proc.stdout.splitlines():
-                if "=" in line:
-                    k, v = line.split("=", 1)
-                    props[k.strip()] = v.strip()
-            info["active_state"] = props.get("ActiveState", "unknown")
-            info["sub_state"] = props.get("SubState", "unknown")
-            mem = props.get("MemoryCurrent", "")
-            if mem.isdigit() and int(mem) < (1 << 60):
-                info["memory_mb"] = round(int(mem) / (1024 * 1024), 1)
-            pid = props.get("MainPID", "")
-            if pid.isdigit() and int(pid) > 0:
-                info["pid"] = int(pid)
-            mono = props.get("ActiveEnterTimestampMonotonic", "")
-            if mono.isdigit() and int(mono) > 0 and info["active_state"] == "active":
-                uptime_s = time.monotonic() - (int(mono) / 1_000_000.0)
-                if uptime_s >= 0:
-                    info["uptime_s"] = int(uptime_s)
-        except Exception:
-            pass
+        mem = props.get("MemoryCurrent", "")
+        if mem.isdigit() and int(mem) < (1 << 60):
+            info["memory_mb"] = round(int(mem) / (1024 * 1024), 1)
+        pid = props.get("MainPID", "")
+        if pid.isdigit() and int(pid) > 0:
+            info["pid"] = int(pid)
+        mono = props.get("ActiveEnterTimestampMonotonic", "")
+        if mono.isdigit() and int(mono) > 0 and info["active_state"] == "active":
+            uptime_s = time.monotonic() - (int(mono) / 1_000_000.0)
+            if uptime_s >= 0:
+                info["uptime_s"] = int(uptime_s)
         rows.append(info)
     return rows
 
@@ -221,16 +237,10 @@ def collect_tape_inventory(tape_dir: Path, quota_bytes: int = TAPE_QUOTA_BYTES) 
             "newest_ts": None,
             "recent_files": [],
         }
-    files: list[tuple[float, int, str]] = []
-    total = 0
-    for p in tape_dir.glob("*.jsonl.gz"):
-        try:
-            st = p.stat()
-        except OSError:
-            continue
-        total += st.st_size
-        files.append((st.st_mtime, st.st_size, p.name))
-    files.sort(key=lambda x: x[0])
+    tape = _tape_folder(tape_dir)
+    with tape.lock:
+        files = tape.files_oldest_first(tape_dir)
+    total = sum(size for _, size, _ in files)
     recent = [
         {"name": name, "size_mb": round(size / (1024 * 1024), 2), "mtime": int(mtime)}
         for mtime, size, name in files[-12:][::-1]
@@ -248,10 +258,39 @@ def collect_tape_inventory(tape_dir: Path, quota_bytes: int = TAPE_QUOTA_BYTES) 
     }
 
 
-_TAPE_BAR_CACHE: dict[tuple[str, int, int, int], tuple[dict[str, dict[str, Any]], dict[str, dict[int, dict[str, float]]]]] = {}
+def _add_tape_line(
+    line: str,
+    bar_seconds: int,
+    latest: dict[str, dict[str, Any]],
+    buckets: dict[str, dict[int, dict[str, float]]],
+) -> None:
+    try:
+        rec = json.loads(line)
+    except json.JSONDecodeError:
+        return
+    data = rec.get("data") or {}
+    idx = data.get("index_id")
+    val = _float_or_none(data.get("value_usd"))
+    ts_ms = data.get("source_ts_ms") or rec.get("recv_ts_ms")
+    if idx not in buckets or val is None or not ts_ms:
+        return
+    ts = float(ts_ms) / 1000.0
+    prev = latest.get(idx)
+    if prev is None or ts >= prev["ts"]:
+        latest[idx] = {"index_id": idx, "price": val, "ts": ts}
+    b = int(ts // bar_seconds) * bar_seconds
+    bar = buckets[idx].get(b)
+    if bar is None:
+        buckets[idx][b] = {"time": b, "open": val, "high": val, "low": val, "close": val}
+    else:
+        if val > bar["high"]:
+            bar["high"] = val
+        if val < bar["low"]:
+            bar["low"] = val
+        bar["close"] = val
 
 
-def _scan_tape_file(
+def _scan_whole_tape_file(
     path: Path,
     bar_seconds: int,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[int, dict[str, float]]]]:
@@ -259,42 +298,99 @@ def _scan_tape_file(
     buckets: dict[str, dict[int, dict[str, float]]] = {idx: {} for idx, _ in INDEX_ASSETS}
     try:
         with gzip.open(path, "rt", encoding="utf-8", errors="ignore") as fh:
-            while True:
-                try:
-                    line = fh.readline()
-                except (OSError, EOFError):
-                    break
-                if not line:
-                    break
-                if "CfBenchmarks5HzEvent" not in line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                data = rec.get("data") or {}
-                idx = data.get("index_id")
-                val = _float_or_none(data.get("value_usd"))
-                ts_ms = data.get("source_ts_ms") or rec.get("recv_ts_ms")
-                if idx not in buckets or val is None or not ts_ms:
-                    continue
-                ts = float(ts_ms) / 1000.0
-                prev = latest.get(idx)
-                if prev is None or ts >= prev["ts"]:
-                    latest[idx] = {"index_id": idx, "price": val, "ts": ts}
-                b = int(ts // bar_seconds) * bar_seconds
-                bar = buckets[idx].get(b)
-                if bar is None:
-                    buckets[idx][b] = {"time": b, "open": val, "high": val, "low": val, "close": val}
-                else:
-                    if val > bar["high"]:
-                        bar["high"] = val
-                    if val < bar["low"]:
-                        bar["low"] = val
-                    bar["close"] = val
-    except (OSError, EOFError):
+            for line in fh:
+                if TAPE_TICK_EVENT in line:
+                    _add_tape_line(line, bar_seconds, latest, buckets)
+    except (OSError, EOFError, zlib.error):
         pass
     return latest, buckets
+
+
+class _TapeFileFollower:
+    def __init__(self, bar_seconds: int) -> None:
+        self.bar_seconds = bar_seconds
+        self.read_at: tuple[float, int] | None = None
+        self._start_over()
+
+    def _start_over(self) -> None:
+        self.latest: dict[str, dict[str, Any]] = {}
+        self.buckets: dict[str, dict[int, dict[str, float]]] = {idx: {} for idx, _ in INDEX_ASSETS}
+        self.unzip = zlib.decompressobj(wbits=31)
+        self.offset = 0
+        self.last_bytes_read = b""
+        self.unfinished_line = b""
+
+    def read_new_bytes(self, path: Path, mtime_and_size: tuple[float, int]) -> None:
+        if mtime_and_size == self.read_at:
+            return
+        try:
+            with path.open("rb") as fh:
+                fh.seek(self.offset - len(self.last_bytes_read))
+                data = fh.read()
+                cut_or_replaced = not data.startswith(self.last_bytes_read)
+                if cut_or_replaced:
+                    self._start_over()
+                    fh.seek(0)
+                    data = fh.read()
+        except OSError:
+            return
+        self.read_at = mtime_and_size
+        new = data[len(self.last_bytes_read) :]
+        self.offset += len(new)
+        self.last_bytes_read = data[-TAPE_OVERLAP_BYTES:]
+        try:
+            for i in range(0, len(new), TAPE_CHUNK_BYTES):
+                self._add_text(self.unzip.decompress(new[i : i + TAPE_CHUNK_BYTES]))
+            is_one_intact_stream = not self.unzip.unused_data
+        except zlib.error:
+            is_one_intact_stream = False
+        if not is_one_intact_stream:
+            self.latest, self.buckets = _scan_whole_tape_file(path, self.bar_seconds)
+        elif self.unzip.eof:
+            self._add_text(b"\n")
+
+    def _add_text(self, text: bytes) -> None:
+        event = TAPE_TICK_EVENT.encode()
+        *lines, self.unfinished_line = (self.unfinished_line + text).split(b"\n")
+        for line in lines:
+            if event in line:
+                _add_tape_line(line.decode("utf-8", "ignore"), self.bar_seconds, self.latest, self.buckets)
+
+
+class _TapeFolder:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.files: dict[str, tuple[float, int]] = {}
+        self.listed_at_mtime_ns: int | None = None
+        self.followers: dict[tuple[str, int], _TapeFileFollower] = {}
+
+    def files_oldest_first(self, tape_dir: Path) -> list[tuple[float, int, str]]:
+        to_check = sorted(self.files, key=lambda name: self.files[name][0])[-TAPE_NEWEST_FILES_RECHECKED:]
+        folder = tape_dir.stat()
+        if folder.st_mtime_ns != self.listed_at_mtime_ns:
+            names = [name for name in os.listdir(tape_dir) if name.endswith(".jsonl.gz")]
+            to_check += [name for name in names if name not in self.files]
+            self.files = {name: self.files.get(name, (0.0, 0)) for name in names}
+            could_change_again_at_same_mtime = time.time() - folder.st_mtime <= TAPE_FOLDER_SETTLED_AFTER_S
+            self.listed_at_mtime_ns = None if could_change_again_at_same_mtime else folder.st_mtime_ns
+        for name in to_check:
+            if name not in self.files:
+                continue
+            try:
+                st = os.stat(tape_dir / name)
+            except OSError:
+                del self.files[name]
+                continue
+            self.files[name] = (st.st_mtime, st.st_size)
+        return sorted(((mtime, size, name) for name, (mtime, size) in self.files.items()), key=lambda x: x[0])
+
+
+_TAPE_FOLDERS_BY_INODE: dict[tuple[int, int], _TapeFolder] = {}
+
+
+def _tape_folder(tape_dir: Path) -> _TapeFolder:
+    st = tape_dir.stat()
+    return _TAPE_FOLDERS_BY_INODE.setdefault((st.st_dev, st.st_ino), _TapeFolder())
 
 
 def collect_latest_cf_ticks_from_tape(
@@ -307,42 +403,30 @@ def collect_latest_cf_ticks_from_tape(
     merged_buckets: dict[str, dict[int, dict[str, float]]] = {idx: {} for idx, _ in INDEX_ASSETS}
     if not tape_dir.exists():
         return latest, {idx: [] for idx, _ in INDEX_ASSETS}
-    sized: list[tuple[float, int, Path]] = []
-    for p in tape_dir.glob("*.jsonl.gz"):
-        try:
-            st = p.stat()
-        except OSError:
-            continue
-        if st.st_size > 0:
-            sized.append((st.st_mtime, st.st_size, p))
-    sized.sort(key=lambda x: x[0])
-    chosen = sized[-max_files:]
-    for idx_pos, (mtime, size, path) in enumerate(chosen):
-        is_newest = idx_pos == len(chosen) - 1
-        cache_key = (path.name, int(mtime), size, bar_seconds)
-        cached = None if is_newest else _TAPE_BAR_CACHE.get(cache_key)
-        if cached is None:
-            file_latest, file_buckets = _scan_tape_file(path, bar_seconds)
-            if not is_newest:
-                if len(_TAPE_BAR_CACHE) > 64:
-                    _TAPE_BAR_CACHE.clear()
-                _TAPE_BAR_CACHE[cache_key] = (file_latest, file_buckets)
-        else:
-            file_latest, file_buckets = cached
-        for idx, tick in file_latest.items():
-            prev = latest.get(idx)
-            if prev is None or tick["ts"] >= prev["ts"]:
-                latest[idx] = dict(tick)
-        for idx, bmap in file_buckets.items():
-            dest = merged_buckets[idx]
-            for b, bar in bmap.items():
-                cur = dest.get(b)
-                if cur is None:
-                    dest[b] = dict(bar)
-                else:
-                    cur["high"] = max(cur["high"], bar["high"])
-                    cur["low"] = min(cur["low"], bar["low"])
-                    cur["close"] = bar["close"]
+    tape = _tape_folder(tape_dir)
+    with tape.lock:
+        chosen = [f for f in tape.files_oldest_first(tape_dir) if f[1] > 0][-max_files:]
+        previous = tape.followers
+        tape.followers = {key: follower for key, follower in previous.items() if key[1] != bar_seconds}
+        for mtime, size, name in chosen:
+            key = (name, bar_seconds)
+            follower = previous.get(key) or _TapeFileFollower(bar_seconds)
+            follower.read_new_bytes(tape_dir / name, (mtime, size))
+            tape.followers[key] = follower
+            for idx, tick in follower.latest.items():
+                prev = latest.get(idx)
+                if prev is None or tick["ts"] >= prev["ts"]:
+                    latest[idx] = dict(tick)
+            for idx, bmap in follower.buckets.items():
+                dest = merged_buckets[idx]
+                for b, bar in bmap.items():
+                    cur = dest.get(b)
+                    if cur is None:
+                        dest[b] = dict(bar)
+                    else:
+                        cur["high"] = max(cur["high"], bar["high"])
+                        cur["low"] = min(cur["low"], bar["low"])
+                        cur["close"] = bar["close"]
     bars = {
         idx: [bmap[k] for k in sorted(bmap.keys())]
         for idx, bmap in merged_buckets.items()
@@ -384,41 +468,67 @@ def collect_log_tail(logs_dir: Path, max_lines_per_source: int = 35) -> list[dic
     return entries[-120:]
 
 
+DOWNSAMPLED_HEARTBEATS_IN_ONE_ROW_SQL = """
+WITH RECURSIVE
+step(n) AS MATERIALIZED (SELECT MAX(1, COUNT(*) / ?) FROM sbe_heartbeats),
+every_nth(ts) AS (
+    SELECT MIN(ts) FROM sbe_heartbeats
+    UNION ALL
+    SELECT (SELECT ts FROM sbe_heartbeats WHERE ts > every_nth.ts ORDER BY ts LIMIT 1 OFFSET (SELECT n - 1 FROM step))
+    FROM every_nth WHERE every_nth.ts IS NOT NULL
+)
+SELECT json_group_array(json_array(CAST(h.ts AS INTEGER), quote(h.events_per_sec), quote(h.wire_p50_ms),
+                                   quote(h.wire_p95_ms), h.books_tracked, h.lp_active_quotes, h.cf_ticks))
+FROM (SELECT ts FROM every_nth UNION SELECT MAX(ts) FROM sbe_heartbeats ORDER BY ts) AS kept
+CROSS JOIN sbe_heartbeats AS h ON h.ts = kept.ts
+"""
+_HEARTBEATS_BY_INODE: dict[tuple[int, int], tuple[tuple[Any, ...], dict[str, Any] | None, list[dict[str, Any]]]] = {}
+
+
+def _collect_heartbeats(sbe_db: Path) -> tuple[float, dict[str, Any] | None, list[dict[str, Any]]]:
+    st = sbe_db.stat()
+    inode = (st.st_dev, st.st_ino)
+    with open_readonly(sbe_db) as db:
+        first_last_and_newest = tuple(
+            db.one(
+                """SELECT (SELECT MIN(ts) FROM sbe_heartbeats), (SELECT MAX(ts) FROM sbe_heartbeats),
+                          (SELECT MAX(rowid) FROM sbe_heartbeats)"""
+            )
+        )
+        known = _HEARTBEATS_BY_INODE.get(inode)
+        if known is None or known[0] != first_last_and_newest:
+            heartbeat: dict[str, Any] | None = None
+            last_row = db.one("SELECT * FROM sbe_heartbeats ORDER BY ts DESC LIMIT 1")
+            if last_row:
+                heartbeat = dict(last_row)
+                heartbeat["lp_shield_cancels"] = json.loads(heartbeat.pop("lp_shield_cancels_json", "{}") or "{}")
+            points = [
+                {
+                    "time": ts,
+                    "events_per_sec": round(float(events_per_sec), 1),
+                    "wire_p50_ms": _float_or_none(p50),
+                    "wire_p95_ms": _float_or_none(p95),
+                    "books_tracked": books,
+                    "lp_active_quotes": quotes,
+                    "cf_ticks": cf_ticks,
+                }
+                for ts, events_per_sec, p50, p95, books, quotes, cf_ticks in json.loads(
+                    db.one(DOWNSAMPLED_HEARTBEATS_IN_ONE_ROW_SQL, [HEARTBEAT_CHART_POINTS])[0]
+                )
+            ]
+            known = _HEARTBEATS_BY_INODE[inode] = (first_last_and_newest, heartbeat, points)
+    first_ts, last_ts, _ = first_last_and_newest
+    uptime_hours = round((float(last_ts) - float(first_ts)) / 3600.0, 2) if first_ts and last_ts else 0.0
+    return uptime_hours, known[1], known[2]
+
+
 def collect_sbe_fast(sbe_db: Path, tape_dir: Path, logs_dir: Path) -> dict[str, Any]:
     now_ts = time.time()
     heartbeat: dict[str, Any] | None = None
     telemetry_series: list[dict[str, Any]] = []
     uptime_hours = 0.0
     if sbe_db.exists():
-        with open_readonly(sbe_db) as db:
-            first_row = db.one("SELECT MIN(ts) AS t0, MAX(ts) AS t1 FROM sbe_heartbeats")
-            if first_row and first_row["t0"] and first_row["t1"]:
-                uptime_hours = round((float(first_row["t1"]) - float(first_row["t0"])) / 3600.0, 2)
-            last_row = db.one("SELECT * FROM sbe_heartbeats ORDER BY ts DESC LIMIT 1")
-            if last_row:
-                heartbeat = dict(last_row)
-                heartbeat["lp_shield_cancels"] = json.loads(heartbeat.pop("lp_shield_cancels_json", "{}") or "{}")
-            hb_rows = db.query(
-                """SELECT ts, events_per_sec, wire_p50_ms, wire_p95_ms, books_tracked,
-                          lp_active_quotes, cf_ticks, rfqs_seen, rfqs_quoted
-                   FROM sbe_heartbeats
-                   ORDER BY ts ASC"""
-            )
-            telemetry_series = _downsample(
-                [
-                    {
-                        "time": int(r["ts"]),
-                        "events_per_sec": round(float(r["events_per_sec"] or 0.0), 1),
-                        "wire_p50_ms": _float_or_none(r["wire_p50_ms"]),
-                        "wire_p95_ms": _float_or_none(r["wire_p95_ms"]),
-                        "books_tracked": int(r["books_tracked"] or 0),
-                        "lp_active_quotes": int(r["lp_active_quotes"] or 0),
-                        "cf_ticks": int(r["cf_ticks"] or 0),
-                    }
-                    for r in hb_rows
-                ],
-                max_points=360,
-            )
+        uptime_hours, heartbeat, telemetry_series = _collect_heartbeats(sbe_db)
     latest_ticks, recent_bars = collect_latest_cf_ticks_from_tape(tape_dir, max_files=3, bar_seconds=60)
     if sbe_db.exists() and len(latest_ticks) < len(INDEX_ASSETS):
         with open_readonly(sbe_db) as db:
