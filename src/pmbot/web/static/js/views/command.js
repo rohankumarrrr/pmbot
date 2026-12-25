@@ -841,7 +841,7 @@
     };
     const rows = (pulse.services || []).map((s) => ({ key: s.unit, unit: s.unit, state: s.active_state, memory_mb: s.memory_mb, uptime_s: s.uptime_s }));
     const realRow = rows.findIndex((r) => r.key === "pmbot-sbe-live");
-    rows.splice(realRow >= 0 ? realRow + 1 : 0, 0, liveRow);
+    if (snap) rows.splice(realRow >= 0 ? realRow + 1 : 0, 0, liveRow);
     for (const row of rows) host.append(serviceRow(row));
 
     const tape = pulse.tape || {};

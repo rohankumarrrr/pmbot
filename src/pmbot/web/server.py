@@ -115,17 +115,25 @@ class DashboardStore:
             try:
                 fn()
             except Exception as exc:
-                with self._lock:
+                with self._cond:
                     self._last_error = f"{name}: {exc!r}"
+                    self._cond.notify_all()
             self._stop.wait(interval_s)
 
-    def start(self) -> None:
+    def _refresh_full_after_first_pulse(self) -> None:
+        with self._cond:
+            self._cond.wait_for(lambda: self._pulse_seq or self._last_error or self._stop.is_set())
+        if not self._stop.is_set():
+            self.refresh_full()
+
+    def start(self, *, wait_for_data: bool = True) -> None:
         self._stop.clear()
-        self.refresh_pulse()
-        self.refresh_full()
+        if wait_for_data:
+            self.refresh_pulse()
+            self.refresh_full()
         specs = [
             ("pulse", self.fast_interval_s, self.refresh_pulse),
-            ("full", self.full_interval_s, self.refresh_full),
+            ("full", self.full_interval_s, self._refresh_full_after_first_pulse),
         ]
         if self.allow_ssh:
             specs.append(("live", self.live_interval_s, self.refresh_live))
@@ -143,8 +151,9 @@ class DashboardStore:
         self._stop.set()
         with self._cond:
             self._cond.notify_all()
+        deadline = time.monotonic() + 2.0
         for th in self._threads:
-            th.join(timeout=2.0)
+            th.join(timeout=max(0.0, deadline - time.monotonic()))
         self._threads.clear()
 
     def get_pulse_bytes(self) -> tuple[int, bytes]:
@@ -158,7 +167,7 @@ class DashboardStore:
     def health(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "status": "ok",
+                "status": "ok" if self._snapshot_seq else "starting",
                 "readonly_db": True,
                 "uptime_s": round(time.time() - self.started_ts, 1),
                 "pulse_seq": self._pulse_seq,
@@ -217,6 +226,16 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _health_bytes(self) -> bytes:
+        store: DashboardStore = self.server.store  # type: ignore[attr-defined]
+        return json.dumps(store.health(), separators=(",", ":")).encode("utf-8")
+
+    def _send_collected(self, seq: int, body: bytes) -> None:
+        if seq:
+            self._send_bytes(body, "application/json; charset=utf-8")
+        else:
+            self._send_bytes(self._health_bytes(), "application/json; charset=utf-8", status=HTTPStatus.SERVICE_UNAVAILABLE)
+
     def _serve_static(self, rel_path: str) -> None:
         static_dir: Path = self.server.static_dir  # type: ignore[attr-defined]
         candidate = (static_dir / rel_path).resolve()
@@ -249,8 +268,12 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             p_seq, p_bytes = store.get_pulse_bytes()
             s_seq, s_bytes = store.get_snapshot_bytes()
             self.wfile.write(b"retry: 3000\n\n")
-            self.wfile.write(b"event: snapshot\ndata: " + s_bytes + b"\n\n")
-            self.wfile.write(b"event: pulse\ndata: " + p_bytes + b"\n\n")
+            if s_seq:
+                self.wfile.write(b"event: snapshot\ndata: " + s_bytes + b"\n\n")
+            else:
+                self.wfile.write(b"event: starting\ndata: " + self._health_bytes() + b"\n\n")
+            if p_seq:
+                self.wfile.write(b"event: pulse\ndata: " + p_bytes + b"\n\n")
             self.wfile.flush()
             while True:
                 p_seq, new_p, s_seq, new_s, stopped = store.wait_for_update(p_seq, s_seq, timeout_s=15.0)
@@ -258,6 +281,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     break
                 if new_s is not None:
                     self.wfile.write(b"event: snapshot\ndata: " + new_s + b"\n\n")
+                elif not s_seq:
+                    self.wfile.write(b"event: starting\ndata: " + self._health_bytes() + b"\n\n")
                 if new_p is not None:
                     self.wfile.write(b"event: pulse\ndata: " + new_p + b"\n\n")
                 if new_s is None and new_p is None:
@@ -278,16 +303,13 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._serve_static(path[len("/static/") :])
             return
         if path == "/api/health":
-            body = json.dumps(store.health(), separators=(",", ":")).encode("utf-8")
-            self._send_bytes(body, "application/json; charset=utf-8")
+            self._send_bytes(self._health_bytes(), "application/json; charset=utf-8")
             return
         if path == "/api/pulse":
-            _, body = store.get_pulse_bytes()
-            self._send_bytes(body, "application/json; charset=utf-8")
+            self._send_collected(*store.get_pulse_bytes())
             return
         if path == "/api/snapshot":
-            _, body = store.get_snapshot_bytes()
-            self._send_bytes(body, "application/json; charset=utf-8")
+            self._send_collected(*store.get_snapshot_bytes())
             return
         if path == "/api/stream":
             self._serve_sse()
@@ -316,8 +338,8 @@ def run_server(
         full_interval_s=full_interval_s,
         allow_ssh=allow_ssh,
     )
-    store.start()
     httpd = DashboardHTTPServer((host, port), store)
+    store.start(wait_for_data=False)
     print(json.dumps({"pmbot_dashboard": "listening", "host": host, "port": port, "readonly_db": True}), flush=True)
     try:
         httpd.serve_forever()

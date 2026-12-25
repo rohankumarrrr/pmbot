@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import gzip
 import json
+import re
+import socket
 import sqlite3
 import struct
 import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -28,7 +31,8 @@ from pmbot.web.collectors import (
     sanitize_text,
 )
 from pmbot.web.readonly_db import open_readonly
-from pmbot.web.server import DashboardHTTPServer, DashboardStore
+from pmbot.web import server as web_server
+from pmbot.web.server import STATIC_DIR, DashboardHTTPServer, DashboardStore, run_server
 
 
 class _StaticAssetRefs(HTMLParser):
@@ -347,6 +351,173 @@ def test_dashboard_http_and_sse_server_end_to_end(tmp_path):
         httpd.shutdown()
         httpd.server_close()
         th.join(timeout=2.0)
+
+
+@contextmanager
+def _starting_dashboard(root: Path, **intervals: float):
+    store = DashboardStore(
+        root_dir=root,
+        fast_interval_s=intervals.get("fast", 60.0),
+        full_interval_s=intervals.get("full", 60.0),
+        allow_ssh=False,
+        market_cache=MarketMetaCache(fetcher=lambda tickers: {}),
+    )
+    httpd = DashboardHTTPServer(("127.0.0.1", 0), store)
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    store.start(wait_for_data=False)
+    try:
+        yield store, f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        store.stop()
+        httpd.shutdown()
+        httpd.server_close()
+        th.join(timeout=2.0)
+
+
+def _get_json(url: str) -> tuple[int, dict]:
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read())
+
+
+def _next_event(stream) -> tuple[str, dict]:
+    while True:
+        line = stream.readline().decode("utf-8")
+        assert line, "stream closed"
+        if line.startswith("event: "):
+            return line[7:].strip(), json.loads(stream.readline()[len("data: ") :])
+
+
+def _event_named(stream, name: str) -> dict:
+    while True:
+        kind, data = _next_event(stream)
+        if kind == name:
+            return data
+
+
+def test_dashboard_answers_before_anything_is_collected_and_fills_in_as_data_lands(tmp_path, monkeypatch):
+    gates = {"collect_sbe_fast": threading.Event(), "collect_sbe_engines": threading.Event()}
+    collected: list[str] = []
+
+    def held_back(name):
+        real = getattr(web_server, name)
+
+        def collect(*args, **kwargs):
+            assert gates[name].wait(timeout=20)
+            collected.append(name)
+            return real(*args, **kwargs)
+
+        return collect
+
+    for name in gates:
+        monkeypatch.setattr(web_server, name, held_back(name))
+
+    try:
+        with _starting_dashboard(_build_synthetic_workspace(tmp_path)) as (_, base):
+            with urllib.request.urlopen(f"{base}/", timeout=5) as r:
+                assert "<title>pmbot" in r.read().decode("utf-8")
+            status, health = _get_json(f"{base}/api/health")
+            assert (status, health["status"], health["pulse_seq"], health["snapshot_seq"]) == (200, "starting", 0, 0)
+            for path in ("/api/pulse", "/api/snapshot"):
+                status, body = _get_json(f"{base}{path}")
+                assert (status, body["status"]) == (503, "starting"), path
+
+            with urllib.request.urlopen(f"{base}/api/stream", timeout=20) as stream:
+                kind, body = _next_event(stream)
+                assert (kind, body["status"], body["last_error"]) == ("starting", "starting", None)
+                assert collected == []
+
+                gates["collect_sbe_fast"].set()
+                assert "services" in _event_named(stream, "pulse")
+                assert _get_json(f"{base}/api/pulse")[0] == 200
+                assert _get_json(f"{base}/api/snapshot")[0] == 503
+
+                gates["collect_sbe_engines"].set()
+                snap = _event_named(stream, "snapshot")
+                assert snap["sbe"]["available"] is True
+                assert _get_json(f"{base}/api/snapshot") == (200, snap)
+                assert _get_json(f"{base}/api/health")[1]["status"] == "ok"
+                assert collected == ["collect_sbe_fast", "collect_sbe_engines"]
+
+            with urllib.request.urlopen(f"{base}/api/stream", timeout=5) as late:
+                assert [_next_event(late)[0], _next_event(late)[0]] == ["snapshot", "pulse"]
+    finally:
+        for gate in gates.values():
+            gate.set()
+
+
+@pytest.mark.parametrize("collector", ["collect_sbe_fast", "collect_sbe_engines"])
+def test_a_failed_first_refresh_is_reported_and_retried(tmp_path, monkeypatch, collector):
+    real, broken = getattr(web_server, collector), threading.Event()
+    broken.set()
+
+    def collect(*args, **kwargs):
+        if broken.is_set():
+            raise RuntimeError("synthetic failure")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(web_server, collector, collect)
+    with _starting_dashboard(_build_synthetic_workspace(tmp_path), fast=0.05, full=0.05) as (_, base):
+        with urllib.request.urlopen(f"{base}/api/stream", timeout=20) as stream:
+            while "synthetic failure" not in str(_event_named(stream, "starting")["last_error"]):
+                pass
+            _, health = _get_json(f"{base}/api/health")
+            assert health["status"] == "starting"
+            assert "synthetic failure" in health["last_error"]
+            broken.clear()
+            assert _event_named(stream, "snapshot")["sbe"]["available"] is True
+            assert _get_json(f"{base}/api/health")[1]["status"] == "ok"
+
+
+def test_a_stream_waiting_for_the_first_snapshot_is_never_silent_long_enough_for_the_page_to_reconnect(tmp_path, monkeypatch):
+    gate = threading.Event()
+    monkeypatch.setattr(web_server, "collect_sbe_fast", lambda *args: gate.wait(timeout=20) and {})
+    waits: list[float] = []
+    real_wait = DashboardStore.wait_for_update
+
+    def short_wait(self, last_pulse, last_snapshot, timeout_s=15.0):
+        waits.append(timeout_s)
+        return real_wait(self, last_pulse, last_snapshot, timeout_s=0.02)
+
+    monkeypatch.setattr(DashboardStore, "wait_for_update", short_wait)
+    try:
+        with _starting_dashboard(tmp_path) as (_, base):
+            with urllib.request.urlopen(f"{base}/api/stream", timeout=5) as stream:
+                assert [_next_event(stream)[0] for _ in range(4)] == ["starting"] * 4
+    finally:
+        gate.set()
+    page = (STATIC_DIR / "js" / "main.js").read_text(encoding="utf-8")
+    assert 'addEventListener("starting"' in page
+    assert max(waits) * 1000 < int(re.search(r"STALE_AFTER_MS = (\d+)", page).group(1))
+
+
+def test_run_server_fails_on_a_taken_port_before_collecting_anything(tmp_path, monkeypatch):
+    calls: list[str] = []
+    for name in ("collect_sbe_fast", "collect_sbe_engines"):
+        monkeypatch.setattr(web_server, name, lambda *args, name=name: calls.append(name) or {})
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        with pytest.raises(OSError):
+            run_server(port=taken.getsockname()[1], root_dir=tmp_path, allow_ssh=False)
+    assert calls == []
+
+
+def test_stopping_during_a_refresh_waits_once_for_all_loops_not_once_per_loop(tmp_path, monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(web_server.time, "monotonic", lambda: clock[0])
+
+    class StuckThread:
+        def join(self, timeout: float) -> None:
+            clock[0] += timeout
+
+    store = DashboardStore(root_dir=tmp_path, allow_ssh=False)
+    store._threads.extend(StuckThread() for _ in range(3))
+    store.stop()
+    assert clock[0] - 100.0 == pytest.approx(2.0)
 
 
 def test_home_screen_manifest_and_every_icon_serve_with_their_declared_type_and_size(tmp_path):

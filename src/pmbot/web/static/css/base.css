@@ -1180,6 +1180,10 @@ td.num {
   background: var(--info);
 }
 
+.starting-note {
+  margin: 0 0 16px;
+}
+
 .callout-good::before {
   background: var(--good);
 }

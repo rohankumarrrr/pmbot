@@ -279,6 +279,7 @@
   };
 
   const updateFleetPills = (pulse, snapshot) => {
+    if (!snapshot) return;
     const services = Object.fromEntries(((pulse && pulse.services) || []).map((s) => [s.unit, s.active_state]));
     const fleetNow = (snapshot && snapshot.fleet) || {};
     for (const bot of PRACTICE_BOTS) {
@@ -463,7 +464,18 @@
     });
   };
 
+  const onStarting = (health) => {
+    const lead = health.last_error
+      ? `Couldn't read the bots' records yet (${health.last_error}). Trying again.`
+      : "Starting up: reading the bots' records, which can take a few minutes.";
+    const words = `${lead} ${state.snapshot ? "The figures below are from before the restart." : "The page fills in by itself."}`;
+    const note = $("starting-note");
+    if (note.textContent !== words) note.textContent = words;
+    note.hidden = false;
+  };
+
   const onSnapshot = (data) => {
+    $("starting-note").hidden = true;
     state.snapshot = data;
     if (data.pulse) state.pulse = data.pulse;
     updateTopbar(state.pulse, state.snapshot);
@@ -482,11 +494,13 @@
     const askedAt = Date.now();
     try {
       const resp = await fetch("/api/snapshot", { cache: "no-store" });
-      if (!resp.ok) throw new Error(`snapshot ${resp.status}`);
+      const starting = resp.status === 503;
+      if (!resp.ok && !starting) throw new Error(`snapshot ${resp.status}`);
       const data = await resp.json();
       if (link.heardAt > askedAt) return;
       heard();
-      onSnapshot(data);
+      if (starting) onStarting(data);
+      else onSnapshot(data);
     } catch (_err) {
       if (!streamOpen()) setConnection("offline");
     }
@@ -499,7 +513,7 @@
     link.stream = es;
     es.onopen = () => {
       heard();
-      setConnection("live");
+      setConnection(state.pulse ? "live" : "connecting");
     };
     es.onerror = () => {
       if (link.stream !== es) return;
@@ -510,6 +524,10 @@
         setConnection("reconnecting");
       }
     };
+    es.addEventListener("starting", (ev) => {
+      heard();
+      onStarting(JSON.parse(ev.data));
+    });
     es.addEventListener("snapshot", (ev) => {
       let data;
       try {
