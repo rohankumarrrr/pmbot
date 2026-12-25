@@ -24,7 +24,9 @@ SCRUB_ENV = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_CHILD_SESSION"
 
 
 class LLMError(Exception):
-    pass
+    def __init__(self, message: str, cost_usd: float = 0.0):
+        super().__init__(message)
+        self.cost_usd = cost_usd
 
 
 @dataclass
@@ -85,14 +87,15 @@ class ClaudeCLI:
             out = json.loads(proc.stdout)
         except json.JSONDecodeError as e:
             raise LLMError(f"unparseable output (exit {proc.returncode}): {proc.stdout[:300]} {proc.stderr[:300]}") from e
+        cost_usd = float(out.get("total_cost_usd") or 0.0)
         if out.get("is_error") or out.get("subtype") != "success":
-            raise LLMError(f"{out.get('subtype')}: {str(out.get('result'))[:300]}")
+            raise LLMError(f"{out.get('subtype')}: {str(out.get('result'))[:300]}", cost_usd)
         data = out.get("structured_output")
         if not isinstance(data, dict):
-            raise LLMError(f"no structured output: {str(out.get('result'))[:300]}")
+            raise LLMError(f"no structured output: {str(out.get('result'))[:300]}", cost_usd)
         return LLMResult(
             data=data,
-            cost_usd=float(out.get("total_cost_usd") or 0.0),
+            cost_usd=cost_usd,
             duration_s=time.time() - started,
             model=model,
             turns=int(out.get("num_turns") or 0),

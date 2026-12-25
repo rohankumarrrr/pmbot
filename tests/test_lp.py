@@ -333,6 +333,35 @@ def test_live_quotes_use_the_whole_per_quote_cap_on_cheap_contracts():
     assert (no.contracts, no.at_risk) == (12, pytest.approx(9.36))            # 78c side now fits >= 10 contracts under $10 cap
 
 
+def test_rewards_are_counted_once_when_a_step_fails_partway(monkeypatch):
+    provider, ledger = sticky_provider()
+    quotes, books = {"T-1": quote()}, {"T-1": (YES, NO)}
+    clock = [1_800_000_000.0]
+    programs = {"T-1": program(end_ts=clock[0] + 5 * 86400)}
+    monkeypatch.setattr("pmbot.lp_runner.time.time", lambda: clock[0])
+    monkeypatch.setattr("pmbot.lp_runner.now", lambda: int(clock[0]))
+    monkeypatch.setattr("pmbot.ledger.db.now", lambda: int(clock[0]))
+    monkeypatch.setattr("pmbot.execution.brokers.now", lambda: int(clock[0]))
+    monkeypatch.setattr(provider, "programs", lambda: programs)
+    monkeypatch.setattr(lp, "fetch_books", lambda client, tickers: books)
+    provider.step(quotes)
+    assert provider.my_orders()
+
+    def refused(*args):
+        raise ConnectionError("cancel refused")
+    prune, provider.prune = provider.prune, refused
+    clock[0] += 300
+    with pytest.raises(ConnectionError):
+        provider.step(quotes)
+    assert ledger.get_state("lp_last_step:shadow") == clock[0] - 300
+    provider.prune = prune
+    clock[0] += 300
+    provider.step(quotes)
+    seconds = {(r["client_order_id"], r["ts"]): r["seconds"] for r in ledger.query("SELECT client_order_id, ts, seconds FROM lp_accruals")}
+    assert set(seconds.values()) == {300.0}
+    assert ledger.get_state("lp_last_step:shadow") == clock[0]
+
+
 def test_a_committed_quote_stays_through_the_programs_last_hours():
     """Pulled 6 hours early at $0.86, a program forfeits what it earned; held, it pays."""
     provider, ledger = sticky_provider()

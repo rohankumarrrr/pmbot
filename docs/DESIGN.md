@@ -89,7 +89,7 @@ Kalshi's `kalshi.predictions.sbe.v1` WebSocket protocol replaces 300-second REST
 - **Anchor.** The market mid is first corrected for how such prices resolved in 2026: `anchor = sigmoid(a + b·logit(mid))` with `a = −0.05, b = 1.10`.
 - **Blend.** `p_final = sigmoid(w·logit(anchor) + (1−w)·logit(p_model))` with `w = 0.67` until refitted on resolved forecasts. Model calibration is the identity until then too.
 - **Baseline.** Every universe market gets a price-only prediction (the anchor) logged once a week. It costs nothing, resolves by the hundred, and is the benchmark the model has to beat.
-- **Budget.** Up to 12 forecasts in any 24 hours, paced at 2 per 4 hours so they are spread across the day, and one event per series per day. Events the screen or rules check rejects do not use a slot; a daily dollar cap covers everything.
+- **Budget.** Up to 12 forecasts in any 24 hours, paced at 2 per 4 hours so they are spread across the day, and one event per series per day. Events the screen or rules check rejects do not use a slot. An event whose screen or research call fails does, and waits out the same 72 hours as a forecast one. A daily dollar cap covers everything, including what the CLI reports for a failed call; a call that times out reports no cost, so only its slot counts.
 - **Order.** Post-only, one tick inside the spread when there is room, otherwise joining the best price. Sized at 0.2× Kelly, capped at 3% of bankroll per market and 10% per event. Needs at least 3¢ of edge after fees, and more than the ensemble's own disagreement.
 - **Staleness.** Prices are re-read after research. An order is pulled if the mid moves more than 3¢ from the decision.
 

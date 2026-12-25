@@ -5,7 +5,7 @@ import json
 import time
 
 from . import catalog, config
-from .kalshi.client import KalshiClient
+from .kalshi.client import DEMO, PROD, KalshiClient
 from .ledger.db import Ledger
 from .portfolio import account, mark_to_market
 from .universe import candidates
@@ -30,7 +30,7 @@ def cmd_cycle(args, cfg) -> None:
 
 
 def cmd_universe(args, cfg) -> None:
-    ledger, client = Ledger(cfg.ledger_path), KalshiClient()
+    ledger, client = Ledger(cfg.ledger_path), KalshiClient(DEMO if cfg.mode == "demo" else PROD)
     quotes = catalog.pull_open_quotes(client, ledger)
     cands = candidates(quotes, cfg.universe)
     print(f"{len(quotes)} open markets -> {len(cands)} candidate events ({sum(c.tradable for c in cands)} tradable)")

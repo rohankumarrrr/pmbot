@@ -75,6 +75,7 @@ class LiquidityProvider:
         if changed:
             stats["lp_settings_changed_at_run_time"] = changed
         stats["lp_accrued"] = round(self.accrue(orders, programs, by_ticker, books, stamp), 4)
+        self.ledger.set_state(f"lp_accrued_to:{self.mode}", stamp)
         self.ledger.insert_many("lp_programs", [
             {"mode": self.mode, "ticker": t, "start_ts": int(programs[t].start_ts), "end_ts": int(programs[t].end_ts),
              "reward_day": programs[t].reward_day} for t in {o["ticker"] for o in orders} if t in programs], replace=True)
@@ -116,7 +117,7 @@ class LiquidityProvider:
 
         Uses the book as it is now for the whole interval, so it is an estimate.
         """
-        last = self.ledger.get_state(f"lp_last_step:{self.mode}")
+        last = max(self.ledger.get_state(f"lp_accrued_to:{self.mode}") or 0, self.ledger.get_state(f"lp_last_step:{self.mode}") or 0)
         if not last:
             return 0.0
         total, rows = 0.0, []
