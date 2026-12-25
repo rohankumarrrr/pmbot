@@ -89,7 +89,11 @@ class FakeExchange:
             if item.get("order_id") == order_id or item.get("client_order_id") == order["client_order_id"]:
                 if order.get("exchange_index", 0) == 0 or item.get("market_ticker") == order["ticker"]:
                     del self.resting[order_id]
-                    return {"order_id": order_id, "reduced_by": order.get("count", "2.00")}
+                    return {
+                        "order_id": order_id,
+                        "client_order_id": order["client_order_id"],
+                        "reduced_by": order.get("count", "2.00"),
+                    }
         return {"order_id": item.get("order_id"), "error": {"code": "not_found"}}
 
     def sent_cancels(self) -> list[tuple[str, str]]:
@@ -146,8 +150,10 @@ def _with_offline_reads(runner: SBEDemoGateRunner, candidates: int = 0) -> SBEDe
 
     runner._run_fee_guard = no_fee_guard
     runner._shard_balances = {0: 500.0}
+    runner._exchange_portfolio_value_usd = 0.0
     runner._refresh_balances_sync = lambda: {0: 500.0}
     runner._reconcile_sync = lambda _min_ts: (set(), {}, {0: 500.0}, [], {})
+    runner._look_up_orders_sync = lambda orders: ({order.ticker: {} for order in orders}, [])
     runner._select_demo_lip_candidates_sync = lambda: [
         (f"KXFAKE{i}-T1", "no", 0.50, 4.0, 0.9 - 0.01 * i) for i in range(candidates)
     ]
@@ -346,7 +352,7 @@ def test_a_stop_does_not_take_not_found_as_proof_for_an_order_it_only_just_sent(
 
     asyncio.run(scenario())
     assert exchange.resting == {} and len(exchange.cancel_batches) > 1
-    assert set(_statuses(tmp_path / "stop.sqlite").values()) == {"cancelled"}
+    assert set(_statuses(tmp_path / "stop.sqlite").values()) == {"cancelled" if books_late else "unanswered"}
 
 
 def test_order_refused_with_4xx_during_a_stop_leaves_no_record(tmp_path):
@@ -623,7 +629,12 @@ def test_only_confirmed_orders_are_closed_against_a_plain_reference(tmp_path):
     exchange = FakeExchange()
     verdicts: dict[str, object] = {}
     exchange.cancel_override = lambda orders: httpx.Response(200, json={"orders": [
-        {"order_id": o.get("order_id") or "", "error": verdicts[o.get("order_id") or o["client_order_id"]]}
+        {
+            "order_id": o.get("order_id") or "",
+            "client_order_id": o.get("client_order_id") or "",
+            "reduced_by": "0.00" if verdicts[o.get("order_id") or o["client_order_id"]] else "2.00",
+            "error": verdicts[o.get("order_id") or o["client_order_id"]],
+        }
         for o in orders
     ]})
 
@@ -655,7 +666,10 @@ def test_only_confirmed_orders_are_closed_against_a_plain_reference(tmp_path):
                 open_ids |= may_still_book
             assert await runner._cancel_tracked_orders_once() is (not open_ids)
             assert set(runner.live_orders) == open_ids
-            assert _statuses(runner.store.path) == {c: "resting" if c in open_ids else "cancelled" for c in cids}
+            not_found = {c for c in without_exchange_id if verdicts[c] in ("not_found", {"code": "not_found"})}
+            assert _statuses(runner.store.path) == {
+                c: "resting" if c in open_ids else "unanswered" if c in not_found else "cancelled" for c in cids
+            }
         runner.store.close()
 
     asyncio.run(scenario())

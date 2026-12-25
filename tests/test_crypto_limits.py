@@ -180,10 +180,12 @@ def test_the_part_the_bot_has_no_record_of_is_counted_on_top(crypto, on_record, 
     assert bot.quotes() == expected
 
 
-def test_another_bots_position_outside_crypto_takes_no_crypto_room(crypto):
+@pytest.mark.parametrize("shares_account, orders", [(True, 1), (False, 0)])
+def test_a_position_outside_crypto_that_is_not_on_record_takes_room_unless_the_account_is_shared(crypto, shares_account, orders):
     bot = crypto(bankroll=30.0)
+    bot.runner.cfg.shares_account = shares_account
     bot.holds("KXFAKE-T1", 500.0)
-    assert bot.quotes() == STRIKES[:1]
+    assert bot.quotes() == STRIKES[:orders]
 
 
 @pytest.mark.parametrize("unknown", [

@@ -129,6 +129,7 @@ def test_the_bot_quotes_only_settled_brackets_and_says_why(tmp_path, weather_ser
         runner._fee_guard_ok = True
         runner.cfg.bankroll_usd = 1000.0
         runner._shard_balances = {0: 1000.0}
+        runner._account_positions = {}
         stop = asyncio.Event()
         scan = weather_anchor.scan_live_weather
         monkeypatch.setattr(weather_anchor, "scan_live_weather", lambda *a, **k: (stop.set(), scan(*a, **k))[1])

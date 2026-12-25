@@ -128,6 +128,8 @@
     filled: "Filled",
     cancelled: "Cancelled",
     closed_on_exchange: "Closed by the exchange",
+    unanswered: "Sent, no answer yet",
+    never_booked: "Never reached the exchange",
   };
 
   const DEMO_ENGINE_WORDS = {
@@ -144,6 +146,8 @@
     cancelled: "Taken down",
     expired: "Lapsed",
     closed_on_exchange: "Gone from Kalshi at a check",
+    unanswered: "Sent, no answer yet",
+    never_booked: "Never reached Kalshi",
   };
 
   const REAL_CANCEL_WORDS = {

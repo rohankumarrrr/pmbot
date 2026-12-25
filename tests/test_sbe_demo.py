@@ -987,6 +987,7 @@ def test_lp_refresh_loop_bails_early_on_transient_503(tmp_path):
         )
         try:
             runner._refresh_balances_sync = lambda: {0: 500.0}
+            runner._account_positions = {}
             runner._select_demo_lip_candidates_sync = lambda: [
                 (f"KXMKT-503-{i}", "no", 0.50, 4.0, 0.10 - 0.01 * i) for i in range(5)
             ]

@@ -588,6 +588,7 @@ class SBELiveRunner:
             weather_max_ladder_disagreement=self.cfg.weather_max_ladder_disagreement,
             duration_s=self.cfg.duration_s,
             client_prefix=SBE_LIVE_CLIENT_PREFIX,
+            shares_account=self.cfg.env == "demo" and self.cfg.subaccount is None,
             enable_lip=self.cfg.enable_lip,
             enable_crypto=self.cfg.enable_crypto,
             enable_weather=self.cfg.enable_weather,
@@ -652,6 +653,8 @@ class SBELiveRunner:
                     "peak_equity_usd": self.risk.peak_equity_usd,
                     "started": False,
                     "last_drift": inner.last_drift,
+                    "position_diff_markets": inner._position_difference[0],
+                    "position_diff_contracts": inner._position_difference[1],
                     "exchange_portfolio_value_usd": inner._exchange_portfolio_value_usd,
                 }
                 print(json.dumps({"sbe_live_halted_heartbeat": hb}), flush=True)
@@ -660,7 +663,7 @@ class SBELiveRunner:
                 if stop_event.is_set():
                     break
                 check = asyncio.create_task(_check())
-            inner._track_orders_the_last_run_left()
+            inner._track_orders_the_ledger_lists()
             await inner._cancel_then_end_tasks([check])
             final_reason = self.risk.halted_reason or halted_reason
             final_peak = self.risk.peak_equity_usd
