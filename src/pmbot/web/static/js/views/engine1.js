@@ -419,9 +419,7 @@
     const totals = $("e1-quote-totals");
     totals.textContent = "";
     if (quotes.length) {
-      const bets = quotes.filter((q) => !q.closing);
-      const moneyIn = bets.reduce((s, q) => s + Number(q.at_risk || 0), 0);
-      const pays = bets.reduce((s, q) => s + Number(q.contracts || 0), 0);
+      const waiting = e1.active_buys_count + e1.active_offers_count;
       const stat = (label, value, explainText) => {
         const box = el("div", "e1-total");
         const name = el("span", "e1-total-label");
@@ -431,10 +429,11 @@
         return box;
       };
       totals.append(
-        stat("Orders waiting", fmtNum(quotes.length)),
-        stat("Money in if filled", fmtUsd(moneyIn), "The sum of price times contracts for every buy order waiting. Nothing is spent until an order fills. Offers to sell spend nothing, so they're left out."),
-        stat("Pays if all fill and win", fmtUsd(pays), "Each contract pays $1 if its side wins. This adds up the contracts on every buy order waiting.")
+        stat("Orders waiting", fmtNum(waiting)),
+        stat("Money in if filled", fmtUsd(e1.active_buys_at_risk), "The sum of price times contracts for every buy order waiting. Nothing is spent until an order fills. Offers to sell spend nothing, so they're left out."),
+        stat("Pays if all fill and win", fmtUsd(e1.active_buys_contracts), "Each contract pays $1 if its side wins. This adds up the contracts on every buy order waiting.")
       );
+      if (quotes.length < waiting) totals.append(el("span", "e1-total-label", `The newest ${fmtNum(quotes.length)} are listed below.`));
     }
 
     const emptyText = "The practice run has no orders waiting right now.";

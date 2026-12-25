@@ -122,7 +122,7 @@
   const realState = (bot, svc) => {
     if (bot.status === "halted") return { key: "halted", words: "Halted", lit: "lit-bad", dot: "dot-bad" };
     if (svc === "failed" || svc === "inactive") return { key: "stopped", words: "Program stopped", lit: "lit-bad", dot: "dot-bad" };
-    if (svc && svc !== "active") return { key: "stale", words: "Program restarting", lit: "", dot: "dot-warn" };
+    if (svc && svc !== "active" && svc !== "unknown") return { key: bot.status === "stale" ? "stale" : "restarting", words: "Program restarting", lit: "", dot: "dot-warn" };
     if (bot.status === "stale") return { key: "stale", words: "Not updating", lit: "", dot: "dot-warn" };
     if (bot.status === "running") return { key: "trading", words: "Trading", lit: "lit-good", dot: "dot-good dot-live" };
     return { key: bot.status || "unknown", words: `State: ${bot.status || "unknown"}`, lit: "", dot: "dot-dim" };
@@ -246,6 +246,7 @@
     }
 
     const waiting = num(bot.resting_quotes_count) || 0;
+    const offers = num(bot.closing_offers_count) || 0;
     const paidRewards = num(bot.verified_credits_usd);
     const paidChecked = shortIsoDay(bot.verified_credits_checked_at);
     const stats = el("div", "cmd-hero-stats");
@@ -253,7 +254,7 @@
       moneyStat("Started with", fmtUsd(start)),
       moneyStat("Change", fmtSignedUsd(change), toneCls(change)),
       moneyStat("Cash", fmtUsd(bot.cash), "", "Money in the account that isn't in a contract. Waiting orders don't spend it until they fill."),
-      moneyStat("Orders waiting", fmtNum(waiting)),
+      moneyStat("Orders waiting", fmtNum(waiting), "", null, offers ? `Plus ${fmtNum(offers)} ${offers === 1 ? "offer" : "offers"} to sell` : null),
       moneyStat("Money in if filled", fmtUsd(bot.resting_at_risk), "", "What the waiting orders would spend if every one filled: each order's price × its contracts. Nothing is spent until an order fills.")
     );
     if (paidRewards != null && paidChecked) {
@@ -278,6 +279,8 @@
     } else if (st.key === "stale") {
       const at = clockOf(bot.last_update_ts);
       words.append(el("span", "cmd-hero-note-lead", `Its records haven't updated${at ? ` since ${at}` : " recently"}. `), el("span", null, "The figures above may be out of date."));
+    } else if (st.key === "restarting") {
+      words.append(el("span", "cmd-hero-note-lead", "The bot's program is restarting."));
     } else if (st.key === "trading") {
       words.append(el("span", "cmd-hero-note-lead", "The bot is trading this account now."));
     } else {
@@ -355,7 +358,7 @@
     else lines.append(el("div", null, `${quotes.length > LIVE_NOW_ORDERS ? `Newest ${LIVE_NOW_ORDERS} of ${fmtNum(waiting)} orders waiting` : `${fmtNum(waiting)} ${waiting === 1 ? "order" : "orders"} waiting`} · ${fmtUsd(bot.resting_at_risk)} in if filled.`));
     const fills = num(bot.fills_total) || 0;
     lines.append(
-      el("div", null, fills ? `${fmtNum(fills)} ${fills === 1 ? "order has" : "orders have"} filled so far, for ${fmtUsd(bot.fill_notional)}. Kalshi values the contracts held at ${fmtUsd(bot.open_value)}.` : "None of its orders has filled yet.")
+      el("div", null, fills ? `${fmtNum(fills)} ${fills === 1 ? "fill" : "fills"} so far, for ${fmtUsd(bot.fill_notional)}. Kalshi values the contracts held at ${fmtUsd(bot.open_value)}.` : "None of its orders has filled yet.")
     );
     card.append(lines);
     return card;
@@ -489,9 +492,11 @@
         dodgedFact,
       ],
       status:
-        net != null && net > 0
+        net > 0
           ? { dot: "dot-good", words: "Rewards are ahead of losses so far" }
-          : { dot: "dot-bad", words: "Losses are ahead of rewards so far" },
+          : net < 0
+            ? { dot: "dot-bad", words: "Losses are ahead of rewards so far" }
+            : { dot: "dot-dim", words: "No results yet" },
       open: () => PM.switchTab("engine1"),
     };
   };

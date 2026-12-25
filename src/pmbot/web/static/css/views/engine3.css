@@ -161,6 +161,14 @@
   color: var(--white);
 }
 
+.e3-range-roi.up {
+  color: var(--good);
+}
+
+.e3-range-roi.dn {
+  color: var(--error-text);
+}
+
 .e3-range-span {
   font: 400 var(--t-sub) var(--font-ui);
   color: var(--secondary);

@@ -134,6 +134,7 @@
     lip: "Liquidity rewards",
     cls: "Offers to sell what it holds",
     wth: "Weather bets",
+    cry: "Crypto bets",
   };
 
   const REAL_STATUS_WORDS = {
@@ -803,6 +804,9 @@
     if (bot.resting_quotes_count != null && bot.status === "halted") emptyMsg = "No orders waiting: the bot is halted.";
     if (bot.resting_quotes_count != null && id === "live" && bot.status === "halted") {
       emptyMsg = realNow(state.snapshot.fleet || {}) ? "No orders: this bot is retired." : "No real-money orders right now: live trading is halted.";
+    }
+    if (waiting && !rows.length) {
+      emptyMsg = `${fmtNum(waiting)} ${waiting === 1 ? "order" : "orders"} waiting. Line-by-line detail isn't available from this bot right now.`;
     }
     const table = buildTable(
       [

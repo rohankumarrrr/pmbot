@@ -2,7 +2,7 @@
   "use strict";
 
   const PM = window.PM;
-  const { state, $, el, fmtPrice, fmtNum, fmtClock, syncSeg, views } = PM;
+  const { state, $, el, fmtPrice, fmtNum, fmtClock, feedStoppedFor, syncSeg, views } = PM;
 
   const PRICE_FLASH_MS = 600;
   const TIP_MARGIN = 8;
@@ -311,7 +311,7 @@
     if (!bot || bot.available === false) return null;
     const read = (state, word, explainText) => ({ bot: "sbe_live", state, word, explain: `${REAL_BOT} ${explainText}` });
     if (bot.status === "halted") return read("halted", "halted", PM.plainHalt(bot.halted_reason) || `It stopped itself${bot.halted_reason ? `: ${bot.halted_reason}` : "."}`);
-    if (svc && svc !== "active") {
+    if (svc && svc !== "active" && svc !== "unknown") {
       const down = svc === "failed" || svc === "inactive";
       return read(down ? "halted" : "stale", SERVICE_WORDS[svc] || svc, `Its program is ${SERVICE_WORDS[svc] || svc}, so it isn't trading right now.`);
     }
@@ -342,6 +342,12 @@
       const px = Number(tick.price);
       const prev = state.prevPrices[idx];
       node.textContent = fmtPrice(px);
+      const chip = node.closest(".tick-chip");
+      const stopped = feedStoppedFor(tick.ts, pulse);
+      chip.liveExplain ??= chip.dataset.explain;
+      chip.dataset.explain = stopped ? `Last price before updates stopped, ${stopped} ago. Opens Crypto bets.` : chip.liveExplain;
+      if (stopped) chip.dataset.old = "";
+      else delete chip.dataset.old;
       if (prev != null && px !== prev) {
         node.classList.remove("flash-up", "flash-dn");
         node.classList.add(px > prev ? "flash-up" : "flash-dn");
@@ -359,8 +365,9 @@
     updatePrices(pulse);
     const hb = pulse.heartbeat;
     if (hb) {
-      $("wire-eps").textContent = `${fmtNum(Math.round(hb.events_per_sec || 0))} updates/s`;
-      $("wire-p50").textContent = hb.wire_p50_ms != null ? `${Math.round(Number(hb.wire_p50_ms))} ms delay` : "delay unknown";
+      const stopped = feedStoppedFor(hb.ts, pulse);
+      $("wire-eps").textContent = stopped ? `No updates for ${stopped}` : `${fmtNum(Math.round(hb.events_per_sec || 0))} updates/s`;
+      $("wire-p50").textContent = hb.wire_p50_ms != null && !stopped ? `${Math.round(Number(hb.wire_p50_ms))} ms delay` : "delay unknown";
     }
     updateFleetPills(pulse, snapshot);
   };

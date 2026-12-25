@@ -110,6 +110,10 @@
     return `${m}m ${s % 60}s`;
   };
 
+  const FEED_STOPPED_AFTER_S = 180;
+
+  const feedStoppedFor = (ts, pulse) => (pulse.ts - ts > FEED_STOPPED_AFTER_S ? fmtDuration(pulse.ts - ts) : null);
+
   const fmtTs = (ts) => {
     if (!ts) return "--";
     return new Date(ts * 1000).toLocaleString([], {
@@ -446,7 +450,7 @@
     return null;
   };
 
-  const engineWords = Object.freeze({ lip: "Liquidity rewards", wth: "Weather", cls: "Selling what it holds" });
+  const engineWords = Object.freeze({ lip: "Liquidity rewards", wth: "Weather", cry: "Crypto", cls: "Selling what it holds" });
 
   const views = new Map();
 
@@ -467,6 +471,7 @@
     fmtPrice,
     fmtNum,
     fmtDuration,
+    feedStoppedFor,
     fmtTs,
     fmtClock,
     toneCls,
