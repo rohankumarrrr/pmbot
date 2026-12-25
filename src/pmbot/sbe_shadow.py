@@ -291,6 +291,7 @@ class _CryptoShadowOrder:
     spot_at_place: float
     delta_cancel_usd: float
     placed_ts: float
+    close_ts: float = float("inf")
     adverse_sign: int = 1
     contracts: float = 10.0
     remaining: float = 10.0
@@ -1153,6 +1154,7 @@ class SBEShadowEngine:
                 continue
             qty = st.remaining if through else min(st.remaining, size)
             st.remaining -= qty
+            st.quote.contracts = st.remaining
             self.lp_fills_count += 1
             self.store.insert_lp_fill(
                 cid,
@@ -1344,12 +1346,17 @@ class SBEShadowEngine:
             protected_rfq_ids=set(self._pending_rfq_outcomes),
         )
         exposure_snap = self.game_exposure.snapshot()
+        target_cost = event.target_cost if event.target_cost and event.target_cost > 0.0 else None
+        if event.contracts and event.contracts > 0.0:
+            contracts = max(1, int(event.contracts))
+        else:
+            contracts = 1 if target_cost is None else 0
         req = rfq_pricer.RfqRequest(
             rfq_id=event.rfq_id,
             legs=legs,
             allowed_leg_misses=event.allowed_leg_misses,
-            contracts=max(1, int(event.contracts or 1)),
-            target_cost_usd=event.target_cost,
+            contracts=contracts,
+            target_cost_usd=target_cost,
             market_ticker=event.market_ticker,
             collection_ticker=event.mve_collection_ticker,
             created_ts=ts,
@@ -1426,6 +1433,10 @@ class SBEShadowEngine:
                     cancel_reason=o.cancel_reason,
                     queue_ahead=o.queue_ahead,
                 )
+        for t, o in list(self.crypto_orders.items()):
+            if o.cancel_effective_ts is None and ts >= o.close_ts:
+                self.crypto_orders.pop(t)
+                self.store.update_crypto_signal(o.row_id, "expired")
         expired_g = [rid for rid, g in self.crypto_ghosts.items() if ts >= g.expires_ts]
         for rid in expired_g:
             self.crypto_ghosts.pop(rid, None)
@@ -1691,7 +1702,11 @@ class SBEShadowEngine:
                 for t, prog in programs.items():
                     self.shield.set_program(prog)
                 picked: list[lp.SideQuote] = []
+                resting = [st.quote for st in self.shadow_orders.values() if st.cancel_effective_ts is None]
+                resting_sides = {(q.ticker, q.side) for q in resting}
                 fam_counts: dict[str, set[str]] = collections.defaultdict(set)
+                for q in resting:
+                    fam_counts[self.shield.family_of(q.ticker)].add(q.ticker)
                 at_risk = sum(
                     st.quote.price * st.remaining
                     for st in self.shadow_orders.values()
@@ -1701,8 +1716,11 @@ class SBEShadowEngine:
                 for sq in ranked:
                     if len(picked) + len(self.shadow_orders) >= self.cfg.max_lp_quotes:
                         break
+                    if (sq.ticker, sq.side) in resting_sides:
+                        continue
                     fam = self.shield.family_of(sq.ticker)
-                    if sq.ticker not in fam_counts[fam] and len(fam_counts[fam]) >= self.cfg.max_markets_per_family:
+                    family_full = sq.ticker not in fam_counts[fam] and len(fam_counts[fam]) >= self.cfg.max_markets_per_family
+                    if family_full and not sq.closing:
                         continue
                     if not sq.closing and at_risk + sq.at_risk > budget:
                         continue
@@ -1747,6 +1765,7 @@ class SBEShadowEngine:
     async def _crypto_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
             try:
+                scan_ts = time.time()
                 surfaces = await asyncio.to_thread(crypto_pricer.scan_live_crypto, self.client)
                 now_ts = time.time()
                 new_crypto_tickers: list[str] = []
@@ -1797,6 +1816,7 @@ class SBEShadowEngine:
                             spot_at_place=spot,
                             delta_cancel_usd=adverse_cancel_usd,
                             placed_ts=now_ts,
+                            close_ts=scan_ts + surf.tau_sec,
                             adverse_sign=adverse_sign,
                             queue_ahead=queue_ahead,
                         )

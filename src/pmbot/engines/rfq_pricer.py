@@ -15,7 +15,7 @@ RFQ_OUTCOME_LOSS = 0
 RFQ_OUTCOME_WIN = 1
 RFQ_OUTCOME_TIE = 2
 
-_GAME_KEY_RE = re.compile(r"^\d{2}[A-Z]{3}\d{2}[A-Z]{3,}$")
+_GAME_KEY_RE = re.compile(r"^\d{2}[A-Z]{3}\d{2}(?=\d*[A-Z])[A-Z0-9]{3,}$")
 _CRYPTO_HOUR_KEY_RE = re.compile(r"^(\d{2}[A-Z]{3}\d{4})(?:\d{2})?$")
 
 

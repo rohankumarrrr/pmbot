@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import time
+from dataclasses import replace
 
-from pmbot.engines import rfq_pricer
+import pytest
+
+from pmbot.engines import crypto_pricer, rfq_pricer
 from pmbot.kalshi import sbe
 from pmbot.kalshi.client import KalshiClient
-from pmbot.lp import Program
+from pmbot.lp import Program, SideQuote
 from pmbot.sbe_shadow import (
     SBEShadowEngine,
     ShadowConfig,
@@ -1191,3 +1195,191 @@ def test_shadow_store_migrates_and_records_weather_ladder_gap(tmp_path):
         assert abs(row["ladder_gap"] - 0.609) < 1e-9
     finally:
         store.close()
+
+
+def _ask_for(tmp_path, contracts, target_cost):
+    t0 = 1_797_600_000.0
+    eng = SBEShadowEngine(KalshiClient(), ShadowConfig(db_path=str(tmp_path / "shadow.sqlite"), record_tape=False))
+    eng._record_leg_snapshot(rfq_pricer.LegQuote("LEG-A", "EVA-26DEC18INDBYU", "Sports", "yes", 0.68, 0.70, 500.0, "EVA"), t0)
+    eng._record_leg_snapshot(rfq_pricer.LegQuote("LEG-B", "EVB-26DEC18", "Politics", "yes", 0.78, 0.80, 500.0, "EVB"), t0)
+    legs = [sbe.RfqLeg("yes", None, "EVA-26DEC18INDBYU", "LEG-A"), sbe.RfqLeg("yes", None, "EVB-26DEC18", "LEG-B")]
+    eng.handle_main_event(replace(_make_rfq("rfq-1", "MVE-1", legs, t0), contracts=contracts, target_cost=target_cost), now_ts=t0)
+    row = dict(eng.store.con.execute("SELECT * FROM sbe_rfq_signals").fetchone())
+    at_risk = eng.game_exposure.exposure_for("26DEC18INDBYU")
+    eng.store.close()
+    return row, at_risk
+
+
+def test_rfq_for_a_small_dollar_amount_is_sized_from_the_dollars(tmp_path):
+    row, at_risk = _ask_for(tmp_path, None, 5.0)
+    assert row["should_quote"] == 1
+    bid = min(b for b in (row["yes_bid"], row["no_bid"]) if b > 0)
+    assert row["contracts"] == int(5.0 / bid)
+    assert at_risk > 4.0
+
+
+def test_rfq_for_a_large_dollar_amount_is_refused_by_the_size_cap(tmp_path):
+    row, at_risk = _ask_for(tmp_path, None, 100.0)
+    assert row["should_quote"] == 0
+    assert "exceeds_risk_or_kelly_cap" in row["reject_reasons"]
+    assert at_risk == 0.0
+
+
+@pytest.mark.parametrize("contracts, target_cost, sized", [(5.0, 100.0, 5), (5.0, 0.0, 5), (None, None, 1)])
+def test_rfq_with_a_contract_count_or_no_size_is_sized_as_before(tmp_path, contracts, target_cost, sized):
+    row, _ = _ask_for(tmp_path, contracts, target_cost)
+    assert (row["should_quote"], row["contracts"]) == (1, sized)
+
+
+def _engine(tmp_path, **settings):
+    return SBEShadowEngine(KalshiClient(), ShadowConfig(db_path=str(tmp_path / "shadow.sqlite"), record_tape=False, **settings))
+
+
+def _trade(ticker, yes_price, count, taker_side, ts):
+    return sbe.TradeEvent(
+        sid=2, seq=1, sending_ts_ms=int(ts * 1000), request_id=0, market_ticker=ticker, count=count,
+        event_ts_ms=int(ts * 1000), yes_price=yes_price, taker_side=taker_side, is_block_trade=False, trade_id="d" * 32,
+    )
+
+
+def _book(ticker, yes, no, ts):
+    return sbe.OrderbookSnapshot(
+        sid=1, seq=1, sending_ts_ms=int(ts * 1000), request_id=0, clock=1, market_id=None, market_ticker=ticker,
+        yes_levels=yes, no_levels=no,
+    )
+
+
+@pytest.mark.parametrize("closing", [True, False])
+def test_partly_filled_quote_is_moved_at_the_size_still_unfilled(tmp_path, closing):
+    t0, ticker = 1_796_370_000.0, "KXTEST-26DEC10-A"
+    eng = _engine(tmp_path)
+    eng.programs[ticker] = Program(ticker, "KXTEST", 100.0, 100.0, 0.5, t0 - 3600, t0 + 86400)
+    eng.shield.set_program(eng.programs[ticker])
+    before = _book(ticker, [(0.60, 1000.0)], [(0.30, 1000.0)], t0)
+    eng.books.apply_snapshot(before)
+    if closing:
+        eng.held_positions[(ticker, "no")] = 100.0
+    cid = eng.place_shadow_lp_quote(ticker, "yes", 0.60, 100.0, 0.0, 100.0, closing=closing, now_ts=t0)
+    eng.handle_main_event(before, now_ts=t0)
+    share_of_100 = eng.shield.accrual.current_share(cid)
+
+    eng.handle_main_event(_trade(ticker, 0.60, 60.0, "no", t0 + 1), now_ts=t0 + 1)
+    eng.handle_main_event(before, now_ts=t0 + 2)
+    assert 0.0 < eng.shield.accrual.current_share(cid) < share_of_100
+
+    after = _book(ticker, [(0.61, 1000.0)], [(0.30, 1000.0)], t0 + 30)
+    eng.books.apply_snapshot(after)
+    eng.handle_main_event(after, now_ts=t0 + 30)
+
+    old, new = eng.store.con.execute(
+        "SELECT status, price, contracts FROM sbe_lp_quotes WHERE side='yes' ORDER BY placed_ts").fetchall()
+    assert tuple(old) == ("requoted", 0.60, 100.0)
+    assert tuple(new) == ("resting", 0.61, 40.0)
+    eng.store.close()
+
+
+class _Connected:
+    connected = True
+
+    async def subscribe(self, channels, market_tickers=None):
+        pass
+
+
+def _run_once(loop, *args):
+    async def once():
+        stop = asyncio.Event()
+        task = asyncio.create_task(loop(*args, stop))
+        await asyncio.sleep(0.2)
+        stop.set()
+        await task
+    asyncio.run(once())
+
+
+def _crypto_order_after_one_scan(tmp_path, monkeypatch, closes_in):
+    eng = _engine(tmp_path)
+    opportunity = crypto_pricer.LipQuoteOpportunity(
+        ticker="KXBTCD-26DEC1015-T50000", event_ticker="KXBTCD-26DEC1015", series_ticker="KXBTCD", strike=50000.0,
+        fair_prob=0.60, market_bid=0.40, market_ask=0.42, edge_vs_mid=0.19, delta=0.0005, delta_cancel_usd=20.0,
+        maker_fee_rate=0.0, lip_reward_day=0.0, implied_vol=1.2)
+    surface = crypto_pricer.EventVolSurface(
+        event_ticker="KXBTCD-26DEC1015", series_ticker="KXBTCD", index_id="BRTI", spot=50100.0, tau_sec=closes_in,
+        realized_vol=0.5, atm_implied_vol=1.2, strike_vols={}, anomalies=[], opportunities=[opportunity])
+    monkeypatch.setattr(crypto_pricer, "scan_live_crypto", lambda client: [surface])
+    started = time.time()
+    _run_once(eng._crypto_loop, _Connected())
+    assert list(eng.crypto_orders) == [opportunity.ticker]
+    return eng, started
+
+
+def _spot(value, ts):
+    return sbe.CfBenchmarks5HzEvent(
+        sid=1, seq=1, sending_ts_ms=int(ts * 1000), request_id=0, source_ts_ms=int(ts * 1000),
+        received_at_ms=int(ts * 1000), value_usd=value, index_id="BRTI", raw_data="{}")
+
+
+def _signal(eng):
+    return tuple(eng.store.con.execute("SELECT status, cancel_reason FROM sbe_crypto_signals").fetchone())
+
+
+def test_unfilled_crypto_order_expires_when_its_market_closes(tmp_path, monkeypatch):
+    eng, started = _crypto_order_after_one_scan(tmp_path, monkeypatch, 600.0)
+    eng.handle_feed_event(_spot(50100.0, started + 590), now_ts=started + 590)
+    assert _signal(eng) == ("resting", None)
+    eng.handle_feed_event(_spot(40000.0, started + 5400), now_ts=started + 5400)
+    assert _signal(eng) == ("expired", None)
+    assert not eng.crypto_orders and not eng.crypto_ghosts
+    eng.store.close()
+
+
+def test_crypto_order_pulled_just_before_the_close_stays_recorded_as_pulled(tmp_path, monkeypatch):
+    eng, started = _crypto_order_after_one_scan(tmp_path, monkeypatch, 600.0)
+    eng.handle_feed_event(_spot(40000.0, started + 590), now_ts=started + 590)
+    eng.handle_feed_event(_spot(40000.0, started + 5400), now_ts=started + 5400)
+    assert _signal(eng)[0] == "delta_cancelled"
+    assert not eng.crypto_orders
+    eng.store.close()
+
+
+def _side_quote(ticker, side="yes", closing=False):
+    return SideQuote(ticker, side, 0.50, 100, 0.1, 5.0, 0.0 if closing else 50.0, 100.0, closing)
+
+
+def _refresh(eng, monkeypatch, ranked):
+    now = time.time()
+    programs = {sq.ticker: Program(sq.ticker, sq.ticker.split("-")[0], 100.0, 100.0, 0.5, now - 3600, now + 86400) for sq in ranked}
+    monkeypatch.setattr(eng, "_select_lp_candidates", lambda: (programs, {}, ranked))
+    _run_once(eng._lp_refresh_loop, _Connected())
+    return sorted(st.quote.ticker for st in eng.shadow_orders.values())
+
+
+def _rest(eng, tickers):
+    for ticker in tickers:
+        assert eng.place_shadow_lp_quote(ticker, "yes", 0.50, 100.0, 100.0, 100.0)
+
+
+def test_quotes_already_resting_do_not_use_the_budget_twice(tmp_path, monkeypatch):
+    eng = _engine(tmp_path)
+    resting = [f"{c * 8}-1-A" for c in "ABC"]
+    new = [f"{c * 8}-1-A" for c in "DEFGHI"]
+    _rest(eng, resting)
+    quoted = _refresh(eng, monkeypatch, [_side_quote(t) for t in resting + new])
+    assert quoted == resting + new[:3]
+    eng.store.close()
+
+
+def test_quotes_already_resting_count_towards_the_family_cap(tmp_path, monkeypatch):
+    eng = _engine(tmp_path)
+    resting = [f"SAMENEWS{i}-1-A" for i in range(3)]
+    _rest(eng, resting)
+    quoted = _refresh(eng, monkeypatch, [_side_quote(f"SAMENEWS{i}-1-A") for i in range(3, 6)])
+    assert quoted == resting
+    eng.store.close()
+
+
+def test_a_full_family_does_not_stop_an_offer_on_a_held_position(tmp_path, monkeypatch):
+    eng = _engine(tmp_path)
+    resting = [f"SAMENEWS{i}-1-A" for i in range(3)]
+    _rest(eng, resting)
+    quoted = _refresh(eng, monkeypatch, [_side_quote("SAMENEWS9-1-A", "no", closing=True)])
+    assert quoted == resting + ["SAMENEWS9-1-A"]
+    eng.store.close()

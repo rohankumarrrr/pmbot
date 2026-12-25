@@ -1187,3 +1187,17 @@ def test_metar_nws_fallback_and_realtime_merge() -> None:
     merged = merge_realtime_observations(base, rt)
     assert len(merged) == 2
     assert merged[-1].temp_f == pytest.approx(71.6, abs=1e-6)
+
+
+@pytest.mark.parametrize("game", ["26DEC19M05KOE", "26DEC19T1GEN", "26DEC191930M05KOE"])
+def test_two_bets_on_one_match_are_refused_when_a_team_code_has_a_digit(game):
+    legs = [
+        LegQuote(f"KXBUNDESLIGA{kind}-{game}-X", f"KXBUNDESLIGA{kind}-{game}", "Sports", "yes", 0.50, 0.52, 500.0)
+        for kind in ("GAME", "TOTAL")
+    ]
+    assert check_independence(legs, 0).reasons == ("same_game_correlation",)
+
+
+def test_dates_and_crypto_hours_are_not_taken_for_games():
+    for event in ("KXHIGHNY-26DEC19", "KXBTCD-26DEC1917", "KXBTC15M-26DEC191730", "KXFED-26DEC"):
+        assert extract_game_key(event) is None
