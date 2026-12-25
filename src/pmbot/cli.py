@@ -80,10 +80,19 @@ def cmd_dashboard(args, cfg) -> None:
 
 
 def cmd_halt(args, cfg) -> None:
-    from .runner import Runner
-    runner = Runner(cfg)
-    runner.risk.halt(args.reason)
-    runner.broker.cancel_all(args.reason)
+    if cfg.mode == "shadow":
+        from .runner import Runner
+        runner = Runner(cfg)
+        runner.risk.halt(args.reason)
+        runner.broker.cancel_all(args.reason)
+    else:
+        from .halt import halt_exchange
+        failed = halt_exchange(cfg, args.reason)
+        if failed:
+            lease = cfg.risk.get("order_lease_minutes", 0)
+            raise SystemExit("HALT NOT CONFIRMED:\n" + "".join(f"  - {f}\n" for f in failed)
+                             + "Run `pmbot halt` again, or cancel the orders on the exchange's website."
+                             + (f" If the bot is stopped, its orders lapse within {lease} minutes." if lease else ""))
     print("halted; all resting orders cancelled")
 
 

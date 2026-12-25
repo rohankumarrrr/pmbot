@@ -227,6 +227,10 @@ class KalshiBroker(_Base):
             return None
         # Write the order row first: if we crash mid-request, sync() finds it by client ID.
         expires = self._record(coid, decision_id, ticker, side, price, contracts, ttl_s, "submitting")
+        if self.ledger.get_state(f"halted:{self.mode}"):
+            self._set_status(coid, "rejected")
+            self.ledger.risk_event("order_rejected", f"{ticker} {side}@{price}: halted while it was being sent")
+            return None
         try:
             resp = self.client.create_order(
                 ticker, book_side, contracts, yes_price, coid, post_only=True,
@@ -280,10 +284,7 @@ class KalshiBroker(_Base):
 
     def cancel_all(self, reason: str) -> None:
         self.client.cancel_all(self.subaccount)
-        self.ledger.set_state(f"last_cancel_all:{self.mode}", now())
-        for o in self._resting():
-            self._set_status(o["client_order_id"], "cancelled")
-        self.ledger.risk_event("cancel_all", reason)
+        self.record_cancel_all(reason)
         gid = self.ledger.get_state(f"order_group:{self.mode}")
         if gid:
             # Second line of defence. Orders are already cancelled; if this fails, say so loudly
@@ -293,6 +294,12 @@ class KalshiBroker(_Base):
             except KalshiError as e:
                 self.ledger.risk_event("order_group_trigger_failed", str(e)[:400])
                 raise
+
+    def record_cancel_all(self, reason: str) -> None:
+        self.ledger.set_state(f"last_cancel_all:{self.mode}", now())
+        for o in self._resting():
+            self._set_status(o["client_order_id"], "cancelled")
+        self.ledger.risk_event("cancel_all", reason)
 
     def sync(self) -> int:
         """Reconcile with the exchange, which is the source of truth for orders and fills."""

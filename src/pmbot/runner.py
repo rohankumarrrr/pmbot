@@ -31,12 +31,12 @@ def log(*parts) -> None:
     print(time.strftime("%H:%M:%S"), *parts, flush=True)
 
 
-def trading_client(cfg: Config) -> KalshiClient:
+def trading_client(cfg: Config, **kw) -> KalshiClient:
     creds = Path(cfg.kalshi.credentials_dir).expanduser() / cfg.mode
     key_id, key_file = creds / "key_id", creds / "private_key.pem"
     if not key_id.exists() or not key_file.exists():
         raise SystemExit(f"{cfg.mode} mode needs {key_id} and {key_file}")
-    client = KalshiClient.from_key_file(DEMO if cfg.mode == "demo" else PROD, key_id.read_text().strip(), key_file)
+    client = KalshiClient.from_key_file(DEMO if cfg.mode == "demo" else PROD, key_id.read_text().strip(), key_file, **kw)
     client.subaccount = cfg.kalshi.subaccount
     return client
 

@@ -97,7 +97,7 @@ The model never has tools that can place orders. Web content is untrusted, and i
 ## Risk
 
 - Per-market cap 3% of bankroll, per-event cap 10%, counting filled positions plus the unfilled part of resting orders.
-- Halt and cancel everything at a 20% drawdown from peak equity or a 5% loss in a day. A halt is cleared only by hand.
+- Halt and cancel everything at a 20% drawdown from peak equity or a 5% loss in a day. A halt is cleared only by hand. On an exchange, `pmbot halt` reads nothing first: it sets the halt flag, sends the account-wide cancel-all and triggers the order group side by side, repeats each until it is confirmed or five minutes are up, and says "halted" only when all are. An order is recorded before the flag is checked one last time and it is sent, so a halt either stops it or knows to wait for it.
 - Order writes are never retried automatically. Every order carries a client ID derived from its decision, so a replay cannot double-submit.
 - On the exchange, all orders sit in one order group with a rolling contract limit, and are cancelled if trading pauses.
 - **Order leases.** Every order is placed to expire 15 to 20 minutes out (`risk.order_lease_minutes`), and each cycle pushes the expiry of the orders it keeps forward, in place, without losing queue position. If the bot, its server or its network stops, the orders lapse on the exchange within one lease. Before this, a stopped bot left reward quotes resting for up to 7 days; on paper, one order was filled 11¢ through the market while the machine slept. Verified on the demo exchange by stopping the bot and watching its orders disappear.
