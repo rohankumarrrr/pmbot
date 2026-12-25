@@ -104,7 +104,7 @@ Create demo keys at <https://demo.kalshi.co> (Account → API Keys). For live tr
 | `config/gates.yaml` | Go/no-go thresholds, fixed before any result was seen |
 | `research/` | One-off studies: trade-history sample, reward yields, pipeline trials |
 
-Not in the repository: the ledgers (`data/`), logs, and downloaded Kalshi data (`research/out/`). The scripts in `research/` rebuild the data from Kalshi's public API.
+Not in the repository: the ledgers (`data/`), logs, and downloaded Kalshi data (`research/out/`). The scripts in `research/` rebuild the data from Kalshi's public API; what they download is saved there and reused, until `lip_yield.py 100 --refresh` or `lp_scan.py --live` fetches it again.
 
 ## Docs
 

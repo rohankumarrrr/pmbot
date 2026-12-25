@@ -239,9 +239,13 @@ def select_observed_daily_maxes(
     return out
 
 
+def _round_half_up(temp_f: float) -> int:
+    return math.floor(temp_f + 0.5)
+
+
 def market_matches_temp(mkt: SettledWeatherMarket, temp_f: float) -> bool:
-    """Return True if integer NWS CLI high `round(temp_f)` resolves `mkt` to YES."""
-    t_int = round(float(temp_f))
+    """Return True if integer NWS CLI high (half degrees round up) resolves `mkt` to YES."""
+    t_int = _round_half_up(float(temp_f))
     if mkt.strike_type == "between" and mkt.floor_strike is not None and mkt.cap_strike is not None:
         return mkt.floor_strike <= t_int <= mkt.cap_strike
     if mkt.strike_type == "greater" and mkt.floor_strike is not None:
@@ -265,10 +269,10 @@ def infer_realized_temp_f(
         w = winning[0]
         if w.strike_type == "between" and w.floor_strike is not None and w.cap_strike is not None:
             if observed_max_f is not None and (w.floor_strike - 0.5) <= observed_max_f <= (w.cap_strike + 0.5):
-                return float(round(observed_max_f))
+                return float(min(max(_round_half_up(observed_max_f), w.floor_strike), w.cap_strike))
             return 0.5 * (float(w.floor_strike) + float(w.cap_strike))
         if observed_max_f is not None and market_matches_temp(w, observed_max_f):
-            return float(round(observed_max_f))
+            return float(_round_half_up(observed_max_f))
         if w.strike_type == "greater" and w.floor_strike is not None:
             return float(w.floor_strike) + 1.0
         if w.strike_type == "greater_or_equal" and w.floor_strike is not None:
@@ -278,7 +282,7 @@ def infer_realized_temp_f(
         if w.strike_type == "less_or_equal" and w.cap_strike is not None:
             return float(w.cap_strike)
     if observed_max_f is not None:
-        return float(round(observed_max_f))
+        return float(_round_half_up(observed_max_f))
     return None
 
 

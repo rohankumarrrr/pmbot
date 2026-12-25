@@ -36,6 +36,13 @@ def cycle_gaps(ledger: Ledger, mode: str, since: int, now: int) -> list[int]:
     return [b - a for a, b in zip(stamps, stamps[1:])]
 
 
+def last_cycle_ts(ledger: Ledger, mode: str) -> int:
+    last = ledger.get_state(f"lp_last_step:{mode}") or 0
+    if ledger.get_state(f"halted:{mode}"):
+        last = max(last, ledger.one("SELECT MAX(ts) AS ts FROM equity_history WHERE mode=?", [mode])["ts"] or 0)
+    return last
+
+
 def main(wanted: list[str] | None = None) -> None:
     wanted = wanted or sys.argv[1:] or ["paper", "demo", "twin"]
     now = int(time.time())
@@ -46,7 +53,7 @@ def main(wanted: list[str] | None = None) -> None:
         cfg = config.load(bot["config"])
         ledger = Ledger(cfg.ledger_path)
         mode = cfg.mode
-        last_cycle = ledger.get_state(f"lp_last_step:{mode}") or 0
+        last_cycle = last_cycle_ts(ledger, mode)
         log = Path(bot["log"]).read_text().splitlines() if Path(bot["log"]).exists() else []
         q = lambda sql, *a: ledger.one(sql, a)["n"]
         gaps = cycle_gaps(ledger, mode, since, now)
@@ -67,6 +74,8 @@ def main(wanted: list[str] | None = None) -> None:
                 "orders_cancelled": q("SELECT COUNT(*) AS n FROM orders WHERE mode=? AND status='cancelled' AND updated_ts>?", mode, since),
                 "fills": q("SELECT COUNT(*) AS n FROM fills f JOIN orders o ON o.client_order_id=f.client_order_id WHERE o.mode=? AND f.ts>?", mode, since),
                 "markets_settled": q("SELECT COUNT(*) AS n FROM markets WHERE result IN ('yes','no','scalar') AND updated_ts>?", since),
+                "risk_event_counts": {r["kind"]: r["n"] for r in ledger.query(
+                    "SELECT kind, COUNT(*) AS n FROM risk_events WHERE ts>? GROUP BY kind ORDER BY n DESC", [since])},
                 "risk_events": [dict(r) for r in ledger.query(
                     "SELECT datetime(ts,'unixepoch','localtime') AS at, kind, substr(detail,1,200) AS detail FROM risk_events WHERE ts>? ORDER BY id DESC LIMIT 8", [since])],
             },

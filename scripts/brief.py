@@ -31,13 +31,11 @@ def checkin() -> None:
         print("==", name)
         since = dict(bot.get("since_last_checkin") or {})
         events = since.pop("risk_events", [])
-        kinds: dict[str, int] = {}
-        for e in events:
-            kinds[e["kind"]] = kinds.get(e["kind"], 0) + 1
+        kinds = since.pop("risk_event_counts", "not counted by this version of checkin.py")
         for key in KEEP:
             if key in bot:
                 print("  ", key, since if key == "since_last_checkin" else bot[key])
-        if kinds:
+        if events:
             print("   risk events:", kinds, "| latest:", (events[0].get("detail") or "")[:160])
         strategy = bot.get("reward_strategy") or {}
         print("   reward:", {k: strategy.get(k) for k in REWARD})

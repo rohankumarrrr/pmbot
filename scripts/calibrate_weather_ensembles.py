@@ -7,10 +7,10 @@ import argparse
 import datetime as dt
 import json
 import sqlite3
-import urllib.request
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 from pmbot.engines.weather_calibration import (
     Horizon,
@@ -20,30 +20,20 @@ from pmbot.engines.weather_calibration import (
     select_point_in_time_ensembles,
     select_point_in_time_market_mids,
 )
-
-KALSHI_PUBLIC_API = "https://api.elections.kalshi.com/trade-api/v2"
-
-
-def _fetch_json(url: str) -> dict[str, Any]:
-    req = urllib.request.Request(url, headers={"User-Agent": "pmbot-calibration/1.0"})
-    return json.loads(urllib.request.urlopen(req, timeout=10).read())
+from pmbot.kalshi.client import KalshiClient, KalshiError
 
 
-def _fetch_event_markets(
-    event_ticker: str,
-    *,
-    fetch_json: Callable[[str], dict[str, Any]] = _fetch_json,
-) -> list[dict[str, Any]]:
-    for path in ("markets", "historical/markets"):
-        url = f"{KALSHI_PUBLIC_API}/{path}?event_ticker={event_ticker}&limit=100"
+def _fetch_event_markets(client: KalshiClient, event_ticker: str) -> list[dict[str, Any]] | None:
+    failed = False
+    for path in ("/markets", "/historical/markets"):
         try:
-            payload = fetch_json(url)
-        except Exception:
+            markets = client.get(path, event_ticker=event_ticker, limit=100).get("markets") or []
+        except (KalshiError, httpx.HTTPError, ValueError):
+            failed = True
             continue
-        markets = payload.get("markets") or []
         if markets:
             return markets
-    return []
+    return None if failed else []
 
 
 def _load_or_fetch_settled_markets(
@@ -52,8 +42,8 @@ def _load_or_fetch_settled_markets(
     *,
     max_target_date: str,
     refresh: bool = False,
-    fetch_json: Callable[[str], dict[str, Any]] = _fetch_json,
-) -> list[SettledWeatherMarket]:
+    client: KalshiClient,
+) -> tuple[list[SettledWeatherMarket], list[str]]:
     cache: dict[str, list[dict[str, Any]]] = {}
     if cache_path.exists() and not refresh:
         try:
@@ -74,11 +64,14 @@ def _load_or_fetch_settled_markets(
 
     dirty = False
     out: list[SettledWeatherMarket] = []
+    not_fetched: list[str] = []
     for event_ticker, icao, target_date in ev_rows:
         et = str(event_ticker)
         raw_mkts = cache.get(et)
         if raw_mkts is None:
-            raw_mkts = _fetch_event_markets(et, fetch_json=fetch_json)
+            raw_mkts = _fetch_event_markets(client, et)
+            if raw_mkts is None:
+                not_fetched.append(et)
             if raw_mkts and all(m.get("result") in ("yes", "no") for m in raw_mkts):
                 cache[et] = [
                     {
@@ -113,7 +106,7 @@ def _load_or_fetch_settled_markets(
     if dirty:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(json.dumps(cache, indent=2, sort_keys=True))
-    return out
+    return out, not_fetched
 
 
 def main() -> None:
@@ -131,14 +124,16 @@ def main() -> None:
 
     con = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
     try:
-        settled = _load_or_fetch_settled_markets(
-            con, Path(args.cache), max_target_date=args.max_date, refresh=args.refresh
+        settled, not_fetched = _load_or_fetch_settled_markets(
+            con, Path(args.cache), max_target_date=args.max_date, refresh=args.refresh,
+            client=KalshiClient(timeout=10.0, max_retries=4, max_rps=5.0),
         )
         obs = select_observed_daily_maxes(con, max_target_date=args.max_date)
 
         report: dict[str, Any] = {
             "max_date": args.max_date,
             "settled_markets": len(settled),
+            "events_not_fetched": not_fetched,
             "horizons": {},
         }
         horizons: tuple[Horizon, ...] = ("day_ahead", "morning", "midday")
@@ -184,6 +179,9 @@ def main() -> None:
             return
 
         print(f"Weather Ensemble Calibration Report (through {args.max_date}, {len(settled)} settled markets)")
+        if not_fetched:
+            print(f"INCOMPLETE: {len(not_fetched)} events could not be downloaded and are left out. "
+                  f"Run again to fetch them: {', '.join(not_fetched)}")
         for h in horizons:
             print(f"\n=== HORIZON: {h} ===")
             rows = report["horizons"][h]["models"]

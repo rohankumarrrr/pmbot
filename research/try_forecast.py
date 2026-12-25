@@ -1,10 +1,13 @@
 """Run the full forecast pipeline on a few live events and print what it produced."""
-import json, pickle, sys, time
-from pmbot import config
+import json, sys, time
+import inputs
+from pmbot import catalog, config
+from pmbot.kalshi import KalshiClient
 from pmbot.universe import candidates
 from pmbot.llm.pipeline import Forecaster
 
-qs = pickle.load(open("/tmp/quotes.pkl", "rb"))
+client = KalshiClient(max_rps=3)
+qs = inputs.open_quotes(client)
 cfg = config.load()
 cs = candidates(qs, cfg.universe)
 want = sys.argv[1:]  # event tickers
@@ -13,6 +16,7 @@ fc = Forecaster(config=dict(cfg.forecast))
 results = []
 for c in picked:
     t = time.time()
+    catalog.attach_rules(client, c.quotes)
     out = fc.run(c.quotes)
     print(f"\n##### {c.event_ticker} ({c.category}) cost ${out.cost_usd:.3f} in {time.time()-t:.0f}s skipped={out.skipped}", flush=True)
     print("screen:", json.dumps(out.screen))

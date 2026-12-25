@@ -1,9 +1,10 @@
 """Rank current liquidity-reward opportunities from a saved book snapshot (or live with --live)."""
-import pickle, sys, time
+import sys, time
 from collections import Counter
 
 import pandas as pd
 
+import inputs
 from pmbot import config, lp
 from pmbot.kalshi import KalshiClient
 
@@ -11,13 +12,13 @@ pd.set_option("display.width", 230)
 pd.set_option("display.float_format", lambda x: f"{x:,.3f}")
 cfg = config.load()
 c = KalshiClient(max_rps=3)
-quotes = {q.ticker: q for q in pickle.load(open("/tmp/quotes.pkl", "rb"))}
+quotes = {q.ticker: q for q in inputs.open_quotes(c, refresh="--live" in sys.argv)}
 progs = lp.load_programs(c)
 print(f"programs: {len(progs)}, pool ${sum(p.reward_day for p in progs.values()):,.0f}/day")
 if "--live" in sys.argv:
     books = lp.fetch_books(c, sorted(progs))
 else:
-    raw = pickle.load(open("/tmp/lip_books.pkl", "rb"))
+    raw = inputs.order_books(c, sorted(progs))
     books = {t: tuple(sorted(((float(a), float(b)) for a, b in ob.get(k) or []), reverse=True)
                       for k in ("yes_dollars", "no_dollars")) for t, ob in raw.items()}
 now = time.time()
