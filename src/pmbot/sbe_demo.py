@@ -50,6 +50,7 @@ from .kalshi.async_exec import (
     BatchCancelItem,
     DEMO,
     FeeGuardViolation,
+    OrderRateLimitError,
     OrderRequest,
     any_not_found,
     contracts_left_when_cancelled,
@@ -452,6 +453,15 @@ class DemoGateStore:
         ).fetchall()
         return {str(ticker): float(ts) for ticker, ts in rows}
 
+    def opening_fills_since(self, since_ts: float) -> list[tuple[float, str, float]]:
+        rows = self.con.execute(
+            """SELECT f.fill_ts, f.ticker, f.price * f.contracts + f.fee_cost
+               FROM sbe_demo_fills f LEFT JOIN sbe_demo_orders o ON o.client_order_id = f.client_order_id
+               WHERE f.fill_ts >= ? AND COALESCE(o.closing, 0) = 0""",
+            [since_ts],
+        ).fetchall()
+        return [(float(ts), str(ticker), float(cost)) for ts, ticker, cost in rows]
+
     def existing_fill_ids(self) -> set[str]:
         return {str(r[0]) for r in self.con.execute("SELECT fill_id FROM sbe_demo_fills").fetchall()}
 
@@ -829,6 +839,14 @@ class _LiveOrder:
     adverse_sign: int = 1
 
 
+@dataclass
+class _AwaitedFill:
+    since: float
+    shard: int
+    price: float
+    contracts: float
+
+
 def load_demo_clients(
     key_dir: str | Path = DEFAULT_DEMO_KEY_DIR,
     *,
@@ -950,6 +968,11 @@ class SBEDemoGateRunner:
         self._fee_violations: list[FeeGuardViolation] = []
         self._shard_balances: dict[int, float] = {}
         self._shard_balances_from = -math.inf
+        self._fills_maybe_not_in_balances: list[tuple[float, int, float]] = [
+            (ts - wall_minus_monotonic, self._shard_of(ticker), cost)
+            for ts, ticker, cost in self.store.opening_fills_since(time.time() - MAY_STILL_BOOK_S)
+        ]
+        self._fills_awaited: dict[str, _AwaitedFill] = {}
         self._exchange_portfolio_value_usd: float | None = None
         self._rfq_timestamps: collections.deque[float] = collections.deque()
         self.rfq_game_exposure: rfq_pricer.GameExposureTracker = rfq_pricer.GameExposureTracker()
@@ -1039,25 +1062,55 @@ class SBEDemoGateRunner:
     def _holdings_are_unsure(self) -> None:
         self._holdings_unsure_from = time.monotonic()
 
+    def _may_have_filled(self, order: _LiveOrder, contracts: float) -> None:
+        self._holdings_are_unsure()
+        if not order.closing:
+            self._fills_awaited[order.client_order_id] = _AwaitedFill(
+                time.monotonic(), order.exchange_index, order.price, contracts
+            )
+
+    def _awaited_fill_arrived(self, client_order_id: str, contracts: float) -> None:
+        awaited = self._fills_awaited.get(client_order_id)
+        if awaited is not None:
+            awaited.contracts -= contracts
+            if awaited.contracts <= EPS:
+                del self._fills_awaited[client_order_id]
+
     def _keep_balances(self, balances: dict[int, float], read_from: float) -> None:
         if read_from >= self._shard_balances_from:
             self._shard_balances, self._shard_balances_from = balances, read_from
+            self._fills_maybe_not_in_balances = self._fills_not_in_balances_yet()
+
+    def _fills_not_in_balances_yet(self) -> list[tuple[float, int, float]]:
+        oldest = self._shard_balances_from - MAY_STILL_BOOK_S
+        return [fill for fill in self._fills_maybe_not_in_balances if fill[0] > oldest]
 
     def _room(self, shard: int, held_off_record: float = 0.0) -> float:
         opening = [o for o in (*self.live_orders.values(), *self._being_sent.values()) if not o.closing]
         resting = sum(o.price * o.remaining for o in opening)
         resting_on_shard = sum(o.price * o.remaining for o in opening if o.exchange_index == shard)
-        cash = self._shard_balances.get(shard, 0.0) - resting_on_shard - self.cfg.min_free_cash_usd
-        budget = self.cfg.bankroll_usd - resting - self._total_open_inventory_cost() - held_off_record
+        awaited = [(fill.shard, fill.price * fill.contracts) for fill in self._fills_awaited.values()]
+        filled = awaited + [(filled_shard, cost) for _, filled_shard, cost in self._fills_not_in_balances_yet()]
+        filled_on_shard = sum(cost for filled_shard, cost in filled if filled_shard == shard)
+        cash = self._shard_balances.get(shard, 0.0) - filled_on_shard - resting_on_shard - self.cfg.min_free_cash_usd
+        bought = self._total_open_inventory_cost() + sum(cost for _, cost in awaited)
+        budget = self.cfg.bankroll_usd - resting - bought - held_off_record
         return min(cash, budget)
 
-    def _record_fill_inventory(self, ticker: str, side: str, price: float, contracts: float) -> None:
+    def _record_fill_inventory(
+        self, ticker: str, side: str, price: float, contracts: float, *, fee: float = 0.0, seconds_ago: float = 0.0
+    ) -> None:
         self._last_fill_recorded_at[ticker] = time.monotonic()
         if self._is_crypto(ticker):
             self._holdings_are_unsure()
         prev = self.net_positions[ticker]
         delta = contracts if side == "yes" else -contracts
         nxt = prev + delta
+        opened = contracts - (min(contracts, abs(prev)) if prev * delta < 0 else 0.0)
+        if opened > 0.0:
+            self._fills_maybe_not_in_balances.append(
+                (time.monotonic() - seconds_ago, self._shard_of(ticker), price * opened + fee)
+            )
         self.net_positions[ticker] = nxt
         if abs(nxt) < 0.5:
             self.open_inventory_cost.pop(ticker, None)
@@ -1238,9 +1291,9 @@ class SBEDemoGateRunner:
             self._last_place_error_status = exc.status if isinstance(exc, KalshiError) else None
             self.store.log_event("order_rejected", {"engine": engine, "ticker": ticker, "side": side, "price": price, "err": (str(exc) or repr(exc))[:300]})
             self.store.commit()
-            refused = isinstance(exc, KalshiError) and exc.status < 500
+            refused = isinstance(exc, OrderRateLimitError) or (isinstance(exc, KalshiError) and exc.status < 500)
             if not refused:
-                self._holdings_are_unsure()
+                self._may_have_filled(lo, lo.contracts)
             if refused or not self._stopping:
                 return None
             resp = {}
@@ -1391,7 +1444,7 @@ class SBEDemoGateRunner:
                     self._recently_closed_cids[coid] = now_ts
                     if lo is not None:
                         if was_resting_by_cid[coid] < lo.remaining - EPS:
-                            self._holdings_are_unsure()
+                            self._may_have_filled(lo, lo.remaining - was_resting_by_cid[coid])
                         self.shield.remove_quote(coid, now=now_ts)
                     self.orders_cancelled += 1
                     self._forget_pending_cancel(coid)
@@ -1700,6 +1753,10 @@ class SBEDemoGateRunner:
     @staticmethod
     def _is_crypto(ticker: str) -> bool:
         return ticker.split("-", 1)[0] in CRYPTO_SERIES
+
+    @classmethod
+    def _shard_of(cls, ticker: str) -> int:
+        return 2 if cls._is_crypto(ticker) else 0
 
     def _unrecorded_crypto_contracts(self, ex_positions: dict[str, float]) -> float:
         contracts = 0.0
@@ -2166,7 +2223,10 @@ class SBEDemoGateRunner:
             self.fills_received += 1
             self.fills_rest_synced += 1
             rest_synced_here += 1
-            self._record_fill_inventory(ticker, side, side_price, qty)
+            self._record_fill_inventory(
+                ticker, side, side_price, qty, fee=fee_cost, seconds_ago=max(0.0, now_ts - fts)
+            )
+            self._awaited_fill_arrived(coid, qty)
             self.rfq_game_exposure.mark_held_by_market(ticker)
             self._last_any_fill_ts = max(self._last_any_fill_ts, now_ts, fts)
             if not bool(meta.get("closing")) and engine == "lip":
@@ -2199,6 +2259,11 @@ class SBEDemoGateRunner:
                 ts=now_ts,
             )
         self._last_fill_sync_ts = now_ts
+        self._fills_awaited = {
+            coid: awaited
+            for coid, awaited in self._fills_awaited.items()
+            if awaited.since > self._positions_read_from - MAY_STILL_BOOK_S
+        }
         self._sync_settled_positions(ex_positions)
         self._sync_rfq_held_settlements(ex_positions, now_ts)
 
@@ -2215,6 +2280,7 @@ class SBEDemoGateRunner:
             if lo is not None:
                 self.shield.remove_quote(coid, now=now_ts)
                 if coid not in fully_filled_cids_this_pass:
+                    self._may_have_filled(lo, lo.remaining)
                     self.store.mark_order_closed(
                         coid, status="closed_on_exchange", cancel_reason="reconcile_sync", closed_ts=now_ts
                     )
@@ -2360,7 +2426,8 @@ class SBEDemoGateRunner:
                 return
             self._seen_fill_ids.add(fid)
             self.fills_received += 1
-            self._record_fill_inventory(item.market_ticker, side, side_price, item.count)
+            self._record_fill_inventory(item.market_ticker, side, side_price, item.count, fee=item.fee_cost)
+            self._awaited_fill_arrived(coid, item.count)
             self.rfq_game_exposure.mark_held_by_market(item.market_ticker)
             self._last_any_fill_ts = max(self._last_any_fill_ts, now_ts)
             self.store.insert_fill(
@@ -2394,8 +2461,9 @@ class SBEDemoGateRunner:
                 lo = self.live_orders.pop(coid, None)
                 self._recently_closed_cids[coid] = now_ts
                 if lo is not None:
-                    if item.fill_count > lo.contracts - lo.remaining + EPS:
-                        self._holdings_are_unsure()
+                    unrecorded = item.fill_count - (lo.contracts - lo.remaining)
+                    if unrecorded > EPS:
+                        self._may_have_filled(lo, unrecorded)
                     self.shield.remove_quote(coid, now=now_ts)
                     self.store.mark_order_closed(coid, status=item.status.lower(), closed_ts=now_ts)
                     self.store.commit()
