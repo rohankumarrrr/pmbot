@@ -15,7 +15,7 @@ import zlib
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Mapping
 
 import numpy as np
 import yaml
@@ -1203,17 +1203,15 @@ def collect_sbe_engines(
     }
 
 
-def _readonly_positions(db: ReadOnlySQLite, mode: str) -> list[dict[str, Any]]:
-    rows = db.query(
-        """SELECT f.ticker, m.event_ticker, f.side, f.price, f.contracts, f.fee,
-                  m.status, m.result, m.settlement_value, m.title, m.yes_sub_title, m.close_ts
-           FROM fills f
-           JOIN orders o ON o.client_order_id = f.client_order_id
-           LEFT JOIN markets m ON m.ticker = f.ticker
-           WHERE o.mode = ?
-           ORDER BY f.ts, f.rowid""",
-        [mode],
-    )
+POSITION_FILLS_SQL = (
+    "SELECT f.ticker, m.event_ticker, f.side, f.price, f.contracts, f.fee, "
+    "m.status, m.result, m.settlement_value, m.title, m.yes_sub_title, m.close_ts "
+    "FROM fills f JOIN orders o ON o.client_order_id = f.client_order_id "
+    "LEFT JOIN markets m ON m.ticker = f.ticker WHERE o.mode = ? ORDER BY f.ts, f.rowid"
+)
+
+
+def _positions_from_fills(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     lots: dict[str, dict[str, Any]] = {}
     for r in rows:
         t = r["ticker"]
@@ -1283,6 +1281,10 @@ def _readonly_positions(db: ReadOnlySQLite, mode: str) -> list[dict[str, Any]]:
             }
         )
     return out
+
+
+def _realized_profit(positions: Iterable[Mapping[str, Any]]) -> float:
+    return sum(p["paired_gain"] + (p["payout"] - p["cost"] if p["settled"] else 0.0) for p in positions)
 
 
 def _readonly_mark_value(db: ReadOnlySQLite, pos: dict[str, Any]) -> tuple[float, bool]:
@@ -1414,15 +1416,11 @@ def collect_bot_ledger(
         bad_streak = int(db.get_state(streak_key(mode), 0) or 0)
         initial = float(cfg.bankroll_usd) if mode == "shadow" else _float_or_none(db.get_state(f"initial_cash:{mode}"))
 
-        all_pos = _readonly_positions(db, mode)
-        realized = 0.0
+        all_pos = _positions_from_fills(db.query(POSITION_FILLS_SQL, [mode]))
+        realized = _realized_profit(all_pos)
         open_positions: list[dict[str, Any]] = []
         for p in all_pos:
-            realized += p["paired_gain"]
-            if p["settled"]:
-                realized += p["payout"] - p["cost"]
-                continue
-            if p["contracts"] <= 0:
+            if p["settled"] or p["contracts"] <= 0:
                 continue
             val, priced = _readonly_mark_value(db, p)
             open_positions.append(
@@ -1592,67 +1590,38 @@ def collect_bot_ledger(
 
 
 def _parse_live_from_status_md(status_md: Path) -> dict[str, Any]:
-    out: dict[str, Any] = {
-        "id": "live",
-        "available": True,
-        "mode": "live",
-        "provenance": "REAL_MONEY",
-        "status": "halted",
-        "halted_reason": "Halted per Rohan / drawdown floor (resuming requires Rohan's explicit approval)",
-        "consistency": "CONSISTENT",
-        "initial_bankroll": 100.0,
-        "equity": 48.57,
-        "cash": 43.29,
-        "open_positions_count": 3,
-        "open_cost": 20.64,
-        "open_value": 5.29,
-        "realized_pnl": -36.07,
-        "unrealized_pnl": -15.35,
-        "resting_quotes_count": 0,
-        "closing_offers_count": 0,
-        "resting_at_risk": 0.0,
-        "estimated_rewards": 7.98,
-        "credited_usd": 7.98,
-        "verified_credits_usd": 7.98,
-        "awaiting_credit_est_usd": 0.0,
-        "source": "status_md_fallback",
-        "equity_series": [],
-        "open_positions": [],
-        "resting_quotes": [],
-        "recent_fills": [],
-        "cancel_reasons_24h": [],
-        "runtime_overrides": [],
-        "paused_families": [],
-        "risk_events": [],
-    }
+    out: dict[str, Any] = {"id": "live", "available": False, "mode": "live", "provenance": "REAL_MONEY"}
     if not status_md.exists():
         return out
     tail = status_md.read_text(encoding="utf-8", errors="ignore")[-16000:]
-    m_eq = re.findall(r"Equity \*\*\$([0-9.]+)\*\*", tail)
-    if m_eq:
-        out["equity"] = float(m_eq[-1])
-    m_cash = re.findall(r"cash \*\*\$([0-9.]+)\*\*", tail)
-    if m_cash:
-        out["cash"] = float(m_cash[-1])
-    m_cred = re.findall(r"Verified Kalshi credits (?:remain|are|:) \*\*\$([0-9.]+)\*\*", tail)
-    if m_cred:
-        verified = float(m_cred[-1])
-        out["credited_usd"] = verified
-        out["verified_credits_usd"] = verified
-        out["awaiting_credit_est_usd"] = round(max(0.0, float(out["estimated_rewards"]) - verified), 2)
-    return out
+
+    def newest(pattern: str) -> float | None:
+        found = re.findall(pattern, tail)
+        return float(found[-1]) if found else None
+
+    verified = newest(r"Verified Kalshi credits (?:remain|are|:) \*\*\$([0-9.]+)\*\*")
+    return {
+        **out,
+        "available": True,
+        "source": "status_md_fallback",
+        "status": "halted",
+        "equity": newest(r"Equity \*\*\$([0-9.]+)\*\*"),
+        "cash": newest(r"cash \*\*\$([0-9.]+)\*\*"),
+        "credited_usd": verified,
+        "verified_credits_usd": verified,
+    }
 
 
 def collect_live_remote(root_dir: Path, *, allow_ssh: bool = True) -> dict[str, Any]:
-    fallback = _parse_live_from_status_md(root_dir / "docs" / "STATUS.md")
+    written = _parse_live_from_status_md(root_dir / "docs" / "STATUS.md")
     if not allow_ssh:
-        return fallback
+        return written
     server_file = Path.home() / ".config" / "pmbot" / "server"
     if not server_file.exists():
-        return fallback
+        return written
     host = server_file.read_text(encoding="utf-8").strip().splitlines()[0].strip()
     if not host:
-        return fallback
+        return written
     remote_script = (
         "cd pmbot && .venv/bin/python -c \""
         "import json, sqlite3, time; "
@@ -1664,8 +1633,9 @@ def collect_live_remote(root_dir: Path, *, allow_ssh: bool = True) -> dict[str, 
         "series = [{'time': int(r['ts']), 'equity': round(r['equity'] or 0, 2), 'cash': round(r['cash'] or 0, 2), 'resting': round(r['resting_at_risk'] or 0, 2), 'estimated_rewards': round(r['estimated_rewards'] or 0, 2), 'credited': round(r['credited'], 2) if r['credited'] is not None else None} for i, r in enumerate(hist) if i % step == 0 or i == len(hist) - 1]; "
         "revs = [{'ts': int(r['ts']), 'kind': r['kind'], 'detail': (r['detail'] or '')[:180]} for r in c.execute('SELECT ts, kind, detail FROM risk_events ORDER BY id DESC LIMIT 12')]; "
         "fills = [{'ts': int(r['ts']), 'ticker': r['ticker'], 'side': r['side'], 'price': round(r['price'], 4), 'contracts': r['contracts'], 'fee': round(r['fee'] or 0, 4)} for r in c.execute('SELECT f.ts, f.ticker, f.side, f.price, f.contracts, f.fee FROM fills f JOIN orders o ON o.client_order_id=f.client_order_id WHERE o.mode=\\\"live\\\" ORDER BY f.ts DESC LIMIT 20')]; "
+        f"lots = [dict(r) for r in c.execute('{POSITION_FILLS_SQL}', [\\\"live\\\"])]; "
         "resting = c.execute('SELECT COUNT(*) FROM orders WHERE mode=\\\"live\\\" AND status IN (\\\"resting\\\",\\\"partial\\\")').fetchone()[0]; "
-        "print(json.dumps({'kv': kv, 'latest': hist[-1] if hist else None, 'first_ts': hist[0]['ts'] if hist else None, 'cycles': len(hist), 'series': series, 'risk_events': revs, 'fills': fills, 'resting': resting}))"
+        "print(json.dumps({'kv': kv, 'latest': hist[-1] if hist else None, 'first_ts': hist[0]['ts'] if hist else None, 'cycles': len(hist), 'series': series, 'risk_events': revs, 'fills': fills, 'lots': lots, 'resting': resting}))"
         "\""
     )
     try:
@@ -1677,10 +1647,10 @@ def collect_live_remote(root_dir: Path, *, allow_ssh: bool = True) -> dict[str, 
             check=False,
         )
         if proc.returncode != 0 or not proc.stdout.strip():
-            return fallback
+            return written
         data = json.loads(proc.stdout.strip().splitlines()[-1])
     except Exception:
-        return fallback
+        return written
 
     latest = data.get("latest") or {}
     kv = data.get("kv") or {}
@@ -1689,32 +1659,47 @@ def collect_live_remote(root_dir: Path, *, allow_ssh: bool = True) -> dict[str, 
     first_ts = data.get("first_ts")
     last_ts = latest.get("ts")
     uptime_h = round((float(last_ts) - float(first_ts)) / 3600.0, 1) if first_ts and last_ts else 0.0
-    fallback.update(
-        {
-            "source": "live_readonly_ssh",
-            "status": "halted" if halted else "running",
-            "halted_reason": halted or fallback["halted_reason"],
-            "consistency": "CONSISTENT" if bad_streak == 0 else f"STREAK:{bad_streak}",
-            "last_cycle_ts": int(last_ts) if last_ts else None,
-            "uptime_hours": uptime_h,
-            "cycles": int(data.get("cycles") or 0),
-            "equity": round(float(latest["equity"]), 2) if latest.get("equity") is not None else fallback["equity"],
-            "cash": round(float(latest["cash"]), 2) if latest.get("cash") is not None else fallback["cash"],
-            "open_value": round(float(latest["positions_value"]), 2)
-            if latest.get("positions_value") is not None
-            else fallback["open_value"],
-            "resting_quotes_count": int(data.get("resting") or 0),
-            "resting_at_risk": round(float(latest.get("resting_at_risk") or 0.0), 2),
-            "equity_series": data.get("series") or [],
-            "recent_fills": data.get("fills") or [],
-            "risk_events": [
-                {"ts": r["ts"], "kind": r["kind"], "detail": sanitize_text(r["detail"])}
-                for r in (data.get("risk_events") or [])
-            ],
-        }
-    )
-    fallback["unrealized_pnl"] = round(fallback["open_value"] - fallback["open_cost"], 2)
-    return fallback
+    positions = _positions_from_fills(data.get("lots") or [])
+    held = [p for p in positions if not p["settled"] and p["contracts"] > 0]
+    open_cost = round(sum(p["cost"] for p in held), 2)
+    open_value = _round_or_none(latest.get("positions_value"), 2)
+    estimated = _round_or_none(latest.get("estimated_rewards"), 2)
+    credited = _round_or_none(latest.get("credited"), 2)
+    verified = written.get("verified_credits_usd")
+    paid = credited if verified is None else verified
+    return {
+        "id": "live",
+        "available": True,
+        "mode": "live",
+        "provenance": "REAL_MONEY",
+        "source": "live_readonly_ssh",
+        "status": "halted" if halted else "running",
+        "halted_reason": halted,
+        "consistency": "CONSISTENT" if bad_streak == 0 else f"STREAK:{bad_streak}",
+        "last_cycle_ts": int(last_ts) if last_ts else None,
+        "uptime_hours": uptime_h,
+        "cycles": int(data.get("cycles") or 0),
+        "initial_bankroll": _float_or_none(kv.get("initial_cash:live")),
+        "equity": _round_or_none(latest.get("equity"), 2),
+        "cash": _round_or_none(latest.get("cash"), 2),
+        "open_positions_count": len(held),
+        "open_cost": open_cost,
+        "open_value": open_value,
+        "realized_pnl": round(_realized_profit(positions), 2),
+        "unrealized_pnl": None if open_value is None else round(open_value - open_cost, 2),
+        "resting_quotes_count": int(data.get("resting") or 0),
+        "resting_at_risk": round(float(latest.get("resting_at_risk") or 0.0), 2),
+        "estimated_rewards": estimated,
+        "credited_usd": credited,
+        "verified_credits_usd": verified,
+        "awaiting_credit_est_usd": None if estimated is None or paid is None else round(max(0.0, estimated - paid), 2),
+        "equity_series": data.get("series") or [],
+        "recent_fills": data.get("fills") or [],
+        "risk_events": [
+            {"ts": r["ts"], "kind": r["kind"], "detail": sanitize_text(r["detail"])}
+            for r in (data.get("risk_events") or [])
+        ],
+    }
 
 
 def collect_rest_fleet(root_dir: Path, live_snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -2242,6 +2227,8 @@ def collect_gates_and_research(
     live_bot = fleet.get("live") or {}
     demo_bot = fleet.get("demo") or {}
     real_bot = fleet.get("sbe_live") or {}
+    lp_paid, lp_estimate = live_bot.get("verified_credits_usd"), live_bot.get("estimated_rewards")
+    lp_amounts = "" if lp_paid is None or lp_estimate is None else f"${lp_paid:.2f} VERIFIED vs ${lp_estimate:.2f} est., "
     gate2_rules = raw_gates.get("gate2") or {}
 
     demo_passed = False
@@ -2324,7 +2311,7 @@ def collect_gates_and_research(
             "status": "PARTIAL_HALTED",
             "progress_pct": 100.0,
             "summary": (
-                f"Credits 100% verified paid & withdrawable (${live_bot.get('verified_credits_usd', 7.98):.2f} VERIFIED vs ${live_bot.get('estimated_rewards', 7.98):.2f} est., 4/4 ≥$1 programs), "
+                f"Credits 100% verified paid & withdrawable ({lp_amounts}4/4 ≥$1 programs), "
                 "but legacy 300s REST polling bled to adverse selection; live remains HALTED."
             ),
             "criteria": [

@@ -171,7 +171,7 @@ def _build_synthetic_workspace(tmp_path: Path) -> Path:
     led.close()
 
     (tmp_path / "docs" / "STATUS.md").write_text(
-        "## 2026-12-06 02:58 CST (6-hourly; Experiment 12 promoted)\n- Live Equity **$48.57**, cash **$43.29**. Verified Kalshi credits remain **$4.75**.\n",
+        "## 2026-12-06 02:58 CST (6-hourly; Experiment 12 promoted)\n- Live Equity **$12.34**, cash **$11.02**. Verified Kalshi credits remain **$1.55**.\n",
         encoding="utf-8",
     )
     (tmp_path / "logs" / "sbe_shadow.log").write_text('{"sbe_shadow_heartbeat":{"events_per_sec":2100}}\n', encoding="utf-8")

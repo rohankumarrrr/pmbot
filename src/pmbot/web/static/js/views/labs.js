@@ -179,10 +179,11 @@
       return `${fmtNum(m[3])} of its orders filled on the demo exchange. Placing an order took ${ms(m[4])} on average and cancelling ${ms(m[5])}. ${records}`;
     },
     lp_live_test: (s) => {
-      const m = /\$([\d.]+) VERIFIED vs \$([\d.]+) est\., (\d+)\/(\d+) ≥\$1 programs/.exec(s);
+      const m = /(?:\$([\d.]+) VERIFIED vs \$([\d.]+) est\., )?(\d+)\/(\d+) ≥\$1 programs/.exec(s);
       if (!m) return null;
       const halted = /HALTED/.test(s) ? " That bot stays halted." : "";
-      return `Kalshi paid ${fmtUsd(Number(m[1]))} against the bot's estimate of ${fmtUsd(Number(m[2]))}, across ${m[3]} of ${m[4]} reward programs that reached $1, as cash that can be withdrawn. But the old version checked prices only every 5 minutes, so other traders filled its orders just before prices moved against it.${halted}`;
+      const paid = m[1] ? `${fmtUsd(Number(m[1]))} against the bot's estimate of ${fmtUsd(Number(m[2]))}` : "the rewards it owed";
+      return `Kalshi paid ${paid}, across ${m[3]} of ${m[4]} reward programs that reached $1, as cash that can be withdrawn. But the old version checked prices only every 5 minutes, so other traders filled its orders just before prices moved against it.${halted}`;
     },
     gate1: (s) => {
       const m = /^(\d+)\/(\d+) execution drills passed; demo running ([\d.]+)h, status (\S+), 0-margin closing offers verified\.$/.exec(s);

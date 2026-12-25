@@ -69,24 +69,107 @@ def test_settings_changed_and_groups_paused_while_running_are_listed(tmp_path):
     ]
 
 
-def test_the_old_live_bots_failed_record_check_is_read_from_its_server(tmp_path, monkeypatch):
-    ws = _build_synthetic_workspace(tmp_path / "ws")
+@pytest.fixture
+def old_bots_server(tmp_path, monkeypatch):
     server = tmp_path / "server"
     (server / "pmbot" / "data").mkdir(parents=True)
     (server / "pmbot" / ".venv" / "bin").mkdir(parents=True)
     (server / "pmbot" / ".venv" / "bin" / "python").symlink_to(sys.executable)
-    ledger = Ledger(server / "pmbot" / "data" / "ledger_live.sqlite")
-    consistency.check_and_react(ledger, DisagreeingExchange(), "live")
-
     home = tmp_path / "home"
     (home / ".config" / "pmbot").mkdir(parents=True)
     (home / ".config" / "pmbot" / "server").write_text("made-up-host\n")
     monkeypatch.setattr(collectors.Path, "home", lambda: home)
     run = subprocess.run
     monkeypatch.setattr(collectors.subprocess, "run", lambda argv, **kw: run(["sh", "-c", argv[-1]], cwd=server, **kw))
+    return Ledger(server / "pmbot" / "data" / "ledger_live.sqlite")
+
+
+def test_the_old_live_bots_failed_record_check_is_read_from_its_server(tmp_path, old_bots_server):
+    ws = _build_synthetic_workspace(tmp_path / "ws")
+    consistency.check_and_react(old_bots_server, DisagreeingExchange(), "live")
     live = collectors.collect_live_remote(ws)
     assert live["source"] == "live_readonly_ssh"
     assert live["consistency"] == "STREAK:1"
+
+
+def fill(ledger, ticker, side, price, contracts, market):
+    ledger.insert("markets", {"ticker": ticker, "event_ticker": ticker, "title": ticker, **market})
+    ledger.insert("orders", {"client_order_id": f"pm-{ticker}", "decision_id": ticker, "ticker": ticker, "side": side, "price": price,
+                             "contracts": contracts, "mode": "live", "status": "filled", "created_ts": 1})
+    ledger.insert("fills", {"id": f"f-{ticker}", "client_order_id": f"pm-{ticker}", "ticker": ticker, "side": side, "price": price,
+                            "contracts": contracts, "fee": 0.0, "ts": 2, "simulated": 0})
+
+
+def test_a_fresh_read_of_the_old_live_bot_replaces_every_figure(tmp_path, old_bots_server):
+    ws = _build_synthetic_workspace(tmp_path / "ws")
+    old_bots_server.set_state("initial_cash:live", 30.0)
+    old_bots_server.execute("INSERT INTO equity_history VALUES (?,?,?,?,?,?,?,?)", ("live", 100, 21.0, 3.5, 24.5, 0.0, 1.75, 1.25))
+    fill(old_bots_server, "SYNTH-LOST", "yes", 0.60, 10, {"status": "finalized", "result": "no"})
+    fill(old_bots_server, "SYNTH-WON", "no", 0.75, 8, {"status": "finalized", "result": "no"})
+    fill(old_bots_server, "SYNTH-OPEN", "yes", 0.40, 5, {"status": "active"})
+    live = collectors.collect_live_remote(ws)
+    figures = ("initial_bankroll", "equity", "cash", "open_positions_count", "open_cost", "open_value", "unrealized_pnl", "realized_pnl", "estimated_rewards")
+    assert [live[k] for k in figures] == [30.0, 24.5, 21.0, 1, 2.0, 3.5, 1.5, -4.0, 1.75]
+    assert live["verified_credits_usd"] == 1.55
+
+    (ws / "docs" / "STATUS.md").unlink()
+    live = collectors.collect_live_remote(ws)
+    assert live["available"] is True and live["equity"] == 24.5
+    assert live["verified_credits_usd"] is None and live["credited_usd"] == 1.25
+
+
+def test_figures_from_the_written_status_report_are_only_those_it_holds(tmp_path):
+    ws = _build_synthetic_workspace(tmp_path)
+    live = collectors.collect_live_remote(ws, allow_ssh=False)
+    assert live["source"] == "status_md_fallback"
+    assert [live[k] for k in ("equity", "cash", "verified_credits_usd")] == [12.34, 11.02, 1.55]
+    unknown = ("initial_bankroll", "open_positions_count", "open_cost", "open_value", "unrealized_pnl", "realized_pnl", "estimated_rewards", "consistency")
+    assert {live.get(k) for k in unknown} == {None}
+
+
+def test_without_a_report_or_a_server_the_old_bot_has_no_figures(tmp_path):
+    ws = _build_synthetic_workspace(tmp_path)
+    (ws / "docs" / "STATUS.md").unlink()
+    live = collectors.collect_live_remote(ws, allow_ssh=False)
+    assert live["available"] is False
+    assert not [k for k, v in live.items() if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    card = gate(collectors.collect_gates_and_research(ws, {}, {"live": live}), "lp_live_test")
+    assert "$" not in card["summary"].replace("$1", "")
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+@pytest.mark.parametrize("live, sentence", [
+    ({"verified_credits_usd": 1.25, "estimated_rewards": 1.75}, "Kalshi paid $1.25 against the bot's estimate of $1.75, across 4 of 4 reward programs"),
+    ({"available": False}, "Kalshi paid the rewards it owed, across 4 of 4 reward programs"),
+])
+def test_the_rewards_test_card_reads_well_with_and_without_figures(tmp_path, live, sentence):
+    snapshot = collectors.collect_gates_and_research(tmp_path, {}, {"live": live})
+    assert sentence in page_after_rendering("labs", snapshot, 'document.getElementById("labs-gates-grid").textContent')
+
+
+BOTS_TAB = """["fleet-callout", "fleet-kpis", "fleet-pos-table", "fleet-rest-table", "fleet-controls-body"]
+    .map((id) => document.getElementById(id).textContent).join(" ")"""
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+@pytest.mark.parametrize("bot", ["live", "paper", "twin", "demo"])
+def test_the_bots_tab_makes_no_claims_about_a_bot_it_cannot_read(bot):
+    snapshot = {"fleet": {bot: {"id": bot, "available": False}, "sbe_live": {"available": True, "status": "running"}}}
+    page = page_after_rendering("fleet", snapshot, f"[{BOTS_TAB}, document.getElementById('fleet-ledger-body').hidden]", bot)
+    assert page[1] is True
+    assert "This bot's records aren't available right now." in page[0]
+    for claim in ("$0.00", "No contracts held", "No orders", "exactly as its settings file says", "may trade in any group"):
+        assert claim not in page[0]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+def test_the_bots_tab_leaves_figures_the_written_report_lacks_blank(tmp_path):
+    live = collectors.collect_live_remote(_build_synthetic_workspace(tmp_path), allow_ssh=False)
+    snapshot = {"fleet": {"live": live, "sbe_live": {"available": True, "status": "running"}}}
+    page = page_after_rendering("fleet", snapshot, BOTS_TAB, "live")
+    assert "$12.34" in page and "Locked-in profit/loss ? --" in page
+    for claim in ("$0.00", "0 positions", "0 orders", "No contracts held", "exactly as its settings file says", "may trade in any group"):
+        assert claim not in page
 
 
 PASSED = ("fee_guard", {"ok": True, "series_checked": 14, "violations": []})
@@ -157,13 +240,13 @@ global.document = {
 """
 
 
-def page_after_rendering(view, snapshot, wanted):
+def page_after_rendering(view, snapshot, wanted, fleet_bot=None):
     source = "\n".join([
         PAGE,
         (JS_DIR / "core.js").read_text(encoding="utf-8"),
         "let render; PM.registerView = (_name, view) => { render = view.render; };",
         (JS_DIR / "views" / f"{view}.js").read_text(encoding="utf-8"),
-        f"PM.state.snapshot = {json.dumps(snapshot)};",
+        f"PM.state.snapshot = {json.dumps(snapshot)}; PM.state.fleetBot = {json.dumps(fleet_bot)};",
         f"render(); console.log(JSON.stringify({wanted}));",
     ])
     run = subprocess.run(["node", "-"], input=source, capture_output=True, text=True, timeout=30)

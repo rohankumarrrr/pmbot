@@ -357,8 +357,10 @@
   const renderKpis = (id, bot) => {
     const host = $("fleet-kpis");
     host.textContent = "";
-    const realized = Number(bot.realized_pnl || 0);
-    const unrealized = Number(bot.unrealized_pnl || 0);
+    const realized = bot.realized_pnl;
+    const unrealized = bot.unrealized_pnl;
+    const together = realized == null || unrealized == null ? null : Number(realized) + Number(unrealized);
+    const counted = (n, words) => (n == null ? "How many isn't known" : words);
     const pace = bot.rewards_pace_est_day;
     const runDays = days(bot.uptime_hours);
 
@@ -370,13 +372,13 @@
     const tiles = [
       value,
       makeKpi("Cash", fmtUsd(bot.cash), "Not in any contract yet"),
-      makeKpi("Contracts held, worth now", fmtUsd(bot.open_value), `${fmtNum(bot.open_positions_count || 0)} positions · paid ${fmtUsd(bot.open_cost)}`, {
+      makeKpi("Contracts held, worth now", fmtUsd(bot.open_value), counted(bot.open_positions_count, `${fmtNum(bot.open_positions_count)} positions · paid ${fmtUsd(bot.open_cost)}`), {
         explain: "Contracts already bought, valued at today's prices. Each pays $1 if its side wins and $0 if not.",
       }),
       makeKpi(
         "Money in if filled",
         fmtUsd(bot.resting_at_risk),
-        `${fmtNum(bot.resting_quotes_count || 0)} orders to buy · ${fmtNum(bot.closing_offers_count || 0)} offers to sell`,
+        counted(bot.resting_quotes_count, `${fmtNum(bot.resting_quotes_count)} orders to buy · ${fmtNum(bot.closing_offers_count || 0)} offers to sell`),
         {
           explain: "What the orders waiting on the board would spend if every buy filled: each order's price × its contracts. Nothing is spent until an order fills. Offers to sell contracts we already hold use none.",
         }
@@ -385,7 +387,7 @@
         tone: toneCls(realized),
         explain: "Profit or loss that's settled for good: markets that ended, and contracts closed out by pairing a yes with a no.",
       }),
-      makeKpi("Paper profit/loss on what we hold", fmtSignedUsd(unrealized), `Both together: ${fmtSignedUsd(realized + unrealized)}`, {
+      makeKpi("Paper profit/loss on what we hold", fmtSignedUsd(unrealized), `Both together: ${fmtSignedUsd(together)}`, {
         tone: toneCls(unrealized),
         explain: "What the contracts we still hold would gain or lose if sold at today's prices. It keeps moving until those markets end.",
       }),
@@ -682,8 +684,10 @@
     }
 
     host.append(el("div", "sub-head", "Settings changed while running"));
-    const ovs = bot.runtime_overrides || [];
-    if (!ovs.length) {
+    const ovs = bot.runtime_overrides;
+    if (!ovs) {
+      host.append(el("p", "fleet-quiet", "Not known for this bot."));
+    } else if (!ovs.length) {
       host.append(el("p", "fleet-quiet", "None. It's running exactly as its settings file says."));
     } else {
       const list = el("div", "fleet-overrides");
@@ -701,8 +705,10 @@
     const pausedHead = el("div", "sub-head");
     pausedHead.append(term("Market groups switched off", "Groups of markets, named by the start of their ticker, that the bot has been told to skip. Set in its settings file or switched off by hand."));
     host.append(pausedHead);
-    const paused = bot.paused_families || [];
-    if (!paused.length) {
+    const paused = bot.paused_families;
+    if (!paused) {
+      host.append(el("p", "fleet-quiet", "Not known for this bot."));
+    } else if (!paused.length) {
       host.append(el("p", "fleet-quiet", "None. It may trade in any group."));
     } else {
       const chips = el("div", "fleet-chips");
@@ -756,7 +762,7 @@
     $("fleet-pos-sub").textContent =
       "Bets already bought and waiting for their market to end, biggest loser first. Each contract pays $1 if its side wins." +
       (rows.length && rows.length < held ? ` Showing the ${rows.length} biggest losers of ${fmtNum(held)}.` : "");
-    let emptyMsg = "No contracts held.";
+    let emptyMsg = bot.open_positions_count == null ? "What it holds can't be read right now." : "No contracts held.";
     if (!rows.length && (bot.open_positions_count || 0) > 0) {
       emptyMsg = `${plural(bot.open_positions_count, "position", "positions")} held: paid ${fmtUsd(bot.open_cost)}, worth ${fmtUsd(bot.open_value)} now. Line-by-line detail isn't available from this bot right now.`;
     }
@@ -793,9 +799,9 @@
     $("fleet-rest-sub").textContent =
       "Offers that haven't been taken yet. Buys use money only if they fill; offers to sell contracts we hold use none." +
       (rows.length && rows.length < waiting ? ` Showing the ${rows.length} largest of ${fmtNum(waiting)}.` : "");
-    let emptyMsg = "No orders waiting.";
-    if (!rows.length && bot.status === "halted") emptyMsg = "No orders waiting: the bot is halted.";
-    if (!rows.length && id === "live" && bot.status === "halted") {
+    let emptyMsg = bot.resting_quotes_count == null ? "Its orders can't be read right now." : "No orders waiting.";
+    if (bot.resting_quotes_count != null && bot.status === "halted") emptyMsg = "No orders waiting: the bot is halted.";
+    if (bot.resting_quotes_count != null && id === "live" && bot.status === "halted") {
       emptyMsg = realNow(state.snapshot.fleet || {}) ? "No orders: this bot is retired." : "No real-money orders right now: live trading is halted.";
     }
     const table = buildTable(
@@ -1339,9 +1345,15 @@
     renderSelectedHead(id, bot, meta);
     const real = id === REAL_BOT;
     $("fleet-real-body").hidden = !real;
-    $("fleet-ledger-body").hidden = real;
+    const unread = !real && bot.available === false;
+    $("fleet-ledger-body").hidden = real || unread;
     if (real) {
       renderReal(bot);
+      renderSbeDemo(snap.sbe_demo);
+      return;
+    }
+    if (unread) {
+      $("fleet-callout").append(emptyState("This bot's records aren't available right now."));
       renderSbeDemo(snap.sbe_demo);
       return;
     }
