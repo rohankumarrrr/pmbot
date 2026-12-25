@@ -11,7 +11,9 @@ Hard Safety Invariants (cannot be bypassed at runtime):
   2. Durable Peak-Drawdown Halt (`max_drawdown = 0.20` default): Persisted in
      SQLite (`sbe_live_state`). Once tripped, deletes all owned `order_group_id`s,
      cancels remaining `sbel-` orders, and refuses to quote across restarts until
-     explicitly cleared by `pmbot sbe-live-resume`.
+     explicitly cleared by `pmbot sbe-live-resume`. A bot that halted while running
+     then creates new order groups before its first order; one that was started
+     halted stays read-only until it is restarted. The command says which it is.
   3. Daily-Loss Halt (`daily_loss_limit = 0.08` of UTC start-of-day equity):
      Cancels all opening orders and halts opening quotes until explicitly resumed
      or next UTC day (if peak-drawdown was not breached).
@@ -20,7 +22,8 @@ Hard Safety Invariants (cannot be bypassed at runtime):
      all owned order groups.
   5. Per-Shard Server-Side Order Groups: Separate `order_group_id` on shard 0
      (Engine 1 LIP + Engine 4 Weather) and shard 2 (Engine 3 Crypto) so rolling
-     15s contract caps isolate each shard cleanly.
+     15s contract caps isolate each shard cleanly. An order whose shard has no group
+     is not sent.
   6. Fail-Closed 0% Maker-Fee Guard: Checks `/series/fee_changes` and
      `/series/{ticker}` at startup and every 6h; blocks quoting on any violation.
   7. Never calls account-wide `cancel_all()`; only touches `sbel-` client orders
@@ -36,6 +39,7 @@ import json
 import signal
 import sqlite3
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -262,6 +266,14 @@ class LiveRiskGuard:
         self._set_state("last_resume_why", why, ts=ts)
         self.con.commit()
 
+    def record_start(self, *, halted: bool) -> None:
+        self._set_state("started_halted", halted)
+        self.con.commit()
+
+    @property
+    def restart_to_trade(self) -> bool:
+        return bool(self._get_state("started_halted", True))
+
     def record_reconcile_drift(self, drift: int, *, ts: float | None = None) -> str | None:
         if drift > 0:
             streak = self.consecutive_drift + 1
@@ -426,27 +438,35 @@ class SBELiveRunner:
         self.shard_order_groups: dict[int, str] = {}
         self._halted_triggered_wipe = False
 
-    async def init_shard_order_groups(self) -> dict[int, str]:
-        """Provision isolated 15-second rolling order groups for shard 0 and shard 2."""
+    async def init_shard_order_groups(
+        self, open_groups: dict[int, str] | None = None, stopping: Callable[[], bool] = lambda: False
+    ) -> dict[int, str]:
+        """Provision isolated 15-second rolling order groups for shard 0 and shard 2, adding to `open_groups`."""
         targets: list[tuple[int, int]] = []
         if self.cfg.enable_lip or self.cfg.enable_weather:
             targets.append((0, self.cfg.shard0_group_contracts_limit))
         if self.cfg.enable_crypto:
             targets.append((2, self.cfg.shard2_group_contracts_limit))
+        self.shard_order_groups = {} if open_groups is None else open_groups
         for ex_idx, limit in targets:
+            if ex_idx in self.shard_order_groups or stopping():
+                continue
             try:
                 resp = await self.executor.create_order_group(
                     limit,
                     exchange_index=ex_idx if ex_idx != 0 else None,
                 )
                 gid = resp.get("order_group_id") or resp.get("id")
-                if gid:
-                    self.shard_order_groups[ex_idx] = str(gid)
-            except Exception:
+                if not gid:
+                    raise RuntimeError(f"Kalshi opened an order group on shard {ex_idx} but sent no id")
+                self.shard_order_groups[ex_idx] = str(gid)
+            except Exception as exc:
+                problem = {"exchange_index": ex_idx, "error": repr(exc)[:300]}
+                print(json.dumps({"sbe_live_order_group_error": problem}), flush=True)
                 # Shard 2 may not be funded or enabled yet on sandbox
                 if ex_idx == 0:
                     raise
-        return dict(self.shard_order_groups)
+        return self.shard_order_groups
 
     async def emergency_wipe_own_groups(self, reason: str) -> None:
         """Delete all owned shard order groups (never calls account-wide cancel_all)."""
@@ -521,7 +541,7 @@ class SBELiveRunner:
         self.client.close()
         self.risk.close()
 
-    def build_execution_runner(self) -> SBEDemoGateRunner:
+    def build_execution_runner(self, *, trades_after_resume: bool = True) -> SBEDemoGateRunner:
         """Build the underlying multi-engine SBE runner bound to `LiveRiskGuard` and `sbel-` prefix."""
         dcfg = DemoGateConfig(
             db_path=self.cfg.db_path,
@@ -574,10 +594,12 @@ class SBELiveRunner:
             allow_prod=(self.cfg.env == "prod"),
             risk_guard=self.risk,
             shard_order_groups=self.shard_order_groups,
+            open_missing_order_groups=self.init_shard_order_groups if trades_after_resume else None,
+            needs_group_per_shard=True,
         )
 
     async def _run_halted_monitor(self, halted_reason: str) -> dict[str, Any]:
-        inner = self.build_execution_runner()
+        inner = self.build_execution_runner(trades_after_resume=False)
         inner._halt_shutdown_done = True
         stop_event = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -606,9 +628,11 @@ class SBELiveRunner:
                 except Exception as exc:
                     inner.store.log_event("reconcile_error", repr(exc))
                     inner.store.commit()
+                still_halted = self.risk.halted_reason
                 hb = {
                     "env": self.cfg.env,
-                    "halted_reason": self.risk.halted_reason or halted_reason,
+                    "halted_reason": still_halted,
+                    "restart_to_trade": not still_halted,
                     "peak_equity_usd": self.risk.peak_equity_usd,
                     "started": False,
                     "last_drift": inner.last_drift,
@@ -639,6 +663,7 @@ class SBELiveRunner:
     async def run(self) -> dict[str, Any]:
         """Run the full Gate 2 multi-engine SBE execution loop with durable risk circuit breakers."""
         halted = self.risk.halted_reason
+        self.risk.record_start(halted=bool(halted))
         if halted:
             return await self._run_halted_monitor(halted)
         await self.init_shard_order_groups()

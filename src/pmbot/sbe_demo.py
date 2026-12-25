@@ -38,7 +38,7 @@ import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Awaitable, Callable, Mapping, Sequence
 
 from . import catalog, lp
 from .config import Config
@@ -864,11 +864,15 @@ class SBEDemoGateRunner:
         allow_prod: bool = False,
         risk_guard: Any | None = None,
         shard_order_groups: dict[int, str] | None = None,
+        open_missing_order_groups: Callable[[dict[int, str], Callable[[], bool]], Awaitable[dict[int, str]]] | None = None,
+        needs_group_per_shard: bool = False,
     ) -> None:
         self.cfg = cfg
         self._allow_prod = bool(allow_prod)
         self.risk_guard = risk_guard
         self._shard_order_groups: dict[int, str] = dict(shard_order_groups or {})
+        self._open_missing_order_groups = open_missing_order_groups
+        self._needs_group_per_shard = needs_group_per_shard
         if sync_client is None or executor is None:
             sc, ex = load_demo_clients(cfg.key_dir, max_orders_per_hour=cfg.max_orders_per_hour)
             self.client = sync_client or sc
@@ -1038,6 +1042,28 @@ class SBEDemoGateRunner:
             self.store.log_event("order_group_error", repr(exc))
             self.store.commit()
 
+    async def _may_trade(self) -> bool:
+        if self._open_missing_order_groups is None:
+            return not self._halt_shutdown_done
+        if self._halt_shutdown_done and not await self._cancel_tracked_orders_once():
+            return False
+        try:
+            self._shard_order_groups = await self._open_missing_order_groups(
+                self._shard_order_groups, lambda: self._stopping
+            )
+        except Exception as exc:
+            self.store.log_event("order_group_error", repr(exc))
+            self.store.commit()
+        if self._stopping or not self._shard_order_groups:
+            return False
+        if not self._halt_shutdown_done:
+            return True
+        await self._init_order_group()
+        self._halt_shutdown_done = False
+        self.store.log_event("resumed", {"order_groups": self._shard_order_groups})
+        self.store.commit()
+        return True
+
     async def _run_fee_guard(self) -> None:
         try:
             # Query production Kalshi series metadata so fee changes on live series are caught early
@@ -1088,16 +1114,20 @@ class SBEDemoGateRunner:
         adverse_sign: int = 1,
         initial_queue_ahead: float = 0.0,
     ) -> _LiveOrder | None:
-        if self._stopping:
+        if self._stopping or self._halt_shutdown_done:
             return None
         if not closing and self.risk_guard is not None and (
             self.risk_guard.halted_reason or self.risk_guard.consecutive_equity_breaches > 0
         ):
             return None
+        og_id = self._shard_order_groups.get(exchange_index)
+        if og_id is None:
+            if self._needs_group_per_shard:
+                return None
+            og_id = self.order_group_id
         coid = self._new_coid(engine)
         now_ts = time.time()
         exp_ts = int(now_ts + self.cfg.order_lease_s)
-        og_id = self._shard_order_groups.get(exchange_index, self.order_group_id)
         req = OrderRequest.from_outcome_side(
             ticker=ticker,
             outcome_side=side,  # type: ignore[arg-type]
@@ -2110,9 +2140,11 @@ class SBEDemoGateRunner:
                 if not self._halt_shutdown_done or self.live_orders or self._shard_order_groups or self.order_group_id:
                     self.store.log_event("risk_halt", {"reason": reason}, ts=now_ts)
                     self.store.commit()
-                    await self.shutdown_own_orders()
                     self._halt_shutdown_done = True
+                    await self.shutdown_own_orders()
                 return
+        if not await self._may_trade():
+            return
         await self._unwind_open_inventory(ex_positions)
 
     async def _reconcile_loop(self, stop_event: asyncio.Event) -> None:
@@ -2405,6 +2437,7 @@ class SBEDemoGateRunner:
                 await self.executor.delete_order_group(gid, ignore_not_found=True)
         self._shard_order_groups.clear()
         self.order_group_id = None
+        self.executor.order_group_id = None
 
     async def shutdown_own_orders(self) -> None:
         """Cancel ONLY our own prefixed orders / owned order groups. An unconfirmed order stays tracked for the next try."""

@@ -259,8 +259,15 @@ def cmd_sbe_live_resume(args, cfg) -> None:
 
     guard = LiveRiskGuard(args.db, initial_bankroll_usd=args.bankroll)
     try:
+        was_halted_by = guard.halted_reason
         guard.resume(why=args.why or "cli_resume")
-        print(json.dumps(guard.status(), indent=2))
+        restart = guard.restart_to_trade
+        next_step = ("Restart sbe-live: it was started while halted and places nothing until then." if restart else
+                     "Nothing to do if sbe-live is running: it opens new order groups at its next check, then trades.")
+        next_step += (" A resume keeps the peak and the day's starting equity: if equity is still below the drawdown "
+                      "or daily-loss floor, the next check halts it again.")
+        print(json.dumps({**guard.status(), "was_halted_by": was_halted_by, "restart_to_trade": restart,
+                          "next_step": next_step}, indent=2))
     finally:
         guard.close()
 
@@ -365,7 +372,7 @@ def main() -> None:
     sls = sub.add_parser("sbe-live-status", help="summarize the SBE Live risk guard & equity database")
     sls.add_argument("--db", default="data/sbe_live.sqlite")
     sls.set_defaults(fn=cmd_sbe_live_status)
-    slr = sub.add_parser("sbe-live-resume", help="explicitly clear a durable SBE Live risk halt")
+    slr = sub.add_parser("sbe-live-resume", help="explicitly clear a durable SBE Live risk halt, and say whether the bot needs a restart")
     slr.add_argument("--db", default="data/sbe_live.sqlite")
     slr.add_argument("--bankroll", type=float, default=500.0)
     slr.add_argument("--why", default="operator_resume")

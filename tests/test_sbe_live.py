@@ -193,6 +193,7 @@ def test_sbe_live_execution_runner_blocks_orders_when_halted_and_calibrates_weat
         live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
         try:
             live.risk.halt("test_drawdown_halt")
+            live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
             assert inner.cfg.client_prefix == "sbel-"
             # Opening order is refused while halted
@@ -470,6 +471,7 @@ def test_sbe_live_persists_lp_accruals_across_restarts_and_collect_sbe_live(tmp_
         cfg = LiveSBEConfig(env="demo", db_path=str(db_file), bankroll_usd=250.0)
         live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
         try:
+            live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
             inner.shield.set_program(prog)
             # Place live LIP quote and deliver an SBE OrderbookSnapshot
@@ -668,6 +670,7 @@ def test_post_sweep_closing_offer_avoids_air_pocket_and_reprices(tmp_path):
         cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "cls_safe.sqlite"), bankroll_usd=250.0)
         live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
         try:
+            live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
             lo = await inner._place_live_order(
                 engine="lip", ticker="KXRT-ART-90", side="no", price=0.58, contracts=25.0, closing=False
@@ -748,6 +751,7 @@ def test_weather_cancels_stale_behind_book_orders(tmp_path):
         cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "wth_stale.sqlite"), bankroll_usd=250.0)
         live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
         try:
+            live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
             lo = await inner._place_live_order(
                 engine="wth", ticker="KXHIGHNY-26DEC13-T53", side="no", price=0.98, contracts=15.0
@@ -820,6 +824,7 @@ def test_lease_renewal_sends_total_contracts_after_partial_fill(tmp_path):
         cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "partial_amend.sqlite"), bankroll_usd=250.0)
         live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
         try:
+            live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
             lo = await inner._place_live_order(
                 engine="cls", ticker="KXTRUMPVH-26DEC18-T36.9", side="no", price=0.60, contracts=38.0, closing=True
@@ -916,6 +921,7 @@ def test_live_lp_no_only_and_uncapped_closing_offers_past_six(tmp_path):
         assert cfg.max_closing_offers == 24
         live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
         try:
+            live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
             assert inner.cfg.lp_no_only is True
             assert inner.cfg.max_closing_offers == 24
@@ -993,7 +999,7 @@ def test_post_fill_portfolio_value_lag_confirms_next_tick_and_still_halts_real_l
             return []
 
     async def scenario() -> None:
-        sc = StubClient(DEMO, key_id="k", private_key_pem=pem)
+        sc = StubClient(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
         ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
         cfg = LiveSBEConfig(
             env="demo",
@@ -1136,11 +1142,12 @@ def test_rest_fill_sync_keeps_partial_fill_resting_in_sqlite(tmp_path):
             return []
 
     async def scenario() -> None:
-        sc = PartialFillClient(DEMO, key_id="k", private_key_pem=pem)
+        sc = PartialFillClient(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
         ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
         cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "part_sync.sqlite"), bankroll_usd=250.0)
         live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
         try:
+            live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
             lo = await inner._place_live_order(
                 engine="cls", ticker="KXHORMUZ-TEST", side="yes", price=0.87, contracts=48.0, closing=True
