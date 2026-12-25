@@ -212,7 +212,33 @@ def watched(ledger: Ledger, mode: str) -> list[str]:
     return [r["ticker"] for r in rows]
 
 
-def unsettled(ledger: Ledger, open_tickers: set[str], stamp: int | None = None) -> list[str]:
+def pull_followed(client: KalshiClient, ledger: Ledger, mode: str) -> set[str]:
+    awaiting_result = [r["ticker"] for r in ledger.query(
+        "SELECT t.ticker FROM (SELECT ticker FROM decisions UNION SELECT ticker FROM orders WHERE mode=?) t "
+        "LEFT JOIN markets m ON m.ticker = t.ticker WHERE m.result IS NULL", [mode])]
+    ordered_in = {r["ticker"] for r in ledger.query("SELECT DISTINCT ticker FROM orders WHERE mode=?", [mode])}
+    still_trading: set[str] = set()
+    priced: list[dict] = []
+    for i in range(0, len(awaiting_result), 100):
+        chunk = awaiting_result[i:i + 100]
+        for m in client.get("/markets", tickers=",".join(chunk), limit=1000).get("markets") or []:
+            if m.get("status") == "active" and m.get("market_type") == "binary":
+                still_trading.add(m["ticker"])
+                if m["ticker"] in ordered_in:
+                    priced.append(m)
+    stamp = now()
+    ledger.insert_many("snapshots", [
+        {"ticker": m["ticker"], "ts": stamp, "yes_bid": dollars(m.get("yes_bid_dollars")), "yes_ask": dollars(m.get("yes_ask_dollars")),
+         "yes_bid_size": count(m.get("yes_bid_size_fp")), "yes_ask_size": count(m.get("yes_ask_size_fp")),
+         "last_price": dollars(m.get("last_price_dollars")), "volume": count(m.get("volume_fp")),
+         "volume_24h": count(m.get("volume_24h_fp")), "open_interest": count(m.get("open_interest_fp"))}
+        for m in priced
+    ])
+    return still_trading
+
+
+def unsettled(ledger: Ledger, open_tickers: set[str], stamp: int | None = None,
+              empty_means_all_closed: bool = False) -> list[str]:
     """Markets we decided on whose result the ledger lacks and that may have stopped trading: within
     an hour of the listed close, or missing from the open catalogue just pulled. Kalshi settles a
     market as soon as its outcome is known, which can be days before the listed close, so the close
@@ -223,8 +249,9 @@ def unsettled(ledger: Ledger, open_tickers: set[str], stamp: int | None = None) 
     rows = ledger.query(
         "SELECT DISTINCT d.ticker, m.close_ts FROM decisions d JOIN markets m ON m.ticker = d.ticker "
         "WHERE m.result IS NULL")
+    comparable = bool(open_tickers) or empty_means_all_closed
     out = [r["ticker"] for r in rows
-           if (r["close_ts"] is not None and r["close_ts"] < cutoff) or (open_tickers and r["ticker"] not in open_tickers)]
+           if (r["close_ts"] is not None and r["close_ts"] < cutoff) or (comparable and r["ticker"] not in open_tickers)]
     # A position whose result is announced but not yet paid is followed until the exchange finalizes it.
     awaiting = ledger.query(
         "SELECT DISTINCT f.ticker FROM fills f JOIN markets m ON m.ticker = f.ticker "
