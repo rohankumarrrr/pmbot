@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 import sqlite3
+import sys
+from pathlib import Path
 
+import httpx
 import pytest
 
 from pmbot.engines.weather_calibration import (
@@ -13,6 +17,7 @@ from pmbot.engines.weather_calibration import (
     select_point_in_time_ensembles,
     select_point_in_time_market_mids,
 )
+from pmbot.kalshi.client import KalshiClient
 
 
 def _setup_shadow_db(tmp_path) -> sqlite3.Connection:
@@ -137,16 +142,16 @@ def test_evaluate_ensemble_calibration_detects_underdispersion_and_brier_edge(tm
     assert "KBOS" in station_cals and station_cals["KBOS"].samples == 1
 
 
-def test_load_or_fetch_settled_markets_falls_back_to_historical_endpoint(tmp_path):
-    import importlib.util
-    from pathlib import Path
-
-    script_path = Path(__file__).resolve().parents[1] / "scripts" / "calibrate_weather_ensembles.py"
-    spec = importlib.util.spec_from_file_location("calibrate_weather_ensembles", script_path)
-    assert spec is not None and spec.loader is not None
+def _calibration_script():
+    path = Path(__file__).resolve().parents[1] / "scripts" / "calibrate_weather_ensembles.py"
+    spec = importlib.util.spec_from_file_location("calibrate_weather_ensembles", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
 
+
+def test_load_or_fetch_settled_markets_falls_back_to_historical_endpoint(tmp_path):
+    mod = _calibration_script()
     con = _setup_shadow_db(tmp_path)
     t_pre = cutoff_ts_for_horizon("2026-10-01", "KNYC", "morning") - 300
     con.execute(
@@ -161,10 +166,10 @@ def test_load_or_fetch_settled_markets_falls_back_to_historical_endpoint(tmp_pat
 
     seen_urls: list[str] = []
 
-    def fake_fetch(url: str) -> dict:
-        seen_urls.append(url)
-        if "/historical/markets?" in url:
-            return {
+    def answer(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        if "/historical/markets?" in seen_urls[-1]:
+            return httpx.Response(200, json={
                 "markets": [
                     {
                         "ticker": "KXHIGHNY-26OCT01-T82",
@@ -181,18 +186,19 @@ def test_load_or_fetch_settled_markets_falls_back_to_historical_endpoint(tmp_pat
                         "result": "yes",
                     },
                 ]
-            }
-        return {"markets": []}
+            })
+        return httpx.Response(200, json={"markets": []})
 
     cache_path = tmp_path / "cache.json"
-    settled = mod._load_or_fetch_settled_markets(
+    settled, not_fetched = mod._load_or_fetch_settled_markets(
         con,
         cache_path,
         max_target_date="2026-10-01",
-        fetch_json=fake_fetch,
+        client=KalshiClient("https://fake.exchange", max_rps=1e9, transport=httpx.MockTransport(answer)),
     )
     con.close()
 
+    assert not_fetched == []
     assert len(seen_urls) == 2
     assert "/markets?event_ticker=KXHIGHNY-26OCT01" in seen_urls[0]
     assert "/historical/markets?event_ticker=KXHIGHNY-26OCT01" in seen_urls[1]
@@ -200,3 +206,55 @@ def test_load_or_fetch_settled_markets_falls_back_to_historical_endpoint(tmp_pat
     assert settled[1].result == "yes"
     cached = json.loads(cache_path.read_text())
     assert len(cached["KXHIGHNY-26OCT01"]) == 2
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+def test_calibration_report_names_the_events_it_could_not_download(tmp_path, monkeypatch, capsys, as_json):
+    mod = _calibration_script()
+    con = _setup_shadow_db(tmp_path)
+    con.execute(
+        "INSERT INTO sbe_weather_ensembles VALUES (NULL,1,'KNYC','2026-10-01','ecmwf_ifs025',1,76,1,75,76,77,75,77,'[76.0]')")
+    for event in ("KXHIGHNY-26OCT01", "KXHIGHNY-26OCT02", "KXHIGHNY-26OCT03"):
+        con.execute(
+            "INSERT INTO sbe_weather_signals VALUES (NULL,1,?,?,'KNYC',?,70,76,'open',0.05,0.01,0.02,0.03,NULL,NULL,0)",
+            (f"{event}-T82", event, f"2026-10-0{event[-1]}"))
+    con.commit()
+    con.close()
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        event = request.url.params["event_ticker"]
+        if event == "KXHIGHNY-26OCT02" and "historical" not in request.url.path:
+            return httpx.Response(429)
+        settled = {"ticker": f"{event}-T82", "strike_type": "greater", "floor_strike": 82.0, "cap_strike": None, "result": "no"}
+        return httpx.Response(200, json={"markets": [settled] if event == "KXHIGHNY-26OCT01" else []})
+
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    monkeypatch.setattr(mod, "KalshiClient", lambda **kw: KalshiClient(
+        "https://fake.exchange", transport=httpx.MockTransport(answer), **{**kw, "max_rps": 1e9}))
+    monkeypatch.setattr(sys, "argv", [
+        "calibrate", "--db", str(tmp_path / "shadow.sqlite"), "--cache", str(tmp_path / "cache.json"),
+        "--max-date", "2026-10-03", *(["--json"] if as_json else [])])
+    mod.main()
+    printed = capsys.readouterr().out
+    if as_json:
+        assert json.loads(printed)["events_not_fetched"] == ["KXHIGHNY-26OCT02"]
+        assert json.loads(printed)["settled_markets"] == 1
+    else:
+        assert "INCOMPLETE: 1 events could not be downloaded" in printed and "KXHIGHNY-26OCT02" in printed
+    assert list(json.loads((tmp_path / "cache.json").read_text())) == ["KXHIGHNY-26OCT01"]
+
+
+@pytest.mark.parametrize("strike_type, floor, cap, observed, realized", [
+    ("between", 73.0, 74.0, 72.5, 73.0),
+    ("between", 73.0, 74.0, 74.5, 74.0),
+    ("between", 73.0, 74.0, 73.4, 73.0),
+    ("greater", 72.0, None, 72.5, 73.0),
+    ("less", None, 73.0, 72.5, 72.0),
+])
+def test_a_half_degree_high_is_read_as_a_temperature_inside_the_winning_bracket(strike_type, floor, cap, observed, realized):
+    won = SettledWeatherMarket("KXHIGHNY-26OCT01-X", "KXHIGHNY-26OCT01", "KNYC", "2026-10-01", strike_type, floor, cap, "yes")
+    assert infer_realized_temp_f([won], observed) == realized
+
+
+def test_a_half_degree_high_with_no_winning_bracket_rounds_up():
+    assert infer_realized_temp_f([], 72.5) == 73.0

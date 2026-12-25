@@ -10,12 +10,14 @@ Standard errors are clustered by event, because trades in one event share an out
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+import inputs
+from pmbot.kalshi import KalshiClient
 
 OUT = Path(sys.argv[1] if len(sys.argv) > 1 else "research/out")
 TAKER, MAKER_SHARE = 0.07, {"quadratic": 0.0, "quadratic_with_maker_fees": 0.25, "quadratic_with_combo_maker_fees": 0.5}
@@ -28,7 +30,7 @@ pd.set_option("display.float_format", lambda x: f"{x:,.4f}")
 def load() -> pd.DataFrame:
     t = pd.read_parquet(OUT / "trades_sample.parquet")
     m = pd.read_parquet(OUT / "markets_sample.parquet")
-    series = {s["ticker"]: s for s in json.load(open("/tmp/kalshi_series.json"))}
+    series = {s["ticker"]: s for s in inputs.series(KalshiClient(), OUT)}
     t["yes_price"] = t["yes_price_dollars"].astype(float)
     t["count"] = t["count_fp"].astype(float)
     t["ts"] = pd.to_datetime(t["created_time"], format="ISO8601", utc=True)
@@ -131,7 +133,7 @@ def main() -> None:
     print(summarize(s[s["role"] == "maker"], ["month"]).to_string(index=False))
 
     # What a resting order in a reward-paying market should expect when it is filled.
-    prog_series = {p["series_ticker"] for p in json.load(open("/tmp/incentives.json"))}
+    prog_series = {p["series_ticker"] for p in inputs.liquidity_programs(KalshiClient(), OUT)}
     lip = s[s["series"].isin(prog_series) & (s["role"] == "maker") & (s["month"] >= "2026-05")
             & ~s["category"].isin(["Sports", "Crypto", "Mentions", "Parlay"])].copy()
     lip["price_band"] = pd.cut(lip["price"], [0, 0.05, 0.15, 0.5, 0.85, 1.0], right=False,

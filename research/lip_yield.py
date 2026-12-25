@@ -17,14 +17,12 @@ Rules (Kalshi help centre, "Liquidity Incentive Program"):
 from __future__ import annotations
 
 import datetime as dt
-import json
-import pickle
 import sys
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+import inputs
 from pmbot.kalshi import KalshiClient
 
 S = float(sys.argv[1]) if len(sys.argv) > 1 else 100.0   # contracts added per side
@@ -63,18 +61,11 @@ def side_score(levels: list[tuple[float, float]], target: float, discount: float
 
 
 def main() -> None:
-    progs = [p for p in json.load(open("/tmp/incentives.json")) if p["incentive_type"] == "liquidity"]
-    quotes = {q.ticker: q for q in pickle.load(open("/tmp/quotes.pkl", "rb"))}
-    client = KalshiClient(max_rps=3)
+    client, refresh = KalshiClient(max_rps=3), "--refresh" in sys.argv
+    progs = inputs.liquidity_programs(client, refresh=refresh)
+    quotes = {q.ticker: q for q in inputs.open_quotes(client, refresh=refresh)}
     tickers = sorted({p["market_ticker"] for p in progs})
-    cache = Path("/tmp/lip_books.pkl")
-    books: dict[str, dict] = pickle.load(open(cache, "rb")) if cache.exists() and "--refresh" not in sys.argv else {}
-    if not books:
-        for i in range(0, len(tickers), 100):
-            data = client.request("GET", "/markets/orderbooks", params={"tickers": tickers[i:i + 100]})
-            for ob in data.get("orderbooks") or []:
-                books[ob["ticker"]] = ob.get("orderbook_fp") or ob.get("orderbook") or ob
-        pickle.dump(books, open(cache, "wb"))
+    books = inputs.order_books(client, tickers, refresh=refresh)
     print(f"{len(progs)} programs on {len(tickers)} markets; {len(books)} order books fetched")
 
     rows = []
