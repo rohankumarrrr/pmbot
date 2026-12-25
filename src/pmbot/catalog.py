@@ -109,16 +109,6 @@ def load_series(ledger: Ledger) -> dict[str, dict]:
     return {r["ticker"]: dict(r) for r in ledger.query("SELECT * FROM series")}
 
 
-def _known(ledger: Ledger) -> tuple[set[str], set[str]]:
-    """(event tickers, market tickers) already in the ledger. Read once per process, then kept up to date."""
-    cache = getattr(ledger, "_catalog_known", None)
-    if cache is None:
-        cache = ({r["event_ticker"] for r in ledger.query("SELECT event_ticker FROM events")},
-                 {r["ticker"] for r in ledger.query("SELECT ticker FROM markets")})
-        ledger._catalog_known = cache
-    return cache
-
-
 def pull_open_quotes(client: KalshiClient, ledger: Ledger, series: dict[str, dict] | None = None) -> list[Quote]:
     """Every open market in a non-parlay event, with the event and market rows upserted.
 
@@ -132,9 +122,9 @@ def pull_open_quotes(client: KalshiClient, ledger: Ledger, series: dict[str, dic
     quotes: list[Quote] = []
     event_rows, market_rows = [], []
     shared_ranges: dict[tuple, list[tuple[float, float, float]]] = {}
-    # Rows already in the ledger are never rewritten (first_seen_ts is kept), so only new ones are
-    # built and sent. Writing all 200,000 every cycle was about 40% of the cycle's CPU time.
-    known_events, known_markets = _known(ledger)
+    # Rows already in the ledger are never rewritten (first_seen_ts is kept), so only those not in the last
+    # pull are built and sent. Writing all 200,000 every cycle was about 40% of the cycle's CPU time.
+    last_events, last_markets = getattr(ledger, "_last_complete_pull", ((), ()))
 
     def flush() -> None:
         ledger.insert_many("events", event_rows)
@@ -151,8 +141,7 @@ def pull_open_quotes(client: KalshiClient, ledger: Ledger, series: dict[str, dic
         category = sys.intern(ser.get("category") or ev.get("category") or "")
         fee_type = sys.intern(ser.get("fee_type") or "quadratic")
         fee_multiplier = float(ser.get("fee_multiplier") or 1.0)
-        if event_ticker not in known_events:
-            known_events.add(event_ticker)
+        if event_ticker not in last_events:
             event_rows.append({
                 "event_ticker": event_ticker, "series_ticker": series_ticker, "title": ev.get("title"),
                 "sub_title": ev.get("sub_title"), "mutually_exclusive": ev.get("mutually_exclusive"),
@@ -177,9 +166,8 @@ def pull_open_quotes(client: KalshiClient, ledger: Ledger, series: dict[str, dic
                 exchange_index=int(m.get("exchange_index") or 0),
             )
             quotes.append(q)
-            if q.ticker in known_markets:
+            if q.ticker in last_markets:
                 continue
-            known_markets.add(q.ticker)
             market_rows.append({
                 "ticker": q.ticker, "event_ticker": q.event_ticker, "series_ticker": q.series_ticker,
                 "title": q.title, "yes_sub_title": q.yes_sub_title, "rules_primary": m.get("rules_primary"),
@@ -191,6 +179,7 @@ def pull_open_quotes(client: KalshiClient, ledger: Ledger, series: dict[str, dic
         if len(market_rows) >= 2000:
             flush()
     flush()
+    ledger._last_complete_pull = ({q.event_ticker for q in quotes}, {q.ticker for q in quotes})
     return quotes
 
 
