@@ -1,5 +1,11 @@
 """The catalog pull: what it keeps in memory and what it writes to the ledger."""
 
+import gc
+import random
+import tracemalloc
+
+import pytest
+
 from pmbot import catalog
 from pmbot.ledger.db import Ledger
 
@@ -40,6 +46,94 @@ def test_pull_writes_each_market_once_and_keeps_rules_out_of_memory():
     assert ledger.one("SELECT COUNT(*) AS n FROM markets")["n"] == 3
     assert ledger.one("SELECT first_seen_ts FROM markets WHERE ticker='S-E1-A'")["first_seen_ts"] == 1   # not rewritten
     assert ledger.one("SELECT COUNT(*) AS n FROM events")["n"] == 1
+
+
+class Listing:
+    def __init__(self, tickers_by_event, fails_after_last_page=False):
+        self.tickers_by_event, self.fails = tickers_by_event, fails_after_last_page
+
+    def events(self, **_):
+        for event, tickers in self.tickers_by_event:
+            yield {"event_ticker": event, "series_ticker": "S", "title": f"{event} with {len(tickers)}",
+                   "markets": [{**market(t), "title": f"{t} among {len(tickers)}"} for t in tickers]}
+        if self.fails:
+            raise ConnectionError("page lost")
+
+
+class CountingLedger(Ledger):
+    def __init__(self, path=":memory:"):
+        super().__init__(path)
+        self.rows_sent = {}
+
+    def insert_many(self, table, rows, replace=False):
+        self.rows_sent[table] = self.rows_sent.get(table, 0) + len(rows)
+        super().insert_many(table, rows, replace)
+
+
+def test_first_sightings_survive_markets_that_vanish_return_and_repeat_and_pulls_that_fail(monkeypatch):
+    rng, clock, first_events, first_markets = random.Random(7), [1000], {}, {}
+    monkeypatch.setattr(catalog, "now", lambda: clock[0])
+    ledger = Ledger(":memory:")
+    for _ in range(60):
+        clock[0] += 300
+        listing = [(f"S-E{e}", [f"S-E{e}-{m}" for m in range(6) if rng.random() < 0.6]) for e in rng.sample(range(30), 20)]
+        first_event, first_tickers = listing[0]
+        listing.append((first_event, [*first_tickers, "S-LATE"]))
+        if rng.random() < 0.2:
+            with pytest.raises(ConnectionError):
+                catalog.pull_open_quotes(Listing(listing, fails_after_last_page=True), ledger, SERIES)
+        else:
+            catalog.pull_open_quotes(Listing(listing), ledger, SERIES)
+            for event, tickers in listing:
+                for t in tickers:
+                    first_events.setdefault(event, (event, f"{event} with {len(tickers)}", clock[0]))
+                    first_markets.setdefault(t, (t, event, f"{t} among {len(tickers)}", clock[0], clock[0]))
+        assert [tuple(r) for r in ledger.query("SELECT event_ticker, title, first_seen_ts FROM events ORDER BY rowid")] == list(first_events.values())
+        assert [tuple(r) for r in ledger.query("SELECT ticker, event_ticker, title, first_seen_ts, updated_ts FROM markets ORDER BY rowid")] == list(first_markets.values())
+    assert len(first_markets) > 150
+
+
+def test_a_pull_that_fails_part_way_neither_loses_nor_forgets_markets():
+    ledger, one_full_batch = CountingLedger(), [f"S-E2-{i}" for i in range(2000)]
+    catalog.pull_open_quotes(Listing([("S-E1", ["S-E1-A"])]), ledger, SERIES)
+    listing = [("S-E1", ["S-E1-A"]), ("S-E2", one_full_batch), ("S-E3", ["S-E3-UNWRITTEN"])]
+    with pytest.raises(ConnectionError):
+        catalog.pull_open_quotes(Listing(listing, fails_after_last_page=True), ledger, SERIES)
+    assert ledger.one("SELECT COUNT(*) AS n FROM markets")["n"] == 2001
+    ledger.execute("UPDATE markets SET first_seen_ts=1")
+    ledger.rows_sent.clear()
+    catalog.pull_open_quotes(Listing(listing), ledger, SERIES)
+    assert [r["ticker"] for r in ledger.query("SELECT ticker FROM markets WHERE first_seen_ts != 1")] == ["S-E3-UNWRITTEN"]
+    assert ledger.one("SELECT COUNT(*) AS n FROM markets")["n"] == 2002
+    assert ledger.rows_sent["markets"] == 2001
+
+
+def test_only_markets_missing_from_the_last_pull_are_sent_to_the_ledger():
+    ledger, tickers = CountingLedger(), [f"S-E1-{i}" for i in range(50)]
+    catalog.pull_open_quotes(Listing([("S-E1", tickers)]), ledger, SERIES)
+    ledger.rows_sent.clear()
+    catalog.pull_open_quotes(Listing([("S-E1", tickers), ("S-E2", ["S-E2-A"]), ("S-NO-OPEN-MARKET", [])]), ledger, SERIES)
+    assert ledger.rows_sent == {"events": 1, "markets": 1}
+
+
+def test_memory_held_between_pulls_does_not_grow_with_the_ledger():
+    def bytes_held_after_a_restart(old_markets):
+        ledger = Ledger(":memory:")
+        ledger.insert_many("markets", [{"ticker": f"OLD-E{i}-A", "event_ticker": f"OLD-E{i}"} for i in range(old_markets)])
+        ledger.insert_many("events", [{"event_ticker": f"OLD-E{i}"} for i in range(old_markets)])
+        exchange = Listing([("S-E1", ["S-E1-A", "S-E1-B"])])
+        catalog.pull_open_quotes(exchange, ledger, SERIES)
+        gc.collect()
+        tracemalloc.start()
+        try:
+            del ledger._last_complete_pull
+            catalog.pull_open_quotes(exchange, ledger, SERIES)
+            gc.collect()
+            return tracemalloc.get_traced_memory()[0]
+        finally:
+            tracemalloc.stop()
+
+    assert bytes_held_after_a_restart(old_markets=20_000) < bytes_held_after_a_restart(old_markets=0) + 100_000
 
 
 def test_rules_are_fetched_for_the_markets_being_forecast():
