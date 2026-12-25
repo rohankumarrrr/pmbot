@@ -98,8 +98,8 @@ def demo_with_fee_checks(tmp_path, events):
     path = tmp_path / "sbe_demo.sqlite"
     con = sqlite3.connect(path)
     con.executescript(DEMO_SCHEMA)
-    for i in range(25):
-        con.execute("INSERT INTO sbe_demo_reconcile VALUES (?,?,?,?,?,?,?,?,?)", (time.time() - i * 9000, 1, 1, 0, 0, 0, 250.0, 0.0, "og-1"))
+    for i in range(61):
+        con.execute("INSERT INTO sbe_demo_reconcile VALUES (?,?,?,?,?,?,?,?,?)", (time.time() - i * HOUR, 1, 1, 0, 0, 0, 250.0, 0.0, "og-1"))
     for i in range(12):
         con.execute("INSERT INTO sbe_demo_fills VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (f"f-{i}", "sbe-lip-1", "ex-2", "lip", "MKT-B", "no", 0.60, 2.0, 0.0, time.time(), "ws"))
@@ -129,7 +129,9 @@ PAGE = """
 class Node {
   constructor(tag) { this.tag = tag; this.kids = []; this.own = ""; this.style = {}; this.dataset = {}; this.attributes = {};
     this.classList = { add() {}, remove() {}, toggle() {}, contains: () => false }; }
-  append(...kids) { this.kids.push(...kids.map((k) => (k instanceof Node ? k : Object.assign(new Node("#text"), { own: String(k) })))); }
+  static of(kid) { return kid instanceof Node ? kid : Object.assign(new Node("#text"), { own: String(kid) }); }
+  append(...kids) { this.kids.push(...kids.map(Node.of)); }
+  prepend(...kids) { this.kids.unshift(...kids.map(Node.of)); }
   replaceChildren(...kids) { this.kids = []; this.append(...kids); }
   set textContent(text) { this.kids = []; this.own = text == null ? "" : String(text); }
   get textContent() { return this.own + this.kids.map((k) => k.textContent).join(" "); }
@@ -155,6 +157,20 @@ global.document = {
 """
 
 
+def page_after_rendering(view, snapshot, wanted):
+    source = "\n".join([
+        PAGE,
+        (JS_DIR / "core.js").read_text(encoding="utf-8"),
+        "let render; PM.registerView = (_name, view) => { render = view.render; };",
+        (JS_DIR / "views" / f"{view}.js").read_text(encoding="utf-8"),
+        f"PM.state.snapshot = {json.dumps(snapshot)};",
+        f"render(); console.log(JSON.stringify({wanted}));",
+    ])
+    run = subprocess.run(["node", "-"], input=source, capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, run.stderr[-2000:]
+    return json.loads(run.stdout)
+
+
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
 @pytest.mark.parametrize("events, fact, badge_text, bad", [
     ([PASSED], "Passing: no order would pay a fee", "Fee check", False),
@@ -165,20 +181,90 @@ def test_the_bots_tab_shows_a_failed_fee_check_as_failed(tmp_path, events, fact,
     demo = demo_with_fee_checks(tmp_path, events)
     kind, detail = events[-1]
     risk = {"ts": 1, "kind": kind, "detail": detail if isinstance(detail, str) else json.dumps(detail, separators=(",", ":"))}
-    scenario = f"""
-    let render;
-    PM.registerView = (_name, view) => {{ render = view.render; }};
-    {(JS_DIR / "views" / "fleet.js").read_text(encoding="utf-8")}
-    PM.state.snapshot = {{ fleet: {{ sbe_live: {{ available: true, status: "running", risk_events: [{json.dumps(risk)}] }} }}, sbe_demo: {json.dumps(demo)} }};
-    PM.state.fleetBot = "sbe_live";
-    render();
-    const badges = document.getElementById("fleet-real-risk-table").find((n) => String(n.className).includes("badge"));
-    console.log(JSON.stringify([document.getElementById("fleet-sbe-demo").textContent, badges.map((b) => [b.textContent, b.className])]));
-    """
-    source = "\n".join([PAGE, (JS_DIR / "core.js").read_text(encoding="utf-8"), scenario])
-    run = subprocess.run(["node", "-"], input=source, capture_output=True, text=True, timeout=30)
-    assert run.returncode == 0, run.stderr[-2000:]
-    panel, badges = json.loads(run.stdout)
+    snapshot = {"fleet": {"sbe_live": {"available": True, "status": "running", "risk_events": [risk]}}, "sbe_demo": demo}
+    panel, badges = page_after_rendering("fleet", snapshot, """[
+        document.getElementById("fleet-sbe-demo").textContent,
+        document.getElementById("fleet-real-risk-table").find((n) => String(n.className).includes("badge")).map((b) => [b.textContent, b.className]),
+    ]""")
     assert fact in panel
     assert [b[0] for b in badges] == [badge_text]
     assert ("badge-bad" in badges[0][1]) is bad
+
+
+HOUR = 3600.0
+
+
+def demo_with_record_checks(tmp_path, checks):
+    path = tmp_path / "sbe_demo.sqlite"
+    con = sqlite3.connect(path)
+    con.executescript(DEMO_SCHEMA)
+    now = time.time()
+    for hours_ago, orphans, stale in checks:
+        con.execute("INSERT INTO sbe_demo_reconcile VALUES (?,?,?,?,?,?,?,?,?)",
+                    (now - hours_ago * HOUR, 1, 1, orphans, stale, orphans + stale, 250.0, 0.0, "og-1"))
+    for i in range(12):
+        con.execute("INSERT INTO sbe_demo_fills VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    (f"f-{i}", "sbe-lip-1", "ex-2", "lip", "MKT-B", "no", 0.60, 2.0, 0.0, now, "ws"))
+    con.execute("INSERT INTO sbe_demo_events (ts, kind, detail) VALUES (?,?,?)", (now, PASSED[0], json.dumps(PASSED[1])))
+    con.commit()
+    con.close()
+    return collectors.collect_sbe_demo(tmp_path, path)
+
+
+def hourly(first, last=0, orphans=0, stale=0):
+    return [(h, orphans, stale) for h in range(first, last - 1, -1)]
+
+
+LAST_20_MINUTES = [(minute / 60, 0, 0) for minute in range(20, -1, -1)]
+
+
+@pytest.mark.parametrize("checks, checked_hours, clean_hours, met", [
+    (hourly(60), 60, 60, True),
+    ([*hourly(90, 61), (60, 1, 2), *hourly(59)], 90, 60, True),
+    ([*hourly(90, 48), (47, 1, 0), *hourly(46)], 90, 47, False),
+    ([*hourly(90, 48), (47, 0, 1), *hourly(46)], 90, 47, False),
+    ([(h, h % 5 == 1, 0) for h in range(60, -1, -1)], 60, 1, False),
+    ([*hourly(90, 1), (0, 1, 0)], 90, 0, False),
+    ([(60, 0, 0), (30, 0, 0), (0, 0, 0)], 0, 0, False),
+    ([], 0, 0, False),
+])
+def test_the_demo_gate_needs_48_hours_of_checks_without_a_mismatch(tmp_path, checks, checked_hours, clean_hours, met):
+    demo = demo_with_record_checks(tmp_path, checks)
+    card = gate(collectors.collect_gates_and_research(tmp_path, {}, {}, sbe_demo=demo), "sbe_demo_exec")
+    assert card["criteria"][2]["met"] is (checked_hours >= 48)
+    assert card["criteria"][3]["met"] is met
+    assert card["status"] == ("PASS" if met else "RUNNING")
+    assert card["summary"].startswith(f"{checked_hours:.1f}h / 48h")
+    assert f", none for {clean_hours:.1f}h)" in card["summary"]
+
+
+@pytest.mark.parametrize("checks, checked_hours", [
+    pytest.param([*hourly(60, 48), *LAST_20_MINUTES], 20 / 60, id="off for most of the 48 hours"),
+    pytest.param(hourly(140, 72), 0, id="stopped three days ago"),
+    pytest.param(hourly(60, 2), 0, id="stopped two hours ago"),
+    pytest.param([*hourly(90, 31), *hourly(29)], 29, id="one check missed"),
+    pytest.param([*hourly(60, 58), (-0.01, 1, 0)], 0, id="a check lands while the page is reading"),
+])
+def test_time_without_a_check_counts_towards_neither_48_hours(tmp_path, checks, checked_hours):
+    demo = demo_with_record_checks(tmp_path, checks)
+    card = gate(collectors.collect_gates_and_research(tmp_path, {}, {}, sbe_demo=demo), "sbe_demo_exec")
+    assert [c["met"] for c in card["criteria"]] == [True, True, False, False]
+    assert card["status"] == "RUNNING"
+    assert card["progress_pct"] == pytest.approx(100 * checked_hours / 48, abs=0.1)
+    assert card["summary"].startswith(f"{checked_hours:.1f}h / 48h")
+    assert f", none for {checked_hours:.1f}h)" in card["summary"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs node")
+@pytest.mark.parametrize("checks, sentence", [
+    (hourly(60), "Records were checked against the exchange 61 times; no mismatch in the last 60.0 hours."),
+    ([*hourly(60, 1), (0, 1, 1)], "Records were checked against the exchange 61 times; the latest check found 2 mismatches."),
+    ([(0, 0, 0)], "Records were checked against the exchange 1 time; no mismatch in the last 0.0 hours."),
+    ([], "Its records haven't been checked against the exchange yet."),
+])
+def test_the_demo_gate_card_describes_its_record_checks_truthfully(tmp_path, checks, sentence):
+    demo = demo_with_record_checks(tmp_path, checks)
+    snapshot = collectors.collect_gates_and_research(tmp_path, {}, {}, sbe_demo=demo)
+    page = page_after_rendering("labs", snapshot, 'document.getElementById("labs-gates-grid").textContent')
+    assert sentence in page
+    assert "every check for the last 48 hours or more" in page

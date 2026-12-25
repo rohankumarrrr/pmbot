@@ -122,7 +122,7 @@
     "AsyncKalshiExecutor V2, order_groups & maker-fee guard active": "New order system running, with its group cancel and fee guard",
     "Engine 1 + 3 + logit unwind live on Kalshi Demo (≥10 fills)": "Liquidity and crypto strategies trading on the demo exchange, with 10 or more fills",
     "≥48h continuous SBE Demo execution soak": "Ran 48 hours straight on the demo exchange",
-    "REST-vs-WS parity 0-drift across ≥20 checks": "Our records matched the exchange's in 20 or more checks, with no mismatches",
+    "REST-vs-WS parity 0-drift in every check of the last ≥48h (≥20 checks)": "Our records matched the exchange's in every check for the last 48 hours or more (at least 20 checks)",
     "Kalshi credits ≥50% of bot estimate (measured: 100%)": "Kalshi paid at least half of what the bot estimated (it paid 100%)",
     "Credited rewards withdrawable as real USD cash": "Rewards arrived as real cash that can be withdrawn",
     "Credited rewards exceed legacy REST fill losses": "Rewards paid beat what filled orders lost",
@@ -167,10 +167,16 @@
       return `Liquidity rewards came out ${fmtUsd(Math.abs(net))} ${net >= 0 ? "ahead of" : "behind"} what filled orders lost (estimate). Crypto bets returned ${m[4]}% with the strict queue model. ${range}`;
     },
     sbe_demo_exec: (s) => {
-      const m = /^([\d.]+)h \/ (\d+)h Demo soak · (\d+) Demo fills · RTT ([\d.-]+)ms place \/ ([\d.-]+)ms cancel · (\d+) reconcile checks \(latest drift (\d+)\)$/.exec(s);
+      const m = /^([\d.]+)h \/ (\d+)h Demo soak · (\d+) Demo fills · RTT ([\d.-]+)ms place \/ ([\d.-]+)ms cancel · (\d+) reconcile checks \(latest drift (\d+), none for ([\d.]+)h\)$/.exec(s);
       if (!m) return null;
       const ms = (v) => (v === "-" ? "an unknown time" : `${fmtNum(Math.round(Number(v)))} ms`);
-      return `${fmtNum(m[3])} of its orders filled on the demo exchange. Placing an order took ${ms(m[4])} on average and cancelling ${ms(m[5])}. Records were checked against the exchange ${fmtNum(m[6])} times; the latest check found ${fmtNum(m[7])} ${m[7] === "1" ? "mismatch" : "mismatches"}.`;
+      const checks = Number(m[6]);
+      const records = !checks
+        ? "Its records haven't been checked against the exchange yet."
+        : `Records were checked against the exchange ${fmtNum(checks)} ${checks === 1 ? "time" : "times"}; ${
+            Number(m[7]) ? `the latest check found ${fmtNum(m[7])} ${m[7] === "1" ? "mismatch" : "mismatches"}` : `no mismatch in the last ${m[8]} hours`
+          }.`;
+      return `${fmtNum(m[3])} of its orders filled on the demo exchange. Placing an order took ${ms(m[4])} on average and cancelling ${ms(m[5])}. ${records}`;
     },
     lp_live_test: (s) => {
       const m = /\$([\d.]+) VERIFIED vs \$([\d.]+) est\., (\d+)\/(\d+) ≥\$1 programs/.exec(s);
