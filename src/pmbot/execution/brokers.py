@@ -227,7 +227,7 @@ class KalshiBroker(_Base):
             return None
         # Write the order row first: if we crash mid-request, sync() finds it by client ID.
         expires = self._record(coid, decision_id, ticker, side, price, contracts, ttl_s, "submitting")
-        if self.ledger.get_state(f"halted:{self.mode}"):
+        if self._halted():
             self._set_status(coid, "rejected")
             self.ledger.risk_event("order_rejected", f"{ticker} {side}@{price}: halted while it was being sent")
             return None
@@ -283,17 +283,29 @@ class KalshiBroker(_Base):
         return renewed
 
     def cancel_all(self, reason: str) -> None:
-        self.client.cancel_all(self.subaccount)
-        self.record_cancel_all(reason)
+        try:
+            self.client.cancel_all(self.subaccount)
+            self.record_cancel_all(reason)
+        finally:
+            self._trigger_order_group_while_halted()
+
+    def _halted(self) -> bool:
+        return bool(self.ledger.get_state(f"halted:{self.mode}"))
+
+    def _trigger_order_group_while_halted(self) -> None:
         gid = self.ledger.get_state(f"order_group:{self.mode}")
-        if gid:
-            # Second line of defence. Orders are already cancelled; if this fails, say so loudly
-            # rather than leave the ledger thinking they still rest.
+        while gid and self._halted():
             try:
                 self.client.trigger_order_group(gid)
             except KalshiError as e:
                 self.ledger.risk_event("order_group_trigger_failed", str(e)[:400])
                 raise
+            finally:
+                resumed_meanwhile = not self._halted()
+                if resumed_meanwhile:
+                    self.client.reset_order_group(gid)
+            if not resumed_meanwhile:
+                return
 
     def record_cancel_all(self, reason: str) -> None:
         self.ledger.set_state(f"last_cancel_all:{self.mode}", now())
