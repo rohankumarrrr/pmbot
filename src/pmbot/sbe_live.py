@@ -50,6 +50,7 @@ from .kalshi.ws import KalshiSBEStream
 from .sbe_demo import (
     DemoGateConfig,
     SBEDemoGateRunner,
+    _DaemonThreadExecutor,
 )
 
 DEFAULT_LIVE_DB = "data/sbe_live.sqlite"
@@ -609,6 +610,7 @@ class SBELiveRunner:
         inner._halt_shutdown_done = True
         stop_event = asyncio.Event()
         loop = asyncio.get_running_loop()
+        loop.set_default_executor(_DaemonThreadExecutor())
         installed_sigs: list[signal.Signals] = []
 
         def _request_stop() -> None:
@@ -627,13 +629,21 @@ class SBELiveRunner:
                 stop_event.set()
 
         timer_task = asyncio.create_task(_timer()) if self.cfg.duration_s is not None else None
+
+        async def _check() -> None:
+            try:
+                await inner._reconcile_once()
+            except Exception as exc:
+                inner.store.log_event("reconcile_error", repr(exc))
+                inner.store.commit()
+
+        check = asyncio.create_task(_check())
+        stop_asked = asyncio.create_task(stop_event.wait())
         try:
-            while not stop_event.is_set():
-                try:
-                    await inner._reconcile_once()
-                except Exception as exc:
-                    inner.store.log_event("reconcile_error", repr(exc))
-                    inner.store.commit()
+            while True:
+                await asyncio.wait([check, stop_asked], return_when=asyncio.FIRST_COMPLETED)
+                if stop_event.is_set():
+                    break
                 still_halted = self.risk.halted_reason
                 hb = {
                     "env": self.cfg.env,
@@ -647,6 +657,11 @@ class SBELiveRunner:
                 print(json.dumps({"sbe_live_halted_heartbeat": hb}), flush=True)
                 with contextlib.suppress(asyncio.TimeoutError):
                     await asyncio.wait_for(stop_event.wait(), timeout=inner.cfg.reconcile_s)
+                if stop_event.is_set():
+                    break
+                check = asyncio.create_task(_check())
+            inner._track_orders_the_last_run_left()
+            await inner._cancel_then_end_tasks([check])
             final_reason = self.risk.halted_reason or halted_reason
             final_peak = self.risk.peak_equity_usd
             return {
@@ -656,10 +671,10 @@ class SBELiveRunner:
                 "started": False,
             }
         finally:
-            if timer_task is not None and not timer_task.done():
-                timer_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await timer_task
+            started = [task for task in (check, stop_asked, timer_task) if task is not None]
+            for task in started:
+                task.cancel()
+            await asyncio.gather(*started, return_exceptions=True)
             for sig in installed_sigs:
                 with contextlib.suppress(Exception):
                     loop.remove_signal_handler(sig)
@@ -674,7 +689,6 @@ class SBELiveRunner:
         self.risk.record_start(halted=bool(halted))
         if halted:
             return await self._run_halted_monitor(halted)
-        await self.init_shard_order_groups()
         inner = self.build_execution_runner()
         try:
             hb = await inner.run()
