@@ -63,6 +63,7 @@
     resting: { text: "Waiting", kind: "neutral" },
     filled: { text: "Filled", kind: "good" },
     delta_cancelled: { text: "Pulled by filter", kind: "neutral" },
+    expired: { text: "Market closed", kind: "neutral" },
   });
 
   const pctRange = (low, high) => (low != null && high != null ? `${fmtPct(low, true)} to ${fmtPct(high, true)}` : "not enough data yet");
@@ -300,6 +301,7 @@
     const order = [
       ["filled", "Filled"],
       ["delta_cancelled", "Pulled by filter"],
+      ["expired", "Market closed first"],
       ["resting", "Still waiting"],
     ];
     const known = new Set(order.map(([k]) => k));
