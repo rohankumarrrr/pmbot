@@ -358,8 +358,10 @@ class Runner:
 
     def has_exposure(self, ticker: str) -> bool:
         return bool(self.ledger.one(
-            "SELECT 1 FROM orders WHERE mode=? AND ticker=? AND status IN ('resting','partial','filled','submitting','partial_cancelled')",
-            [self.mode, ticker]))
+            "SELECT 1 FROM orders WHERE mode=? AND ticker=? AND status IN ('resting','partial','filled','submitting','partial_cancelled') "
+            "UNION ALL SELECT 1 FROM fills f JOIN orders o ON o.client_order_id = f.client_order_id "
+            "LEFT JOIN markets m ON m.ticker = f.ticker WHERE o.mode=? AND f.ticker=? AND m.result IS NULL LIMIT 1",
+            [self.mode, ticker, self.mode, ticker]))
 
     # --- order upkeep ------------------------------------------------------
 

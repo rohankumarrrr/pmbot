@@ -71,6 +71,22 @@ def test_one_position_per_market(runner):
     assert "already_positioned" in last_decision(runner)["reasons"]
 
 
+@pytest.mark.parametrize("status", ["expired", "cancelled"])
+def test_a_partly_filled_order_still_counts_as_a_position_once_it_ends(runner, status):
+    q = quote(yes_bid=0.39, yes_ask=0.41)
+    runner.decide("run", "forecast", q, 0.555, 0.02, True, False)
+    order = runner.ledger.one("SELECT client_order_id FROM orders")["client_order_id"]
+    runner.ledger.execute("UPDATE orders SET status=?", [status])
+    assert not runner.has_exposure("T-1")
+    runner.ledger.insert("fills", {"id": "f", "client_order_id": order, "ticker": "T-1", "side": "yes", "price": 0.40,
+                                   "contracts": 4, "fee": 0.0, "ts": 1, "simulated": True})
+    assert runner.has_exposure("T-1")
+    assert runner.decide("run2", "requote", q, 0.555, 0.02, True, False) == 0
+    assert "already_positioned" in last_decision(runner)["reasons"]
+    runner.ledger.execute("UPDATE markets SET result='yes' WHERE ticker='T-1'")
+    assert not runner.has_exposure("T-1")
+
+
 def test_every_forecast_is_recorded_even_without_a_trade(runner):
     q = quote(yes_bid=0.39, yes_ask=0.41)
     runner.decide("run", "forecast", q, 0.40, 0.01, False, True)

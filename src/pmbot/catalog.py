@@ -7,8 +7,13 @@ import hashlib
 import sys
 from dataclasses import dataclass, field
 
-from .kalshi.client import KalshiClient, count, dollars
+import httpx
+
+from .kalshi.client import KalshiClient, KalshiError, count, dollars
 from .ledger.db import Ledger, now
+
+SERIES_REFRESH_S = 86400
+SERIES_RETRY_S = 3600
 
 
 def ts(value: str | None) -> int | None:
@@ -109,6 +114,22 @@ def load_series(ledger: Ledger) -> dict[str, dict]:
     return {r["ticker"]: dict(r) for r in ledger.query("SELECT * FROM series")}
 
 
+def current_series(client: KalshiClient, ledger: Ledger) -> dict[str, dict]:
+    known = load_series(ledger)
+    downloaded = max((s["updated_ts"] or 0 for s in known.values()), default=0)
+    tried = ledger.get_state("series_refresh_tried") or 0
+    if known and (now() - downloaded < SERIES_REFRESH_S or now() - tried < SERIES_RETRY_S):
+        return known
+    ledger.set_state("series_refresh_tried", now())
+    try:
+        return {**known, **sync_series(client, ledger)}
+    except (KalshiError, httpx.HTTPError) as e:
+        if not known:
+            raise
+        ledger.risk_event("series_refresh_failed", repr(e)[:300])
+        return known
+
+
 def pull_open_quotes(client: KalshiClient, ledger: Ledger, series: dict[str, dict] | None = None) -> list[Quote]:
     """Every open market in a non-parlay event, with the event and market rows upserted.
 
@@ -117,7 +138,7 @@ def pull_open_quotes(client: KalshiClient, ledger: Ledger, series: dict[str, dic
     quotes, and values that repeat across markets are shared. That took a cycle's peak memory from
     about 980 MB to about 500 MB, which is what lets the bot run on a 1 GB server.
     """
-    series = series or load_series(ledger) or sync_series(client, ledger)
+    series = series or current_series(client, ledger)
     stamp = now()
     quotes: list[Quote] = []
     event_rows, market_rows = [], []
