@@ -906,6 +906,8 @@ class SBEDemoGateRunner:
         self._seen_fill_ids: set[str] = self.store.existing_fill_ids()
         loaded_pos, loaded_cost = self.store.load_inventory_from_fills()
         self.net_positions: dict[str, float] = collections.defaultdict(float, loaded_pos)
+        self._last_fill_recorded_at: dict[str, float] = {}
+        self._positions_read_from = math.inf
         self.open_inventory_cost: dict[str, float] = dict(loaded_cost)
         self._base_accrued_by_ticker: dict[str, float] = self.store.load_accrued_by_ticker()
         self._last_accrued_by_ticker: dict[str, float] = dict(self._base_accrued_by_ticker)
@@ -1004,7 +1006,11 @@ class SBEDemoGateRunner:
         }
         return self.rfq_game_exposure.release_settled_markets(settled_tickers)
 
+    def _positions_may_miss_a_fill(self, ticker: str, read_from: float) -> bool:
+        return self._last_fill_recorded_at.get(ticker, -math.inf) >= read_from - MAY_STILL_BOOK_S
+
     def _record_fill_inventory(self, ticker: str, side: str, price: float, contracts: float) -> None:
+        self._last_fill_recorded_at[ticker] = time.monotonic()
         prev = self.net_positions[ticker]
         delta = contracts if side == "yes" else -contracts
         nxt = prev + delta
@@ -1906,6 +1912,8 @@ class SBEDemoGateRunner:
         if ex_positions is None:
             return
         for t in list(self.net_positions.keys()):
+            if self._positions_may_miss_a_fill(t, self._positions_read_from):
+                continue
             if abs(self.net_positions[t]) >= 0.5 and abs(ex_positions.get(t, 0.0)) < 0.5:
                 self.net_positions[t] = 0.0
                 self.open_inventory_cost.pop(t, None)
@@ -1997,6 +2005,7 @@ class SBEDemoGateRunner:
     async def _reconcile_once(self) -> None:
         min_ts = max(0, int(self._last_fill_sync_ts) - 120) if self._last_fill_sync_ts > 0 else 0
         pre_reconcile_cids = set(self.live_orders.keys())
+        self._positions_read_from = time.monotonic()
         ex_cids, by_cid, bals, raw_fills, ex_positions = await asyncio.to_thread(self._reconcile_sync, min_ts)
         self._shard_balances = bals
         now_ts = time.time()
