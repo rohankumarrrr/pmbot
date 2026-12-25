@@ -227,6 +227,7 @@ def test_demo_gate_runner_order_group_fill_delta_cancel_and_safe_shutdown(tmp_pa
         ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
         cfg = DemoGateConfig(db_path=str(tmp_path / "demo_gate.sqlite"))
         runner = SBEDemoGateRunner(cfg, sync_client=sc, executor=ex)
+        runner._shard_balances = {0: 500.0, 2: 500.0}
         try:
             await runner._init_order_group()
             assert runner.order_group_id == "og-demo-1"
@@ -426,6 +427,7 @@ def test_demo_gate_rest_fill_backfill_and_inventory_bankroll_cap(tmp_path):
         ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
         cfg = DemoGateConfig(db_path=str(db_path), bankroll_usd=40.0, min_free_cash_usd=25.0)
         runner = SBEDemoGateRunner(cfg, sync_client=sc, executor=ex)
+        runner._shard_balances = {0: 100.0}
         try:
             lo = await runner._place_live_order(engine="lip", ticker="MKT-HOLD", side="no", price=0.80, contracts=50)
             assert lo is not None

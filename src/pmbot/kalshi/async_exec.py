@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from .client import API_PREFIX, DEMO, DEMO_READ, PROD, PROD_READ, RETRY_STATUS, KalshiError, resolve_read_base_url
+from .client import API_PREFIX, DEMO, DEMO_READ, PROD, PROD_READ, RETRY_STATUS, KalshiError, count, resolve_read_base_url
 from .fees import MAKER_SHARE, fee_rate
 
 ADVANCED_WRITE_REFILL_PER_SEC = 300.0
@@ -186,6 +186,14 @@ def refused_cancels(responses: Sequence[dict[str, Any]]) -> dict[str, str]:
     isn't a refusal.
     """
     return {order_id: code for order_id, code in _cancel_errors(responses) if code != "not_found"}
+
+
+def contracts_left_when_cancelled(responses: Sequence[dict[str, Any]]) -> dict[str, float]:
+    entries = [entry for response in responses for entry in response.get("orders") or [] if isinstance(entry, dict)]
+    return {
+        str(entry[key]): count(entry.get("reduced_by"))
+        for entry in entries for key in ("order_id", "client_order_id") if entry.get(key)
+    }
 
 
 class WriteTokenBucket:
@@ -767,5 +775,6 @@ __all__ = [
     "PROD_READ",
     "WriteTokenBucket",
     "is_zero_maker_fee",
+    "contracts_left_when_cancelled",
     "refused_cancels",
 ]

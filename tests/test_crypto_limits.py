@@ -14,17 +14,19 @@ from test_graceful_stop import FakeExchange, _demo_runner
 INDEX = "BRTI"
 STRIKES = [f"KXBTCD-{i}" for i in range(20)]
 A_QUOTE = 25.0
+OTHER_SHARD_CASH = 1000.0
 
 
 class Crypto:
     def __init__(self, tmp_path, monkeypatch, strikes=STRIKES, *, cash=1000.0, bankroll=1000.0, reserve=20.0):
         self.cash, self.positions, self.value, self.fails = cash, {}, 0.0, False
+        self.exchange = FakeExchange()
         self.runner = runner = _demo_runner(
-            tmp_path, FakeExchange(), crypto_refresh_s=0.0, crypto_max_quotes=100, max_quote_usd=A_QUOTE, contracts_per_side=50)
+            tmp_path, self.exchange, crypto_refresh_s=0.0, crypto_max_quotes=100, max_quote_usd=A_QUOTE, contracts_per_side=50)
         runner.cfg.bankroll_usd, runner.cfg.min_free_cash_usd = bankroll, reserve
         runner.cf_buffers = {INDEX: SimpleNamespace(latest=lambda: None)}
         runner._fee_guard_ok = True
-        runner._shard_balances = {0: 0.0, 2: cash}
+        runner._shard_balances = {0: OTHER_SHARD_CASH, 2: cash}
         runner._reconcile_sync = self.read
         surfaces = [SimpleNamespace(index_id=INDEX, spot=100.0, realized_vol=1.0, ticker=t) for t in strikes]
         monkeypatch.setattr(sbe_demo, "filter_crypto_surface_with_replay_gates",
@@ -36,7 +38,7 @@ class Crypto:
             raise KalshiError(503, "unavailable", "/portfolio/orders")
         self.runner._exchange_portfolio_value_usd = self.value
         resting = {o.client_order_id for o in self.runner.live_orders.values()}
-        return resting, {}, {0: 0.0, 2: self.cash}, [], None if self.positions is None else dict(self.positions)
+        return resting, {}, {0: OTHER_SHARD_CASH, 2: self.cash}, [], None if self.positions is None else dict(self.positions)
 
     def holds(self, ticker, contracts, *, on_record=None):
         self.positions[ticker] = contracts
@@ -76,6 +78,7 @@ class Crypto:
     def seconds_later(self, seconds):
         for ticker in self.runner._last_fill_recorded_at:
             self.runner._last_fill_recorded_at[ticker] -= seconds
+        self.runner._holdings_unsure_from -= seconds
 
     async def passes(self, n, *, fills=False, apart=sbe_demo.MAY_STILL_BOOK_S + 1):
         placed = []

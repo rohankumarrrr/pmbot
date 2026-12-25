@@ -236,6 +236,7 @@ def cmd_sbe_live_preflight(args, cfg) -> None:
         key_dir=args.key_dir,
         subaccount=args.subaccount,
         bankroll_usd=args.bankroll,
+        enable_crypto=args.crypto and not args.no_crypto,
     )
 
     async def _run() -> dict:
@@ -371,6 +372,8 @@ def main() -> None:
     slp.add_argument("--key-dir", default="~/.config/pmbot/demo")
     slp.add_argument("--subaccount", type=int, default=None, help="explicit Kalshi subaccount number (e.g. 2)")
     slp.add_argument("--bankroll", type=float, default=500.0)
+    slp.add_argument("--crypto", action="store_true", help="check a run that is given --crypto")
+    slp.add_argument("--no-crypto", action="store_true", help="check a run with crypto off, even if --crypto is given")
     slp.set_defaults(fn=cmd_sbe_live_preflight)
     sls = sub.add_parser("sbe-live-status", help="summarize the SBE Live risk guard & equity database")
     sls.add_argument("--db", default="data/sbe_live.sqlite")

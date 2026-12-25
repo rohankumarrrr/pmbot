@@ -28,6 +28,12 @@ def started_with(monkeypatch, capsys):
         async def run(self):
             return {}
 
+        async def run_preflight(self):
+            return {}
+
+        async def aclose(self):
+            pass
+
     monkeypatch.setattr(sbe_live, "SBELiveRunner", Runner)
 
     def start(*args):
@@ -47,8 +53,9 @@ def test_the_services_command_still_runs_with_crypto_off(started_with):
 @pytest.mark.parametrize("flags, on", [
     ([], False), (["--no-crypto"], False), (["--crypto"], True), (["--crypto", "--no-crypto"], False), (["--no-crypto", "--crypto"], False),
 ])
-def test_live_crypto_is_on_only_when_asked_for(started_with, flags, on):
-    assert started_with("sbe-live", *flags).enable_crypto is on
+@pytest.mark.parametrize("command", ["sbe-live", "sbe-live-preflight"])
+def test_live_crypto_is_on_only_when_asked_for_and_preflight_agrees(started_with, command, flags, on):
+    assert started_with(command, *flags).enable_crypto is on
 
 
 @pytest.mark.parametrize("halted", [None, "drawdown: test"])

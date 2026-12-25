@@ -80,7 +80,8 @@ class FakeExchange:
                 response = self.cancel_override([item])
                 if response is not None:
                     return response
-            return httpx.Response(404 if self.cancel_entry(item).get("error") else 200, json={})
+            entry = self.cancel_entry(item)
+            return httpx.Response(404 if entry.get("error") else 200, json=entry)
         raise AssertionError(f"unexpected request {method} {path}")
 
     def cancel_entry(self, item: dict) -> dict:
@@ -88,7 +89,7 @@ class FakeExchange:
             if item.get("order_id") == order_id or item.get("client_order_id") == order["client_order_id"]:
                 if order.get("exchange_index", 0) == 0 or item.get("market_ticker") == order["ticker"]:
                     del self.resting[order_id]
-                    return {"order_id": order_id, "reduced_by": "2.00"}
+                    return {"order_id": order_id, "reduced_by": order.get("count", "2.00")}
         return {"order_id": item.get("order_id"), "error": {"code": "not_found"}}
 
     def sent_cancels(self) -> list[tuple[str, str]]:
@@ -144,6 +145,7 @@ def _with_offline_reads(runner: SBEDemoGateRunner, candidates: int = 0) -> SBEDe
         pass
 
     runner._run_fee_guard = no_fee_guard
+    runner._shard_balances = {0: 500.0}
     runner._refresh_balances_sync = lambda: {0: 500.0}
     runner._reconcile_sync = lambda _min_ts: (set(), {}, {0: 500.0}, [], {})
     runner._select_demo_lip_candidates_sync = lambda: [
