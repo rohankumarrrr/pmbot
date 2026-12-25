@@ -472,9 +472,10 @@
 
   const fmtMarginCents = (c) => {
     if (c == null || Number.isNaN(Number(c))) return "--";
-    const val = Number(c);
-    return `${Number(Math.abs(val).toFixed(1))}¢`;
+    return `${Number(Number(c).toFixed(1))}¢`;
   };
+
+  const fmtCentsFromFair = (c) => fmtMarginCents(c == null ? c : Math.abs(c));
 
   const renderOutcomes = (e2) => {
     const host = $("e2-outcomes");
@@ -498,8 +499,8 @@
     const lead = el("p", "e2-outcomes-lead");
     if (traded > 0) {
       const tieNote = ties ? ` (plus ${fmtNum(ties)} ${ties === 1 ? "tie" : "ties"})` : "";
-      const winMargin = fmtMarginCents(bucket.median_winner_margin_cents);
-      const ourMargin = fmtMarginCents(bucket.median_our_margin_cents);
+      const winMargin = fmtCentsFromFair(bucket.median_winner_margin_cents);
+      const ourMargin = fmtCentsFromFair(bucket.median_our_margin_cents);
       lead.textContent = `Of ${fmtNum(traded)} ${traded === 1 ? "request" : "requests"} Engine 2 would have quoted that someone traded, it would have won ${fmtNum(wins)}${tieNote}. The winning prices were typically ${winMargin} from fair; Engine 2 asks ${ourMargin}.`;
     } else {
       lead.textContent = `Checked ${fmtNum(checked)} recent ${checked === 1 ? "request" : "requests"} Engine 2 would have quoted; none of them traded yet.`;

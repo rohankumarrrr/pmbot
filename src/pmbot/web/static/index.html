@@ -478,7 +478,7 @@
                 <div class="panel-sub">One bar per 5 minutes: green when the price rose, pink when it fell.</div>
               </div>
               <div class="panel-actions">
-                <span class="e3-live" id="e3-live"><span class="dot dot-good dot-live"></span><span class="e3-live-label">Now</span><span class="e3-live-px" id="e3-live-px">--</span></span>
+                <span class="e3-live" id="e3-live"><span class="dot dot-good dot-live" id="e3-live-dot"></span><span class="e3-live-label" id="e3-live-label">Now</span><span class="e3-live-px" id="e3-live-px">--</span></span>
               </div>
             </div>
             <div class="chart-legend e3-ohlc" id="leg-e3-candle"></div>
@@ -848,11 +848,12 @@
           <div class="panel-head">
             <div>
               <h2>The bots' own log</h2>
-              <div class="panel-sub">The latest lines each practice bot wrote, newest at the bottom. Machine text, mostly useful when something breaks. Note and Error are guessed from words like "cancel" or "fail", so treat them as a rough guide: a cancelled order is routine.</div>
+              <div class="panel-sub">The latest lines each bot wrote, one bot after another, with each bot's newest at the bottom. Machine text, mostly useful when something breaks. Note and Error are guessed from words like "cancel" or "fail", so treat them as a rough guide: a cancelled order is routine.</div>
             </div>
             <div class="panel-actions">
               <div class="seg compact" id="labs-log-filter">
                 <button class="seg-btn active" data-src="all">All</button>
+                <button class="seg-btn" data-src="sbe_live">Real money</button>
                 <button class="seg-btn" data-src="sbe">Shadow engine</button>
                 <button class="seg-btn" data-src="twin">Twin</button>
                 <button class="seg-btn" data-src="paper">Paper</button>

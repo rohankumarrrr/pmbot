@@ -30,6 +30,7 @@
   };
 
   const LOG_SOURCE_WORDS = {
+    sbe_live: "Real",
     sbe: "Shadow",
     twin: "Twin",
     paper: "Paper",
@@ -49,7 +50,7 @@
 
   const runProgress = (g) => {
     const h = hoursRun(g);
-    if (!h) return { text: `Run time ${fmtPct(g.progress_pct)} of the 48 hours needed`, past: false };
+    if (!h) return { text: g.status === "READY_TO_BUILD" ? "Not started" : "Its records can't be read right now", past: false };
     return { text: `Ran ${fmtNum(h.ran)} of the ${fmtNum(h.need)} hours needed`, past: h.ran > h.need };
   };
 
@@ -189,16 +190,22 @@
       const m = /^(\d+)\/(\d+) execution drills passed; demo running ([\d.]+)h, status (\S+), 0-margin closing offers verified\.$/.exec(s);
       if (!m) return null;
       const records = m[4] === "CONSISTENT" ? "its records match the exchange" : "its records don't match the exchange right now";
-      return `Passed ${m[1]} of ${m[2]} order-handling drills. The demo bot has run ${fmtNum(m[3])} hours and ${records}. Offers to sell contracts it holds work without tying up extra money.`;
+      const demo =
+        m[4] === "unknown"
+          ? "The demo bot's records aren't available, so they can't be compared with the exchange's."
+          : `The demo bot has run ${fmtNum(m[3])} hours and ${records}.`;
+      return `Passed ${m[1]} of ${m[2]} order-handling drills. ${demo} Offers to sell contracts it holds work without tying up extra money.`;
     },
     gate0: (s) => {
       const m = /^(\d+) \/ (\d+) resolved events · Market Brier ([\d.]+|None) vs Blend ([\d.]+|None) · Price baseline (\d+) mkts \(([-\d.e]+|None)\)$/.exec(s);
       if (!m) return null;
       const market = num(m[3]);
       const blend = num(m[4]);
-      const verdict =
-        market == null || blend == null ? "" : blend < market ? " So far the blend is ahead." : " So far the market price is ahead.";
-      return `Forecast error, lower is better: market price ${m[3]}, AI blend ${m[4]}.${verdict} A price-only baseline over ${fmtNum(m[5])} markets differs from the market by ${m[6]}.`;
+      const scores =
+        market == null || blend == null
+          ? "No finished forecasts to score yet."
+          : `Forecast error, lower is better: market price ${m[3]}, AI blend ${m[4]}. ${blend < market ? "So far the blend is ahead." : "So far the market price is ahead."}`;
+      return m[6] === "None" ? scores : `${scores} A price-only baseline over ${fmtNum(m[5])} markets differs from the market by ${m[6]}.`;
     },
     gate2_3: (s, g) => {
       const m = /Max ([\d.]+)% drawdown halt; at most (\d+)x\/quarter scaling/.exec(s);
@@ -448,7 +455,9 @@
       host.append(el("div", "labs-log-empty", "No lines from this bot right now."));
       return;
     }
-    for (const l of logs.slice(-LOG_LINES)) {
+    const sources = [...new Set(logs.map((l) => l.source))];
+    const linesEach = Math.floor(LOG_LINES / sources.length);
+    for (const l of sources.flatMap((source) => logs.filter((line) => line.source === source).slice(-linesEach))) {
       const row = el("div", "log-line labs-log-line");
       row.append(
         el("span", "log-src", LOG_SOURCE_WORDS[l.source] || l.source),

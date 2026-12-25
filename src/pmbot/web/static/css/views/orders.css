@@ -220,6 +220,16 @@
   color: var(--secondary);
 }
 
+.ord-stat-val.up,
+.ord-stat-sub.up {
+  color: var(--good);
+}
+
+.ord-stat-val.dn,
+.ord-stat-sub.dn {
+  color: var(--error-text);
+}
+
 .ord-stat-sub.neutral {
   color: var(--secondary);
 }

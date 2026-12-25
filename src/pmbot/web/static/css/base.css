@@ -476,6 +476,10 @@ button {
   transition: none;
 }
 
+.tick-chip[data-old] .tick-px {
+  color: var(--dim);
+}
+
 .wire-stat {
   display: inline-flex;
   align-items: center;

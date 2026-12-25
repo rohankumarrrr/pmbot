@@ -24,6 +24,7 @@ from .. import config as pm_config, overrides
 from ..consistency import streak_key
 from ..kalshi.client import PROD, KalshiClient
 from ..lp import match_accruals_to_periods
+from ..portfolio import Position, position_value
 from ..sbe_live import LiveSBEConfig
 from .readonly_db import ReadOnlySQLite, open_readonly
 from .shadow_totals import AccrualTotals, RfqTotals, ShadowTotals, WeatherTotals
@@ -161,7 +162,7 @@ class MarketMetaCache:
                     self.open_items.pop(t, None)
                 else:
                     self.open_items[t] = info
-            if stale or fetched:
+            if stale:
                 self.last_refresh_ts = now
         merged: dict[str, dict[str, Any]] = {}
         for t in tickers:
@@ -468,7 +469,7 @@ def collect_log_tail(logs_dir: Path, max_lines_per_source: int = 35) -> list[dic
             elif "warn" in low or "cancel" in low:
                 level = "warn"
             entries.append({"source": source, "level": level, "text": sanitize_text(line)[:380]})
-    return entries[-120:]
+    return entries
 
 
 DOWNSAMPLED_HEARTBEATS_IN_ONE_ROW_SQL = """
@@ -715,6 +716,12 @@ def _mark_lp_fill_mtm(fill: dict[str, Any], meta: dict[str, Any] | None) -> tupl
     return round(mtm, 2), round(mark_side, 4), source
 
 
+def _shadow_run_started_ts(heartbeat: sqlite3.Row | None) -> float | None:
+    if heartbeat is None or heartbeat["events_per_sec"] <= 0.005:
+        return None
+    return heartbeat["ts"] - heartbeat["events_total"] / (heartbeat["events_per_sec"] - 0.005)
+
+
 def collect_sbe_engines(
     sbe_db: Path,
     tape_dir: Path,
@@ -749,12 +756,9 @@ def collect_sbe_engines(
         )
 
         rfq_summary_row, rfq_leg_rows, rfq_spread_rows, rfq_reject_rows, rfq_recent_rows = shadow_totals.read(db, RfqTotals)
-        hb_rfq_totals = db.one(
-            """SELECT MAX(rfqs_seen) AS session_seen,
-                      MAX(rfqs_independent) AS session_indep,
-                      MAX(rfqs_quoted) AS session_quoted
-               FROM sbe_heartbeats
-               WHERE ts >= (SELECT COALESCE(MAX(ts), 0) - 3600 FROM sbe_heartbeats)"""
+        newest_heartbeat = db.one(
+            """SELECT ts, events_total, events_per_sec, rfqs_seen, rfqs_independent, rfqs_quoted
+               FROM sbe_heartbeats ORDER BY ts DESC LIMIT 1"""
         )
         has_rfq_outcomes = (
             db.one("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sbe_rfq_outcomes'")
@@ -865,7 +869,9 @@ def collect_sbe_engines(
             }
         )
 
-    latest_session_ts = max((float(r["placed_ts"]) for r in lp_quote_rows), default=0.0)
+    run_started_ts = _shadow_run_started_ts(newest_heartbeat)
+    if run_started_ts is None:
+        run_started_ts = max((float(r["placed_ts"]) for r in lp_quote_rows), default=0.0) - 86400
     active_lp_quotes = [
         {
             "client_order_id": r["client_order_id"],
@@ -881,8 +887,9 @@ def collect_sbe_engines(
             "placed_ts": float(r["placed_ts"]),
         }
         for r in lp_quote_rows
-        if r["status"] == "resting" and (latest_session_ts - float(r["placed_ts"])) < 86400
-    ][:30]
+        if r["status"] == "resting" and float(r["placed_ts"]) > run_started_ts
+    ]
+    active_lp_buys = [q for q in active_lp_quotes if not q["closing"]]
     active_lp_tickers = {q["ticker"] for q in active_lp_quotes}
     lp_markets_board = [
         {
@@ -914,7 +921,11 @@ def collect_sbe_engines(
         "counterfactual_mtm_avoided_usd": round(lp_ghost_mtm, 2),
         "curve": _downsample(lp_curve, max_points=360),
         "markets": lp_markets_board,
-        "active_quotes": active_lp_quotes,
+        "active_quotes": active_lp_quotes[:30],
+        "active_buys_count": len(active_lp_buys),
+        "active_offers_count": len(active_lp_quotes) - len(active_lp_buys),
+        "active_buys_at_risk": round(sum(q["at_risk"] for q in active_lp_buys), 2),
+        "active_buys_contracts": sum(q["contracts"] for q in active_lp_buys),
         "fills": sorted(real_lp_fills + ghost_lp_fills, key=lambda x: -x["fill_ts"])[:40],
         "shield_cancels": [{"reason": r["reason"], "count": int(r["n"])} for r in lp_cancel_rows[:12]],
     }
@@ -928,9 +939,9 @@ def collect_sbe_engines(
         "dedup_quoted": rfq_quoted,
         "quoteable_pct": round(100.0 * rfq_quoted / max(1, rfq_eval), 1),
         "avg_legs": round(float(rfq_summary_row["avg_legs"] or 0.0), 2) if rfq_summary_row else 0.0,
-        "session_seen": int(hb_rfq_totals["session_seen"] or 0) if hb_rfq_totals else 0,
-        "session_independent": int(hb_rfq_totals["session_indep"] or 0) if hb_rfq_totals else 0,
-        "session_quoted": int(hb_rfq_totals["session_quoted"] or 0) if hb_rfq_totals else 0,
+        "session_seen": newest_heartbeat["rfqs_seen"] if newest_heartbeat else 0,
+        "session_independent": newest_heartbeat["rfqs_independent"] if newest_heartbeat else 0,
+        "session_quoted": newest_heartbeat["rfqs_quoted"] if newest_heartbeat else 0,
         "by_leg_count": [
             {"legs": int(r["leg_count"]), "evaluated": int(r["evaluated"]), "quoted": int(r["quoted"] or 0)}
             for r in rfq_leg_rows
@@ -1211,6 +1222,13 @@ POSITION_FILLS_SQL = (
 )
 
 
+def _bots_position(p: Mapping[str, Any]) -> Position:
+    return Position(
+        p["ticker"], p["event_ticker"], p["side"], p["contracts"], p["cost"],
+        p["result"] or None, p["status"] or None, p["settlement_value"],
+    )
+
+
 def _positions_from_fills(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     lots: dict[str, dict[str, Any]] = {}
     for r in rows:
@@ -1254,14 +1272,7 @@ def _positions_from_fills(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, A
             side, contracts, cost = "yes", rec["yes"][0], rec["yes"][1]
         else:
             side, contracts, cost = "no", rec["no"][0], rec["no"][1]
-        settled = rec["status"] == "finalized" and rec["result"] in ("yes", "no", "scalar")
-        payout = 0.0
-        if settled:
-            if rec["result"] == "scalar" and rec["settlement_value"] is not None:
-                sv = rec["settlement_value"]
-                payout = contracts * (sv if side == "yes" else 1.0 - sv)
-            elif rec["result"] == side:
-                payout = contracts
+        held = _bots_position({**rec, "side": side, "contracts": contracts, "cost": cost})
         out.append(
             {
                 "ticker": rec["ticker"],
@@ -1273,11 +1284,11 @@ def _positions_from_fills(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, A
                 "contracts": round(contracts, 2),
                 "cost": round(cost, 4),
                 "paired_gain": round(rec["paired_gain"], 4),
-                "settled": settled,
+                "settled": held.settled,
                 "status": rec["status"],
                 "result": rec["result"],
                 "settlement_value": rec["settlement_value"],
-                "payout": round(payout, 4),
+                "payout": round(held.payout, 4),
             }
         )
     return out
@@ -1288,22 +1299,8 @@ def _realized_profit(positions: Iterable[Mapping[str, Any]]) -> float:
 
 
 def _readonly_mark_value(db: ReadOnlySQLite, pos: dict[str, Any]) -> tuple[float, bool]:
-    if pos["result"] in ("yes", "no", "scalar"):
-        if pos["result"] == "scalar" and pos["settlement_value"] is not None:
-            sv = pos["settlement_value"]
-            return round(pos["contracts"] * (sv if pos["side"] == "yes" else 1.0 - sv), 2), True
-        return round(pos["contracts"] if pos["result"] == pos["side"] else 0.0, 2), True
-    snap = db.one(
-        "SELECT yes_bid, yes_ask FROM snapshots WHERE ticker = ? ORDER BY ts DESC LIMIT 1",
-        [pos["ticker"]],
-    )
-    if snap and snap["yes_bid"] is not None and snap["yes_ask"] is not None:
-        yb, ya = float(snap["yes_bid"]), float(snap["yes_ask"])
-        if 0.0 <= yb <= ya <= 1.0 and (ya - yb) <= 0.10:
-            mid = 0.5 * (yb + ya)
-            px = mid if pos["side"] == "yes" else (1.0 - mid)
-            return round(pos["contracts"] * px, 2), True
-    return round(pos["cost"], 2), False
+    value, priced = position_value(db, _bots_position(pos))
+    return round(value, 2), priced
 
 
 def _readonly_rewards_by_program(db: ReadOnlySQLite, mode: str) -> dict[str, Any]:
@@ -2270,13 +2267,18 @@ def collect_gates_and_research(
             ],
         }
     else:
+        demo_unreadable = bool(sbe_demo and sbe_demo.get("error"))
         demo_gate_card = {
             "id": "sbe_demo_exec",
             "name": "SBE Demo Execution Gate",
             "stage": "Next Milestone before $500 Live",
-            "status": "READY_TO_BUILD",
-            "progress_pct": 25.0,
-            "summary": "Wire Engines 1 + 3 (BTC/ETH) + 2 (RFQ) into AsyncKalshiExecutor on Demo to verify cancel latency, fills, and RFQ acceptance.",
+            "status": "CHECK" if demo_unreadable else "READY_TO_BUILD",
+            "progress_pct": 0.0,
+            "summary": (
+                "The demo test's records are there, but the dashboard couldn't read them."
+                if demo_unreadable
+                else "Wire Engines 1 + 3 (BTC/ETH) + 2 (RFQ) into AsyncKalshiExecutor on Demo to verify cancel latency, fills, and RFQ acceptance."
+            ),
             "criteria": [
                 {"label": "AsyncKalshiExecutor V2 & SBE shield unit-tested", "met": True},
                 {"label": "Engine 1 + 3 (BTC/ETH) live on Kalshi Demo", "met": False},

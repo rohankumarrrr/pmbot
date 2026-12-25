@@ -233,6 +233,7 @@ global.getComputedStyle = () => ({ getPropertyValue: () => "" });
 global.document = {
   documentElement: new Node("html"), body: new Node("body"),
   createElement: (tag) => new Node(tag), createElementNS: (_ns, tag) => new Node(tag),
+  createDocumentFragment: () => new Node("#fragment"),
   createTextNode: (text) => Object.assign(new Node("#text"), { own: text }),
   getElementById: (id) => byId.get(id) ?? byId.set(id, new Node("div")).get(id),
   addEventListener() {}, querySelector: () => null, querySelectorAll: () => [],
@@ -244,7 +245,7 @@ def page_after_rendering(view, snapshot, wanted, fleet_bot=None):
     source = "\n".join([
         PAGE,
         (JS_DIR / "core.js").read_text(encoding="utf-8"),
-        "let render; PM.registerView = (_name, view) => { render = view.render; };",
+        "let render, wire; PM.registerView = (_name, view) => { ({ render, wire } = view); };",
         (JS_DIR / "views" / f"{view}.js").read_text(encoding="utf-8"),
         f"PM.state.snapshot = {json.dumps(snapshot)}; PM.state.fleetBot = {json.dumps(fleet_bot)};",
         f"render(); console.log(JSON.stringify({wanted}));",

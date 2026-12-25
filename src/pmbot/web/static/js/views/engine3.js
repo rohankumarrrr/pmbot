@@ -14,6 +14,7 @@
     fmtPrice,
     fmtNum,
     fmtDuration,
+    feedStoppedFor,
     fmtTs,
     toneCls,
     badge,
@@ -401,6 +402,9 @@
     const liveTick = pulse && pulse.cf_latest ? pulse.cf_latest[state.e3Asset] : null;
     $("e3-live-px").textContent = liveTick ? fmtPrice(liveTick.price) : "--";
     $("e3-live").hidden = !liveTick;
+    const stopped = liveTick && feedStoppedFor(liveTick.ts, pulse);
+    $("e3-live-label").textContent = stopped ? `${stopped} ago` : "Now";
+    $("e3-live-dot").className = stopped ? "dot dot-dim" : "dot dot-good dot-live";
 
     const candles = mergedCandles(e3, pulse);
     toggleChart("chart-e3-candle", "e3-candle-empty", candles.length > 0);
@@ -531,7 +535,11 @@
     const signals = e3.recent_signals || [];
     const statusOf = (r) => SIGNAL_STATUS[r.status] || { text: String(r.status || "--").replace(/_/g, " "), kind: "neutral" };
     const swingsText = (r) => `${r.iv_pct != null ? `${r.iv_pct}%` : "--"} / ${r.rv_pct != null ? `${r.rv_pct}%` : "--"}`;
-    const closesIn = (r) => (r.tau_min != null ? fmtDuration(r.tau_min * 60) : "--");
+    const closesIn = (r) => {
+      if (r.tau_min == null) return "--";
+      const left = r.ts + r.tau_min * 60 - Date.now() / 1000;
+      return left > 0 ? fmtDuration(left) : "Closed";
+    };
     const pullAt = (r) => (r.delta_cancel_usd != null ? fmtUsd(r.delta_cancel_usd) : "--");
     keepScroll($("e3-signals-table"), () =>
       tableWithPhoneCards(
@@ -577,7 +585,7 @@
               `Our odds ${fmtOdds(r.fair_prob)} vs Kalshi ${fmtBidAsk(r.market_bid, r.market_ask)} · ${fmtMispricing(r.edge)}`,
               `Swings priced in / seen ${swingsText(r)} · pull if it moves ${pullAt(r)}`,
             ],
-            foot: `Placed ${fmtTs(r.ts)} · closes in ${closesIn(r)}`,
+            foot: `Placed ${fmtTs(r.ts)} · ${closesIn(r) === "Closed" ? "market closed" : `closes in ${closesIn(r)}`}`,
           });
         })
       )
