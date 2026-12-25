@@ -19,6 +19,7 @@ import yaml
 
 from .. import config as pm_config
 from ..kalshi.client import PROD, KalshiClient
+from ..lp import match_accruals_to_periods
 from ..sbe_live import LiveSBEConfig
 from .readonly_db import ReadOnlySQLite, open_readonly
 
@@ -1275,10 +1276,10 @@ def _readonly_rewards_by_program(db: ReadOnlySQLite, mode: str) -> dict[str, Any
             periods.setdefault(p["ticker"], []).append((int(p["start_ts"]), int(p["end_ts"])))
     totals: dict[tuple[str, int, int], float] = {}
     untracked = 0.0
-    for a in db.query("SELECT ticker, ts, usd FROM lp_accruals WHERE mode = ?", [mode]):
-        ts = int(a["ts"])
+    accruals = db.query("SELECT ticker, ts, usd FROM lp_accruals WHERE mode = ?", [mode])
+    matched = match_accruals_to_periods(periods, [a["ticker"] for a in accruals], [int(a["ts"]) for a in accruals])
+    for a, period in zip(accruals, matched):
         usd = float(a["usd"] or 0.0)
-        period = next((pp for pp in reversed(periods.get(a["ticker"], [])) if pp[0] <= ts <= pp[1] + 600), None)
         if period is None:
             untracked += usd
         else:

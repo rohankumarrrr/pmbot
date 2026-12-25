@@ -153,14 +153,15 @@ def report(ledger: Ledger, mode: str, gates_path: str = "config/gates.yaml") -> 
 def rewards_by_program(ledger: Ledger, mode: str) -> dict:
     """Estimated rewards split by whether Kalshi would pay them: a program pays only if the account's
     share reaches $1 by the end of its period. Accruals from before programs were recorded are 'untracked'."""
-    from .lp import MIN_PAYOUT
+    from .lp import MIN_PAYOUT, match_accruals_to_periods
     periods: dict[str, list] = {}
     for p in ledger.query("SELECT ticker, start_ts, end_ts FROM lp_programs WHERE mode=? ORDER BY start_ts", [mode]):
         periods.setdefault(p["ticker"], []).append((p["start_ts"], p["end_ts"]))
     totals: dict[tuple, float] = {}
     untracked = 0.0
-    for a in ledger.query("SELECT ticker, ts, usd FROM lp_accruals WHERE mode=?", [mode]):
-        period = next((pp for pp in reversed(periods.get(a["ticker"], [])) if pp[0] <= a["ts"] <= pp[1] + 600), None)
+    accruals = ledger.query("SELECT ticker, ts, usd FROM lp_accruals WHERE mode=?", [mode])
+    matched = match_accruals_to_periods(periods, [a["ticker"] for a in accruals], [a["ts"] for a in accruals])
+    for a, period in zip(accruals, matched):
         if period is None:
             untracked += a["usd"]
         else:
