@@ -67,13 +67,17 @@ def check(ledger: Ledger, client: KalshiClient, mode: str) -> Report:
     return report
 
 
+def streak_key(mode: str) -> str:
+    return f"inconsistent_streak:{mode}"
+
+
 def check_and_react(ledger: Ledger, client: KalshiClient, mode: str) -> tuple[Report, bool]:
     """Log every result. One bad check is a warning; a second in a row means the bot should halt.
 
     Returns (report, should_halt). Requiring two in a row keeps a slow listing from stopping the bot.
     """
     report = check(ledger, client, mode)
-    key = f"inconsistent_streak:{mode}"
+    key = streak_key(mode)
     streak = 0 if report.ok else (ledger.get_state(key) or 0) + 1
     ledger.set_state(key, streak)
     ledger.set_state(f"last_consistency:{mode}", {"ts": now(), "ok": report.ok, "summary": report.summary()})

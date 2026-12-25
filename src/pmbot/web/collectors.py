@@ -20,7 +20,8 @@ from typing import Any, Callable
 import numpy as np
 import yaml
 
-from .. import config as pm_config
+from .. import config as pm_config, overrides
+from ..consistency import streak_key
 from ..kalshi.client import PROD, KalshiClient
 from ..lp import match_accruals_to_periods
 from ..sbe_live import LiveSBEConfig
@@ -1409,7 +1410,7 @@ def collect_bot_ledger(
 
         halted = db.get_state(f"halted:{mode}")
         last_step = db.get_state(f"lp_last_step:{mode}")
-        bad_streak = int(db.get_state(f"self_check_bad_streak:{mode}", 0) or 0)
+        bad_streak = int(db.get_state(streak_key(mode), 0) or 0)
         initial = float(cfg.bankroll_usd) if mode == "shadow" else _float_or_none(db.get_state(f"initial_cash:{mode}"))
 
         all_pos = _readonly_positions(db, mode)
@@ -1503,13 +1504,14 @@ def collect_bot_ledger(
         risk_events = db.query(
             "SELECT ts, kind, substr(detail, 1, 220) AS detail FROM risk_events ORDER BY id DESC LIMIT 15"
         )
-        raw_overrides = db.get_state(f"lp_overrides:{mode}", {}) or {}
         base_lp = dict(cfg["lp"])
+        lp_in_force = overrides.effective(base_lp, db, mode)
         runtime_overrides = [
-            {"setting": f"lp.{k}", "config": base_lp.get(k), "now": v}
-            for k, v in sorted(raw_overrides.items())
+            {"setting": f"lp.{k}", "config": base_lp.get(k), "now": lp_in_force[k]}
+            for k in sorted(overrides.load(db, mode))
+            if k in lp_in_force and lp_in_force[k] != base_lp.get(k)
         ]
-        paused_families = list(raw_overrides.get("exclude_families", base_lp.get("exclude_families") or []))
+        paused_families = list(lp_in_force.get("exclude_families") or [])
         program_breakdown = _readonly_rewards_by_program(db, mode)
         forecaster = _readonly_forecaster_summary(db, mode) if bot_id == "paper" else None
 
@@ -1655,7 +1657,7 @@ def collect_live_remote(root_dir: Path, *, allow_ssh: bool = True) -> dict[str, 
         "import json, sqlite3, time; "
         "c = sqlite3.connect('file:data/ledger_live.sqlite?mode=ro', uri=True, timeout=2.0); "
         "c.row_factory = sqlite3.Row; "
-        "kv = {r['key']: json.loads(r['value']) for r in c.execute('SELECT key, value FROM kv WHERE key IN (\\\"halted:live\\\",\\\"lp_last_step:live\\\",\\\"self_check_bad_streak:live\\\",\\\"initial_cash:live\\\",\\\"lp_overrides:live\\\")')}; "
+        "kv = {r['key']: json.loads(r['value']) for r in c.execute('SELECT key, value FROM kv WHERE key IN (\\\"halted:live\\\",\\\"lp_last_step:live\\\",\\\"inconsistent_streak:live\\\",\\\"initial_cash:live\\\")')}; "
         "hist = [dict(r) for r in c.execute('SELECT ts, cash, positions_value, equity, resting_at_risk, estimated_rewards, credited FROM equity_history WHERE mode=\\\"live\\\" ORDER BY ts ASC')]; "
         "step = max(1, len(hist) // 300); "
         "series = [{'time': int(r['ts']), 'equity': round(r['equity'] or 0, 2), 'cash': round(r['cash'] or 0, 2), 'resting': round(r['resting_at_risk'] or 0, 2), 'estimated_rewards': round(r['estimated_rewards'] or 0, 2), 'credited': round(r['credited'], 2) if r['credited'] is not None else None} for i, r in enumerate(hist) if i % step == 0 or i == len(hist) - 1]; "
@@ -1682,7 +1684,7 @@ def collect_live_remote(root_dir: Path, *, allow_ssh: bool = True) -> dict[str, 
     latest = data.get("latest") or {}
     kv = data.get("kv") or {}
     halted = kv.get("halted:live")
-    bad_streak = int(kv.get("self_check_bad_streak:live") or 0)
+    bad_streak = int(kv.get(streak_key("live")) or 0)
     first_ts = data.get("first_ts")
     last_ts = latest.get("ts")
     uptime_h = round((float(last_ts) - float(first_ts)) / 3600.0, 1) if first_ts and last_ts else 0.0
@@ -1795,7 +1797,7 @@ def collect_sbe_demo(root_dir: Path, demo_db: Path | None = None) -> dict[str, A
                    FROM sbe_demo_reconcile"""
             )
             fee_ev = db.one(
-                "SELECT kind, ts FROM sbe_demo_events WHERE kind LIKE 'fee_guard%' ORDER BY id DESC LIMIT 1"
+                "SELECT kind, detail FROM sbe_demo_events WHERE kind IN ('fee_guard', 'fee_guard_error') ORDER BY id DESC LIMIT 1"
             )
     except Exception as exc:
         return {"available": False, "error": sanitize_text(repr(exc))}
@@ -1807,7 +1809,9 @@ def collect_sbe_demo(root_dir: Path, demo_db: Path | None = None) -> dict[str, A
         rtts["last_ord_ts"] if rtts else None
     )
     uptime_hours = round(max(0.0, (last_ts - first_ts) / 3600.0), 2) if (first_ts and last_ts) else 0.0
-    fee_guard_ok = True if (fee_ev is None or str(fee_ev["kind"]) != "fee_guard_violation") else False
+    fee_check = "not_checked"
+    if fee_ev is not None and fee_ev["kind"] == "fee_guard":
+        fee_check = "passed" if (_json_state_value(fee_ev["detail"]) or {}).get("ok") else "failed"
     return {
         "available": True,
         "fake_money": True,
@@ -1827,7 +1831,7 @@ def collect_sbe_demo(root_dir: Path, demo_db: Path | None = None) -> dict[str, A
             "by_source": {str(r["source"]): int(r["c"]) for r in fill_src},
         },
         "rfq_quotes_submitted": int(rfq_cnt["c"]) if rfq_cnt else 0,
-        "fee_guard_ok": fee_guard_ok,
+        "fee_check": fee_check,
         "reconcile_latest": dict(rec_latest) if rec_latest else None,
         "reconcile_totals": {
             "checks": int(rec_tot["checks"]) if rec_tot else 0,
@@ -2237,7 +2241,7 @@ def collect_gates_and_research(
         demo_drift = int(rec_lat.get("drift") or 0)
         demo_checks = int(rec_tot.get("checks") or 0)
         demo_fills = int((sbe_demo.get("fills") or {}).get("count") or 0)
-        demo_fee_ok = bool(sbe_demo.get("fee_guard_ok", True))
+        demo_fee_ok = sbe_demo.get("fee_check") == "passed"
         lat_ms = sbe_demo.get("latency_ms") or {}
         p_ms = lat_ms.get("avg_place")
         c_ms = lat_ms.get("avg_cancel")
