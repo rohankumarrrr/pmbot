@@ -505,9 +505,10 @@ def test_pressing_ctrl_c_twice_still_says_what_is_not_confirmed(rig, monkeypatch
     handler = signal.getsignal(signal.SIGINT)
     with pytest.raises(SystemExit) as stop:
         rig.run("halt")
+    last_event = rig.events()[-1]
     test_over.set()
     assert "orders may still be resting (not finished)" in str(stop.value.code)
-    assert rig.events()[-1] == "halt_incomplete" and signal.getsignal(signal.SIGINT) is handler
+    assert last_event == "halt_incomplete" and signal.getsignal(signal.SIGINT) is handler
 
 
 def test_ctrl_c_as_the_cancel_all_is_confirmed_does_not_lose_the_ledger_step(rig, monkeypatch):
