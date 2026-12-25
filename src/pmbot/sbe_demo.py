@@ -1828,6 +1828,9 @@ class SBEDemoGateRunner:
                         include_lip=False,
                         cli_rounding_buffer_f=self.cfg.weather_cli_rounding_buffer_f,
                     )
+                    if missing := weather_anchor.missing_forecasts(reports):
+                        self.store.log_event("weather_forecast_missing", missing)
+                        self.store.commit()
                     self._cancel_stale_weather_orders(reports)
                     cands = select_weather_execution_candidates(
                         reports,

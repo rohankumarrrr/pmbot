@@ -1850,6 +1850,8 @@ class SBEShadowEngine:
         while not stop_event.is_set():
             try:
                 reports = await asyncio.to_thread(weather_anchor.scan_live_weather, self.client)
+                if missing := weather_anchor.missing_forecasts(reports):
+                    print(json.dumps({"sbe_shadow_err": "weather_forecast_missing", "detail": missing}), flush=True)
                 now_ts = time.time()
                 for rep in reports:
                     if rep.remaining_hours <= 0.0:
