@@ -367,8 +367,11 @@
 
   const activeView = () => document.querySelector(".view.active");
 
+  let pendingFrame = 0;
+
   const renderActiveTab = () => {
-    requestAnimationFrame(() => {
+    cancelAnimationFrame(pendingFrame);
+    pendingFrame = requestAnimationFrame(() => {
       const view = views.get(state.tab);
       if (view) renderView(view.render);
       const section = activeView();
