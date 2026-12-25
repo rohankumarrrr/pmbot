@@ -494,6 +494,7 @@ def bracket_fair_probability(
     post_day_sigma_f: float = 0.35,
     has_24h_summary: bool = False,
     cli_rounding_buffer_f: float = 0.5,
+    forecast_missing: bool = False,
 ) -> tuple[float, HardBoundStatus, float]:
     bound = evaluate_hard_bound(
         bracket,
@@ -504,6 +505,8 @@ def bracket_fair_probability(
     )
     if bound.guaranteed_prob is not None:
         return bound.guaranteed_prob, bound, 0.0
+    if forecast_missing:
+        return bracket.mid, bound, base_sigma_f
 
     sigma_obs = 0.15 if has_24h_summary else post_day_sigma_f
 
@@ -613,6 +616,11 @@ class WeatherEventReport:
     signals: list[WeatherSignal]
     has_sensor_anomaly: bool = False
     ladder_gap: float = 0.0
+    forecast_problem: str | None = None
+
+
+def missing_forecasts(reports: Sequence[WeatherEventReport]) -> dict[str, str]:
+    return {rep.icao: rep.forecast_problem for rep in reports if rep.forecast_problem}
 
 
 def evaluate_weather_event(
@@ -627,10 +635,15 @@ def evaluate_weather_event(
     favorite_min_prob: float = 0.85,
     favorite_edge_margin: float = 0.02,
     cli_rounding_buffer_f: float = 0.5,
+    forecast_error: str | None = None,
 ) -> WeatherEventReport:
     start_ts, end_ts = climate_day_window_utc(target_date, station.lst_utc_offset_hours)
     remaining_hours = max(0.0, (end_ts - max(now_ts, start_ts)) / 3600.0)
     rem_temps = [temp_f for ts, temp_f in forecast_hourly if max(now_ts, start_ts) - 1800 <= ts < end_ts]
+    day_ends_before_the_next_hourly_point = bool(forecast_hourly) and remaining_hours <= 1.0
+    forecast_problem: str | None = None
+    if remaining_hours > 0.0 and not rem_temps and not day_ends_before_the_next_hourly_point:
+        forecast_problem = forecast_error or "no hourly forecast covers the rest of the day"
 
     signals: list[WeatherSignal] = []
     used_sigma = 0.0
@@ -646,7 +659,9 @@ def evaluate_weather_event(
             remaining_hours=remaining_hours,
             has_24h_summary=summary.has_24h_summary,
             cli_rounding_buffer_f=cli_rounding_buffer_f,
+            forecast_missing=forecast_problem is not None,
         )
+        is_our_estimate = forecast_problem is None or bound.guaranteed_prob is not None
         if sigma > used_sigma:
             used_sigma = sigma
 
@@ -664,13 +679,13 @@ def evaluate_weather_event(
         fav_side: Literal["yes", "no"] | None = None
         fav_bid: float | None = None
         fav_ev = 0.0
-        if fair >= favorite_min_prob:
+        if is_our_estimate and fair >= favorite_min_prob:
             raw_bid = math.floor((fair - favorite_edge_margin) * 100.0 + 1e-9) / 100.0
             cand = min(0.99, max(0.01, raw_bid))
             ev = fair - cand - fee_per_contract(cand, True, b.fee_type, b.fee_multiplier)
             if ev > 0.0 and cand >= 0.85:
                 fav_side, fav_bid, fav_ev = "yes", cand, ev
-        elif (1.0 - fair) >= favorite_min_prob:
+        elif is_our_estimate and (1.0 - fair) >= favorite_min_prob:
             p_no = 1.0 - fair
             raw_bid = math.floor((p_no - favorite_edge_margin) * 100.0 + 1e-9) / 100.0
             cand = min(0.99, max(0.01, raw_bid))
@@ -714,6 +729,7 @@ def evaluate_weather_event(
         signals=signals,
         has_sensor_anomaly=summary.has_sensor_anomaly,
         ladder_gap=ladder_gap,
+        forecast_problem=forecast_problem,
     )
 
 
@@ -958,13 +974,14 @@ def scan_live_weather(
                     except Exception:
                         continue
             forecast_cache: dict[str, list[tuple[float, float]]] = {}
+            forecast_errors: dict[str, str] = {}
             if fetch_forecasts:
                 for icao in sorted(icaos_needed):
                     st = STATIONS_BY_ICAO[icao]
                     try:
                         forecast_cache[icao] = fetch_nws_hourly_forecast(st.lat, st.lon, http=http)
-                    except Exception:
-                        forecast_cache[icao] = []
+                    except Exception as exc:
+                        forecast_errors[icao] = repr(exc)[:300]
 
             for _, station, target_date, brackets in raw_events:
                 obs_list = metars.get(station.icao) or []
@@ -977,6 +994,7 @@ def scan_live_weather(
                         summary,
                         now_ts=now_ts,
                         forecast_hourly=forecast_cache.get(station.icao) or (),
+                        forecast_error=forecast_errors.get(station.icao),
                         min_edge=min_edge,
                         favorite_min_prob=favorite_min_prob,
                         cli_rounding_buffer_f=cli_rounding_buffer_f,
