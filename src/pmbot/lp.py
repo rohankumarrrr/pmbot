@@ -241,6 +241,26 @@ def market_reasons(prog: Program, q: Quote, lp, now: float, committed: bool = Fa
 
 
 MIN_PAYOUT = 1.0     # Kalshi issues no payout under $1 for a program's period
+ACCRUAL_GRACE_S = 600
+Period = tuple[int, int | None]
+
+
+def match_accruals_to_periods(periods_by_start: dict[str, list[Period]], tickers: list[str], stamps: list[int]) -> list[Period | None]:
+    matched: list[Period | None] = [None] * len(stamps)
+    accruals_of: dict[str, list[int]] = {}
+    for n, ticker in enumerate(tickers):
+        if ticker in periods_by_start:
+            accruals_of.setdefault(ticker, []).append(n)
+    for ticker, accruals in accruals_of.items():
+        upcoming, started = periods_by_start[ticker][::-1], []
+        for n in sorted(accruals, key=stamps.__getitem__):
+            while upcoming and upcoming[-1][0] <= stamps[n]:
+                started.append(upcoming.pop())
+            while started and stamps[n] > started[-1][1] + ACCRUAL_GRACE_S:
+                started.pop()
+            if started:
+                matched[n] = started[-1]
+    return matched
 
 
 def days_to_payout(program_accrued: float, program_rate_day: float) -> float | None:
