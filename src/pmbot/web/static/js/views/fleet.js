@@ -117,6 +117,12 @@
     order_group_trigger_failed: ["Group cancel failed", "bad"],
   };
 
+  const FEE_CHECK_WORDS = {
+    passed: "Passing: no order would pay a fee",
+    failed: "Failed: some market series it trades now charge a fee, so its crypto and weather orders are paused",
+    not_checked: "Not known: the latest check hasn't finished",
+  };
+
   const DEMO_STATUS_WORDS = {
     resting: "Waiting on the board",
     filled: "Filled",
@@ -153,7 +159,7 @@
 
   const REAL_EVENT_WORDS = {
     fee_guard: ["Fee check", "neutral"],
-    fee_guard_violation: ["Fee check failed", "bad"],
+    fee_guard_error: ["Fee check didn't finish", "bad"],
     risk_halt: ["Stopped trading", "bad"],
     order_rejected: ["Exchange refused an order", "neutral"],
     lease_renew_failed: ["Order left to lapse", "neutral"],
@@ -981,7 +987,7 @@
     if (sources.length) {
       fact("How fills were found", sources.map(([k, v]) => `${fmtNum(v)} ${DEMO_FILL_SOURCE_WORDS[k] || humanize(k)}`).join(" · "));
     }
-    fact("Fee check", demo.fee_guard_ok ? "Passing: no order would pay a fee" : "Failed: an order would have paid a fee", "The engine refuses any order that would be charged a maker fee.");
+    fact("Fee check", FEE_CHECK_WORDS[demo.fee_check] || FEE_CHECK_WORDS.not_checked, "The engine refuses any order that would be charged a maker fee.");
     fact("Quote requests answered", fmtNum(demo.rfq_quotes_submitted || 0));
     if (rec.balance_usd != null) fact("Demo balance", `${fmtUsd(rec.balance_usd)}, fake money`);
     checksPanel.append(facts);
@@ -1273,6 +1279,8 @@
     host.append(table);
   };
 
+  const feeCheckFailed = (r) => r.kind === "fee_guard" && /"ok":false/.test(r.detail || "");
+
   const realEventDetail = (r) => {
     if (r.kind === "fee_guard") {
       const m = /"ok":(true|false),"series_checked":(\d+)/.exec(r.detail || "");
@@ -1293,7 +1301,7 @@
     const table = buildTable(
       [{ label: "When" }, { label: "What happened" }, { label: "Details" }],
       rows.map((r) => {
-        const [words, kind] = REAL_EVENT_WORDS[r.kind] || [humanize(r.kind), "neutral"];
+        const [words, kind] = feeCheckFailed(r) ? ["Fee check failed", "bad"] : REAL_EVENT_WORDS[r.kind] || [humanize(r.kind), "neutral"];
         return [fmtTs(r.ts), badge(words, kind), { text: realEventDetail(r), cls: "wrap-cell fleet-detail" }];
       }),
       "Nothing recorded."
