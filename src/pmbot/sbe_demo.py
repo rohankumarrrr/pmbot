@@ -48,6 +48,7 @@ from .kalshi.async_exec import (
     DEMO,
     FeeGuardViolation,
     OrderRequest,
+    refused_cancels,
 )
 from .kalshi.client import KalshiClient, KalshiError, RETRY_STATUS, count, dollars
 from .kalshi.ws import ControlMessage, KalshiSBEStream
@@ -206,6 +207,8 @@ class DemoGateConfig:
     weather_refresh_s: float = 300.0
     reconcile_s: float = 60.0
     lease_check_s: float = 60.0
+    cancel_retry_base_s: float = 1.0
+    cancel_retry_max_s: float = 15.0
     fee_guard_s: float = 21600.0
     heartbeat_s: float = 60.0
     duration_s: float | None = None
@@ -884,6 +887,7 @@ class SBEDemoGateRunner:
         self._recently_closed_cids: dict[str, float] = {}
         self._halt_shutdown_done: bool = False
         self._cancel_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
+        self._cancel_failures: dict[str, int] = {}
         self._fee_guard_ok: bool = True
         self._fee_violations: list[FeeGuardViolation] = []
         self._shard_balances: dict[int, float] = {}
@@ -1167,6 +1171,30 @@ class SBEDemoGateRunner:
         self._pending_cancel_cids.add(coid)
         self._cancel_queue.put_nowait((coid, reason))
 
+    def _forget_pending_cancel(self, coid: str) -> None:
+        self._pending_cancel_cids.discard(coid)
+        self._cancel_failures.pop(coid, None)
+
+    def _retry_cancels(self, failed: Sequence[tuple[str, str]], error: str) -> None:
+        """Queue failed cancels again after a backoff, until each order is gone.
+
+        The order stays in `_pending_cancel_cids` meanwhile. That keeps its lease from
+        being renewed, so it still expires by itself if no cancel ever gets through.
+        """
+        loop = asyncio.get_running_loop()
+        retry_in_s: dict[str, float] = {}
+        for coid, reason in failed:
+            if coid not in self.live_orders:
+                self._forget_pending_cancel(coid)
+                continue
+            failures = self._cancel_failures.get(coid, 0)
+            self._cancel_failures[coid] = failures + 1
+            delay = min(self.cfg.cancel_retry_max_s, self.cfg.cancel_retry_base_s * 2 ** min(failures, 10))
+            loop.call_later(delay, self._cancel_queue.put_nowait, (coid, reason))
+            retry_in_s[coid] = delay
+        self.store.log_event("cancel_error", {"err": error[:300], "retry_in_s": retry_in_s})
+        self.store.commit()
+
     async def _cancel_worker_loop(self, stop_event: asyncio.Event) -> None:
         """Coalesces simultaneous shield/delta cancels into single-RTT `batch_cancel_orders`."""
         while not stop_event.is_set() or not self._cancel_queue.empty():
@@ -1185,7 +1213,7 @@ class SBEDemoGateRunner:
             for coid, reason in batch:
                 lo = self.live_orders.get(coid)
                 if lo is None:
-                    self._pending_cancel_cids.discard(coid)
+                    self._forget_pending_cancel(coid)
                     continue
                 if lo.exchange_order_id:
                     items.append(BatchCancelItem(order_id=lo.exchange_order_id, market_ticker=lo.ticker))
@@ -1195,34 +1223,43 @@ class SBEDemoGateRunner:
             if not items:
                 continue
             t0 = time.perf_counter()
+            refused: dict[str, str] = {}
             try:
                 if len(items) == 1 and items[0].order_id:
-                    await self.executor.cancel_order(items[0].order_id, ignore_not_found=True)
+                    lo = self.live_orders[coid_meta[0][0]]
+                    await self.executor.cancel_order(
+                        items[0].order_id,
+                        market_ticker=lo.ticker if lo.exchange_index else None,
+                        ignore_not_found=True,
+                    )
                 else:
-                    await self.executor.batch_cancel_orders(items)
+                    refused = refused_cancels(await self.executor.batch_cancel_orders(items))
                 rtt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
                 self._cancel_rtts.append(rtt_ms)
                 now_ts = time.time()
-                for coid, reason in coid_meta:
+                still_open = [meta for item, meta in zip(items, coid_meta) if item.order_id in refused]
+                cancelled = [meta for item, meta in zip(items, coid_meta) if item.order_id not in refused]
+                for coid, reason in cancelled:
                     lo = self.live_orders.pop(coid, None)
                     self._recently_closed_cids[coid] = now_ts
                     if lo is not None:
                         self.shield.remove_quote(coid, now=now_ts)
                     self.orders_cancelled += 1
-                    self._pending_cancel_cids.discard(coid)
+                    self._forget_pending_cancel(coid)
                     self.store.mark_order_closed(
                         coid, status="cancelled", cancel_reason=reason, cancel_rtt_ms=rtt_ms, closed_ts=now_ts
                     )
-                self.store.log_event(
-                    "batch_cancel",
-                    {"count": len(coid_meta), "rtt_ms": rtt_ms, "reasons": [r for _, r in coid_meta]},
-                )
+                if cancelled:
+                    self.store.log_event(
+                        "batch_cancel",
+                        {"count": len(cancelled), "rtt_ms": rtt_ms, "reasons": [r for _, r in cancelled]},
+                    )
                 self.store.commit()
             except Exception as exc:
-                for coid, _ in coid_meta:
-                    self._pending_cancel_cids.discard(coid)
-                self.store.log_event("cancel_error", repr(exc))
-                self.store.commit()
+                self._retry_cancels(coid_meta, repr(exc))
+                continue
+            if still_open:
+                self._retry_cancels(still_open, ", ".join(sorted(set(refused.values()))))
 
     def _select_demo_lip_candidates_sync(self) -> list[tuple[str, str, float, float, float]]:
         """Select liquid exchange_index=0 Demo markets with NO-preference optimism-tax filter."""
@@ -1958,7 +1995,8 @@ class SBEDemoGateRunner:
         local_settled = {
             coid
             for coid, lo in self.live_orders.items()
-            if (now_ts - lo.placed_ts) >= 15.0 and coid not in self._pending_cancel_cids
+            if (now_ts - lo.placed_ts) >= 15.0
+            and (coid not in self._pending_cancel_cids or coid in self._cancel_failures)
         }
         stale_cids = local_settled - ex_cids
         for coid in stale_cids:
@@ -1984,7 +2022,11 @@ class SBEDemoGateRunner:
             oid = o.get("order_id")
             if oid:
                 with contextlib.suppress(Exception):
-                    await self.executor.cancel_order(str(oid), ignore_not_found=True)
+                    await self.executor.cancel_order(
+                        str(oid),
+                        market_ticker=o.get("ticker") if o.get("exchange_index") else None,
+                        ignore_not_found=True,
+                    )
         self.last_drift = len(orphan_cids)
         self.store.insert_reconcile(
             ts=now_ts,
