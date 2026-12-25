@@ -165,6 +165,25 @@ class BatchCancelItem:
         return entry
 
 
+def refused_cancels(responses: Sequence[dict[str, Any]]) -> dict[str, str]:
+    """Order IDs a batch cancel left open, with the exchange's error code for each.
+
+    Kalshi answers 200 for the whole batch and reports each order's failure in its own
+    entry. `not_found` means the order is already filled, cancelled or expired, so it
+    isn't a refusal.
+    """
+    refused: dict[str, str] = {}
+    for response in responses:
+        for entry in response.get("orders") or []:
+            error = entry.get("error") if isinstance(entry, dict) else None
+            if not error:
+                continue
+            code = str(error.get("code") or error) if isinstance(error, dict) else str(error)
+            if code != "not_found":
+                refused[str(entry.get("order_id") or "")] = code
+    return refused
+
+
 class WriteTokenBucket:
     def __init__(
         self,
@@ -463,11 +482,16 @@ class AsyncKalshiExecutor:
                 responses.append(resp)
         return responses
 
-    async def cancel_order(self, order_id: str, *, ignore_not_found: bool = False) -> Any:
+    async def cancel_order(
+        self, order_id: str, *, market_ticker: str | None = None, ignore_not_found: bool = False
+    ) -> Any:
+        """Without `market_ticker` Kalshi looks on shard 0 only, and answers 404 for an
+        order that is still resting on another shard."""
         return await self._write_request(
             "DELETE",
             f"/portfolio/events/orders/{order_id}",
             token_cost=self.tokens_per_write,
+            params={"market_ticker": market_ticker},
             retry=True,
             ignore_not_found=ignore_not_found,
         )
@@ -739,4 +763,5 @@ __all__ = [
     "PROD_READ",
     "WriteTokenBucket",
     "is_zero_maker_fee",
+    "refused_cancels",
 ]
