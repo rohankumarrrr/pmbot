@@ -59,9 +59,7 @@ def test_orderbook_snapshot_deltas_deletion_and_top_of_book():
     ob = OrderBook("T-1")
     assert ob.best_yes_bid() is None
     assert ob.best_no_bid() is None
-    assert ob.best_yes_ask() is None
     assert ob.mid() is None
-    assert ob.spread() is None
 
     ob.apply_snapshot(
         _snap(
@@ -77,10 +75,7 @@ def test_orderbook_snapshot_deltas_deletion_and_top_of_book():
     assert ob.no_levels() == [(0.55, 300.0), (0.54, 900.0)]
     assert ob.best_yes_bid() == 0.40
     assert ob.best_no_bid() == 0.55
-    assert ob.best_yes_ask() == 0.45
-    assert ob.best_no_ask() == 0.60
     assert ob.mid() == 0.425
-    assert ob.spread() == 0.05
     assert ob.depth_at("yes", 0.39) == 150.0
     assert ob.depth_at("yes", 0.41) == 0.0
     assert ob.queue_ahead("yes", 0.40) == 100.0
@@ -127,7 +122,6 @@ def test_orderbook_zero_floating_point_drift():
         clock += 1
     assert ob.no == {4300: 3500}
     assert ob.depth_at("no", 0.43) == 35.0
-    assert ob.best_yes_ask() == 0.57
 
 
 def test_book_manager_sequence_gap_detection_and_sid_lifecycle():

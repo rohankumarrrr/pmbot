@@ -109,9 +109,9 @@ def cmd_resume(args, cfg) -> None:
     print("resumed")
 
 
-def _show_settings(ledger, cfg) -> None:
+def cmd_settings(args, cfg) -> None:
     from . import overrides
-    base = dict(cfg["lp"])
+    ledger, base = Ledger(cfg.ledger_path), dict(cfg["lp"])
     changed, now_ = overrides.load(ledger, cfg.mode), overrides.effective(base, ledger, cfg.mode)
     print(json.dumps({
         "mode": cfg.mode,
@@ -149,10 +149,6 @@ def cmd_pause(args, cfg) -> None:
     families = fn(ledger, cfg.mode, base, args.prefix, args.why)
     print(f"{cfg.mode}: paused families now {families}; takes effect on the next cycle"
           + ("" if args.cmd == "unpause" else " (quotes resting there are pulled)"))
-
-
-def cmd_settings(args, cfg) -> None:
-    _show_settings(Ledger(cfg.ledger_path), cfg)
 
 
 def cmd_sbe_shadow(args, cfg) -> None:

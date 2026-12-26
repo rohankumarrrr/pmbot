@@ -98,16 +98,10 @@ def take_fill(p: Position, side: str, contracts: float, paid: float) -> None:
 
 @dataclass
 class Account:
-    start: float
     cash: float            # start - money paid + settled payouts
     open_cost: float       # cost of positions not yet settled
     realized: float        # profit on settled positions
     open_positions: list[Position]
-
-    @property
-    def equity_at_cost(self) -> float:
-        """Cash plus open positions carried at cost: conservative, ignores unrealised gains and losses."""
-        return self.cash + self.open_cost
 
 
 def account(ledger: Ledger, mode: str, start: float) -> Account:
@@ -117,7 +111,6 @@ def account(ledger: Ledger, mode: str, start: float) -> Account:
     paired_gains = sum(p.paired_gain for p in pos)
     payouts = sum(p.payout for p in settled)
     return Account(
-        start=start,
         cash=start - sum(p.cost for p in pos) + paired_gains + payouts,
         open_cost=sum(p.cost for p in open_),
         realized=paired_gains + payouts - sum(p.cost for p in settled),

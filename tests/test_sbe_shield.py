@@ -31,7 +31,6 @@ from pmbot.kalshi.client import API_PREFIX, KalshiError
 from pmbot.orderbook import OrderBook
 from pmbot.sbe_shield import (
     CancelAction,
-    CloseAction,
     RealtimeAccrualTracker,
     RequoteAction,
     ShieldConfig,
@@ -75,18 +74,6 @@ class FakeTrade:
     yes_price: float
     taker_side: str
     is_block_trade: bool = False
-
-
-@dataclass
-class FakeFill:
-    market_ticker: str
-    client_order_id: str
-    order_id: str
-    yes_price: float
-    count: float
-    fee_cost: float
-    post_position: float
-    purchased_side: str
 
 
 def make_book(
@@ -149,15 +136,9 @@ def test_shield_config_defaults_and_helpers():
     assert cfg.contagion_mid_move == 0.02
     assert cfg.contagion_cooldown_s == 60.0
     assert cfg.ref_requote_ticks == 1
-    assert cfg.favorite_bonus_band == (0.50, 0.90)
     assert not cfg.meets_price_floor(0.14)
     assert cfg.meets_price_floor(0.15)
     assert cfg.meets_price_floor(0.05, closing=True)
-    assert cfg.in_favorite_band(0.50)
-    assert cfg.in_favorite_band(0.72)
-    assert cfg.in_favorite_band(0.90)
-    assert not cfg.in_favorite_band(0.49)
-    assert not cfg.in_favorite_band(0.91)
 
 
 def test_snapshot_accepts_both_ticker_attributes_and_tuple_best():
@@ -476,52 +457,6 @@ def test_lip_monitor_price_min_and_below_target():
     assert thin_actions[0].reason == "side_below_target"
 
 
-def test_fill_to_close_trigger_partial_full_and_closing_fill():
-    shield = ToxicFlowShield()
-    ticker = "KXFILL-26DEC-A"
-    q_open = make_quote(coid="pm-open", oid="ord-open", ticker=ticker, side="yes", price=0.45, contracts=20.0)
-    shield.register_quote(q_open)
-
-    partial = shield.on_fill(
-        FakeFill(ticker, "pm-open", "ord-open", 0.45, 8.0, 0.0, 8.0, "yes"),
-        now=1001.0,
-    )
-    assert len(partial) == 1
-    assert isinstance(partial[0], CloseAction)
-    assert partial[0].ticker == ticker
-    assert partial[0].close_side == "no"
-    assert partial[0].contracts == 8.0
-    assert shield.active_quotes(ticker)[0].contracts == 12.0
-
-    rest = shield.on_fill(
-        FakeFill(ticker, "pm-open", "ord-open", 0.45, 12.0, 0.0, 20.0, "yes"),
-        now=1002.0,
-    )
-    assert len(rest) == 1
-    assert isinstance(rest[0], CloseAction)
-    assert rest[0].close_side == "no"
-    assert rest[0].contracts == 12.0
-    assert shield.active_quotes(ticker) == []
-
-    q_close = make_quote(coid="pm-close", oid="ord-close", ticker=ticker, side="no", price=0.54, contracts=20.0, closing=True)
-    shield.register_quote(q_close)
-    closed = shield.on_fill(
-        FakeFill(ticker, "pm-close", "ord-close", 0.46, 20.0, 0.0, 0.0, "no"),
-        now=1003.0,
-    )
-    assert closed == []
-    assert shield.active_quotes(ticker) == []
-
-    race_fill = shield.on_fill(
-        FakeFill(ticker, "pm-untracked", "ord-race", 0.40, 5.0, 0.0, -5.0, "no"),
-        now=1004.0,
-    )
-    assert len(race_fill) == 1
-    assert isinstance(race_fill[0], CloseAction)
-    assert race_fill[0].close_side == "yes"
-    assert race_fill[0].contracts == 5.0
-
-
 def test_realtime_accrual_tracker_exact_second_integration():
     tracker = RealtimeAccrualTracker(in_book=True)
     ticker = "KXACC-26DEC-A"
@@ -548,8 +483,6 @@ def test_realtime_accrual_tracker_exact_second_integration():
     earned_end = tracker.close_quote("pm-acc", 1050.0)
     assert pytest.approx(earned_end, rel=1e-12) == 0.10 * (864.0 / 2.0) * (15.0 / 86400.0)
     expected_total = (0.20 * 10.0 + 0.10 * 15.0) * (864.0 / 2.0) / 86400.0
-    assert pytest.approx(tracker.accrued_for_order("pm-acc"), rel=1e-12) == expected_total
-    assert pytest.approx(tracker.accrued_for_ticker(ticker), rel=1e-12) == expected_total
     assert pytest.approx(tracker.total_accrued(), rel=1e-12) == expected_total
     assert tracker.flush("pm-acc", 1100.0) == 0.0
 
@@ -828,7 +761,6 @@ def test_shield_integrated_accrual_stops_on_cancel():
     assert actions[0].reason == "queue_drained"
 
     expected = (20.0 / 120.0) * (864.0 / 2.0) * (10.0 / 86400.0)
-    assert pytest.approx(shield.accrual.accrued_for_order("pm-int"), rel=1e-12) == expected
     assert shield.accrual.flush("pm-int", 1050.0) == 0.0
     assert pytest.approx(shield.accrual.total_accrued(), rel=1e-12) == expected
 

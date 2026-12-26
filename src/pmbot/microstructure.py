@@ -92,7 +92,6 @@ class SignedFlowVPIN:
     _cur_yes: float = 0.0
     _cur_no: float = 0.0
     _completed_buckets: int = 0
-    _total_volume: float = 0.0
 
     def __post_init__(self) -> None:
         if self.bucket_volume <= 0.0:
@@ -108,7 +107,6 @@ class SignedFlowVPIN:
         if remaining <= 0.0:
             return self.vpin
 
-        self._total_volume += remaining
         while remaining > 1e-12:
             filled = self._cur_yes + self._cur_no
             space = self.bucket_volume - filled
@@ -226,27 +224,21 @@ def project_simplex(values: Sequence[float], *, total: float = 1.0) -> list[floa
         raise ValueError(f"simplex total must be positive, got {total}")
     u = sorted((float(v) for v in values), reverse=True)
     cssv = 0.0
-    rho = -1
     theta = 0.0
     for idx, val in enumerate(u):
         cssv += val
         t = (cssv - total) / (idx + 1)
         if val - t > 0.0:
-            rho = idx
             theta = t
-    if rho < 0:
-        return [total / n] * n
     return [max(0.0, float(v) - theta) for v in values]
 
 
 @dataclass(frozen=True, slots=True)
 class CrossStrikeConsistency:
     mode: ConsistencyMode
-    raw_probs: tuple[float, ...]
     projected_probs: tuple[float, ...]
     residuals: tuple[float, ...]
     max_abs_violation: float
-    l1_violation: float
     raw_sum: float
 
 
@@ -272,25 +264,8 @@ def cross_strike_consistency(
     abs_res = [abs(x) for x in residuals]
     return CrossStrikeConsistency(
         mode=mode,
-        raw_probs=raw,
         projected_probs=proj,
         residuals=residuals,
         max_abs_violation=max(abs_res) if abs_res else 0.0,
-        l1_violation=sum(abs_res),
         raw_sum=sum(raw),
     )
-
-
-__all__ = [
-    "ConsistencyMode",
-    "CrossStrikeConsistency",
-    "SignedFlowVPIN",
-    "TakerSide",
-    "cross_strike_consistency",
-    "linear_reservation_price",
-    "logit",
-    "logit_reservation_price",
-    "project_monotone_decreasing",
-    "project_simplex",
-    "sigmoid",
-]

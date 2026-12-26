@@ -5,7 +5,6 @@ import base64
 import time
 from collections import deque
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterator, Literal, Sequence
 
 import httpx
@@ -219,18 +218,6 @@ class WriteTokenBucket:
         self._refill()
         return self._tokens
 
-    def try_acquire(self, cost: float | None = None) -> bool:
-        needed = self.tokens_per_write if cost is None else cost
-        if needed <= 0.0:
-            return True
-        if needed > self.capacity:
-            raise ValueError(f"requested {needed} tokens exceeds capacity {self.capacity}")
-        self._refill()
-        if self._tokens + 1e-12 >= needed:
-            self._tokens = max(0.0, self._tokens - needed)
-            return True
-        return False
-
     async def acquire(self, cost: float | None = None) -> float:
         needed = self.tokens_per_write if cost is None else cost
         if needed <= 0.0:
@@ -355,10 +342,6 @@ class AsyncKalshiExecutor:
             if self.read_base_url != self.base_url
             else None
         )
-
-    @classmethod
-    def from_key_file(cls, base_url: str, key_id: str, key_path: str | Path, **kw: Any) -> "AsyncKalshiExecutor":
-        return cls(base_url, key_id, Path(key_path).read_bytes(), **kw)
 
     @property
     def authenticated(self) -> bool:

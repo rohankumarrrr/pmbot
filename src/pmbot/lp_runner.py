@@ -113,8 +113,6 @@ class LiquidityProvider:
                 out[r["ticker"]] = out.get(r["ticker"], 0.0) + r["usd"]
         return out
 
-    # --- reward accounting -------------------------------------------------
-
     def accrue(self, orders, programs, by_ticker, books, stamp: float) -> float:
         """Credit each resting order its estimated share of the pool since the last step.
 

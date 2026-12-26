@@ -181,18 +181,14 @@ def fill_return(price: float, lp) -> float:
     return 0.0
 
 
-def plan_market(prog: Program, q: Quote, book: tuple[Levels, Levels], contracts: int, lp, now: float,
-                in_book: dict[str, tuple[float, float]] | None = None) -> list[SideQuote]:
+def plan_market(prog: Program, q: Quote, book: tuple[Levels, Levels], contracts: int) -> list[SideQuote]:
     """Candidate quotes for one market: at most one per side, resting at the reference price.
 
     Quoting at the reference rather than the best price earns the same full
     weight while standing behind whatever is ahead in the queue.
-    `in_book` maps side -> (price, size) of our own orders already in this book (live mode).
     """
     tick = q.tick(q.mid if q.two_sided else 0.5)
     yes, no = book
-    if not yes or not no:
-        return []
     sy, sn = score_side(yes, prog.target, prog.discount, tick), score_side(no, prog.target, prog.discount, tick)
     if not (sy.qualifies and sn.qualifies):
         return []          # snapshot would not count; no reward to earn
@@ -203,9 +199,7 @@ def plan_market(prog: Program, q: Quote, book: tuple[Levels, Levels], contracts:
         other_best = (sn if side == "yes" else sy).best
         if price + other_best >= 1.0 - 1e-9:
             continue
-        mine = (in_book or {}).get(side)
-        share = (my_share(levels, prog.target, prog.discount, tick, mine[0], mine[1], True) if mine
-                 else my_share(levels, prog.target, prog.discount, tick, price, contracts, False))
+        share = my_share(levels, prog.target, prog.discount, tick, price, contracts, False)
         queue = sum(sz for p, sz in levels if abs(p - price) < 1e-9)
         # Each side carries half of the snapshot's total score of 2.
         out.append(SideQuote(prog.ticker, side, price, contracts, share, prog.reward_day * share / 2,
@@ -369,7 +363,7 @@ def rank(programs: dict[str, Program], quotes: dict[str, Quote], books: dict[str
         q, book = quotes.get(ticker), books.get(ticker)
         if q is None or book is None or market_reasons(prog, q, lp, now, ticker in committed):
             continue
-        for sq in plan_market(prog, q, book, lp.contracts_per_side, lp, now):
+        for sq in plan_market(prog, q, book, lp.contracts_per_side):
             have = int(held.get((ticker, "no" if sq.side == "yes" else "yes"), 0)) if lp.get("offer_out_positions") else 0
             if have >= 1:
                 out.append(closing_quote(sq, have, prog, q, book))

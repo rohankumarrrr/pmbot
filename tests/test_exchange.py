@@ -417,8 +417,8 @@ def test_kalshi_client_routes_gets_to_dedicated_read_hosts_and_writes_to_trading
                 if get_attempts == 1:
                     return httpx.Response(429, json={"error": {"code": "too_many_requests"}})
                 return httpx.Response(200, json={"balance": 10000})
-            if req.method == "GET" and req.url.path == f"{P}/exchange/status":
-                return httpx.Response(200, json={"exchange_active": True})
+            if req.method == "GET" and req.url.path == f"{P}/historical/cutoff":
+                return httpx.Response(200, json={"market_settled_ts": "2026-01-01T00:00:00Z"})
             if req.method == "POST" and req.url.path == f"{P}/portfolio/order_groups/create":
                 return httpx.Response(201, json={"order_group_id": "grp-1"})
             if req.method == "DELETE" and req.url.path == f"{P}/portfolio/events/orders/ord-1":
@@ -436,14 +436,14 @@ def test_kalshi_client_routes_gets_to_dedicated_read_hosts_and_writes_to_trading
         assert client.base_url == base_url
         assert client.read_base_url == expected_read_url
         assert client._read_http is not None
-        assert client.exchange_status() == {"exchange_active": True}
+        assert client.historical_cutoff() == {"market_settled_ts": "2026-01-01T00:00:00Z"}
         assert client.balance() == {"balance": 10000}
         assert client.create_order_group(10) == {"order_group_id": "grp-1"}
         assert client.cancel_order("ord-1") == {}
         client.close()
         assert client._http.is_closed and client._read_http.is_closed
         assert seen == [
-            ("GET", expected_read_url, f"{P}/exchange/status"),
+            ("GET", expected_read_url, f"{P}/historical/cutoff"),
             ("GET", expected_read_url, f"{P}/portfolio/balance"),
             ("GET", expected_read_url, f"{P}/portfolio/balance"),
             ("POST", base_url, f"{P}/portfolio/order_groups/create"),

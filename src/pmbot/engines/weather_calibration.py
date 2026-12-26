@@ -25,12 +25,15 @@ from typing import Any, Literal, Mapping, Sequence
 from .weather_anchor import (
     STATIONS_BY_ICAO,
     StationCalibration,
+    _quantile_sorted,
     climate_day_window_utc,
     ensemble_bracket_prob,
     fit_station_calibration,
 )
 
 Horizon = Literal["day_ahead", "morning", "midday"]
+MAX_MARKET_SPREAD = 0.25
+CONSENSUS_MAX_SPREAD_F = 2.0
 
 HORIZON_LOCAL_HOURS: dict[Horizon, float] = {
     "day_ahead": 0.0,
@@ -42,14 +45,10 @@ HORIZON_LOCAL_HOURS: dict[Horizon, float] = {
 @dataclass(frozen=True, slots=True)
 class EnsembleSnapshot:
     ts: float
-    icao: str
-    target_date: str
-    model: str
     members_f: tuple[float, ...]
     mean_f: float
     std_f: float
     p10_f: float
-    p50_f: float
     p90_f: float
 
 
@@ -94,24 +93,9 @@ def cutoff_ts_for_horizon(target_date: str, icao: str, horizon: Horizon) -> floa
     return day_start_utc + HORIZON_LOCAL_HOURS[horizon] * 3600.0
 
 
-def _quantile_sorted(vals: Sequence[float], q: float) -> float:
-    if not vals:
-        return 0.0
-    if len(vals) == 1:
-        return float(vals[0])
-    pos = max(0.0, min(1.0, q)) * (len(vals) - 1)
-    lo = int(math.floor(pos))
-    hi = min(len(vals) - 1, lo + 1)
-    frac = pos - lo
-    return float(vals[lo] * (1.0 - frac) + vals[hi] * frac)
-
-
 def _snapshot_from_members(
     *,
     ts: float,
-    icao: str,
-    target_date: str,
-    model: str,
     members: Sequence[float],
 ) -> EnsembleSnapshot:
     vals = sorted(float(x) for x in members)
@@ -120,14 +104,10 @@ def _snapshot_from_members(
     var_f = sum((x - mean_f) ** 2 for x in vals) / max(1, n - 1) if n > 1 else 0.0
     return EnsembleSnapshot(
         ts=ts,
-        icao=icao,
-        target_date=target_date,
-        model=model,
         members_f=tuple(vals),
         mean_f=mean_f,
         std_f=math.sqrt(var_f),
         p10_f=_quantile_sorted(vals, 0.10),
-        p50_f=_quantile_sorted(vals, 0.50),
         p90_f=_quantile_sorted(vals, 0.90),
     )
 
@@ -166,14 +146,10 @@ def select_point_in_time_ensembles(
             continue
         chosen[(icao, target_date, model)] = EnsembleSnapshot(
             ts=ts,
-            icao=icao,
-            target_date=target_date,
-            model=model,
             members_f=members,
             mean_f=float(row[4]),
             std_f=float(row[5]),
             p10_f=float(row[6]),
-            p50_f=float(row[7]),
             p90_f=float(row[8]),
         )
     return chosen
@@ -184,7 +160,6 @@ def select_point_in_time_market_mids(
     horizon: Horizon,
     *,
     max_target_date: str | None = None,
-    max_spread: float = 0.25,
 ) -> dict[str, float]:
     """Load latest strictly pre-cutoff Kalshi market mid per weather ticker."""
     sql = """
@@ -208,7 +183,7 @@ def select_point_in_time_market_mids(
         if bid is None or ask is None:
             continue
         bid_f, ask_f = float(bid), float(ask)
-        if not (0.0 <= bid_f <= ask_f <= 1.0) or (ask_f - bid_f) > max_spread:
+        if not (0.0 <= bid_f <= ask_f <= 1.0) or (ask_f - bid_f) > MAX_MARKET_SPREAD:
             continue
         if ts > cutoff_ts_for_horizon(target_date, icao, horizon):
             continue
@@ -288,9 +263,6 @@ def infer_realized_temp_f(
 
 def build_grand_ensemble_snapshots(
     snapshots: Mapping[tuple[str, str, str], EnsembleSnapshot],
-    *,
-    min_models: int = 2,
-    consensus_max_spread_f: float = 2.0,
 ) -> tuple[dict[tuple[str, str], EnsembleSnapshot], dict[tuple[str, str], EnsembleSnapshot]]:
     """Pool multi-system members into `grand_ensemble` and cross-system `grand_consensus`."""
     grouped: dict[tuple[str, str], list[EnsembleSnapshot]] = defaultdict(list)
@@ -300,7 +272,7 @@ def build_grand_ensemble_snapshots(
     grand: dict[tuple[str, str], EnsembleSnapshot] = {}
     consensus: dict[tuple[str, str], EnsembleSnapshot] = {}
     for (icao, target_date), items in grouped.items():
-        if len(items) < min_models:
+        if len(items) < 2:
             continue
         pooled: list[float] = []
         means: list[float] = []
@@ -309,22 +281,10 @@ def build_grand_ensemble_snapshots(
             pooled.extend(s.members_f)
             means.append(s.mean_f)
             latest_ts = max(latest_ts, s.ts)
-        gs = _snapshot_from_members(
-            ts=latest_ts,
-            icao=icao,
-            target_date=target_date,
-            model="grand_ensemble",
-            members=pooled,
-        )
+        gs = _snapshot_from_members(ts=latest_ts, members=pooled)
         grand[(icao, target_date)] = gs
-        if (max(means) - min(means)) <= consensus_max_spread_f + 1e-9:
-            consensus[(icao, target_date)] = _snapshot_from_members(
-                ts=latest_ts,
-                icao=icao,
-                target_date=target_date,
-                model="grand_consensus",
-                members=pooled,
-            )
+        if (max(means) - min(means)) <= CONSENSUS_MAX_SPREAD_F + 1e-9:
+            consensus[(icao, target_date)] = gs
     return grand, consensus
 
 
@@ -335,8 +295,6 @@ def evaluate_ensemble_calibration(
     horizon: Horizon,
     market_mids: Mapping[str, float] | None = None,
     observed_maxes: Mapping[tuple[str, str], float] | None = None,
-    kernel_sigma_f: float = 1.0,
-    consensus_max_spread_f: float = 2.0,
 ) -> tuple[list[ModelCalibrationSummary], dict[str, StationCalibration]]:
     """Score per-model & pooled Grand Ensemble accuracy, dispersion, Brier, and station calibration."""
     mids = market_mids or {}
@@ -352,14 +310,11 @@ def evaluate_ensemble_calibration(
         if val is not None:
             realized_by_cd[cd] = val
 
-    # Organize snapshots by model name (plus pooled grand_ensemble and grand_consensus)
     by_model: dict[str, dict[tuple[str, str], EnsembleSnapshot]] = defaultdict(dict)
     for (icao, target_date, model), snap in snapshots.items():
         by_model[model][(icao, target_date)] = snap
 
-    grand, consensus = build_grand_ensemble_snapshots(
-        snapshots, min_models=2, consensus_max_spread_f=consensus_max_spread_f
-    )
+    grand, consensus = build_grand_ensemble_snapshots(snapshots)
     if grand:
         by_model["grand_ensemble"] = grand
     if consensus:
@@ -395,7 +350,6 @@ def evaluate_ensemble_calibration(
                     mkt.strike_type,
                     mkt.floor_strike,
                     mkt.cap_strike,
-                    kernel_sigma_f=kernel_sigma_f,
                 )
                 bs = (p - y) ** 2
                 brier_all.append(bs)
@@ -437,7 +391,6 @@ def evaluate_ensemble_calibration(
             )
         )
 
-    # Fit per-station calibration using pooled grand_ensemble (or fallback to best available model)
     station_obs: dict[str, list[tuple[float, Sequence[float]]]] = defaultdict(list)
     station_source = grand if grand else (by_model.get("ecmwf_ifs025") or {})
     for (icao, target_date), snap in sorted(station_source.items()):

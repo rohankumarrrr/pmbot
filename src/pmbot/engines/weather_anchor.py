@@ -291,12 +291,8 @@ class MetarObservation:
 
 @dataclass(frozen=True, slots=True)
 class DailyObservationSummary:
-    icao: str
-    target_date: dt.date
     observed_max_f: float | None
     observed_min_f: float | None
-    latest_temp_f: float | None
-    latest_obs_ts: float | None
     obs_count: int
     has_24h_summary: bool
     total_precip_in: float
@@ -381,15 +377,9 @@ def summarize_climate_day(
                     min_candidates.append(obs.twenty_four_hour_min_f)
                     has_24h = True
 
-    icao = observations[0].icao if observations else ""
-    latest = in_day[-1] if in_day else None
     return DailyObservationSummary(
-        icao=icao,
-        target_date=target_date,
         observed_max_f=max(max_candidates) if max_candidates else None,
         observed_min_f=min(min_candidates) if min_candidates else None,
-        latest_temp_f=latest.temp_f if latest else None,
-        latest_obs_ts=latest.obs_ts if latest else None,
         obs_count=len(in_day),
         has_24h_summary=has_24h and not has_sensor_anomaly,
         total_precip_in=total_precip,
@@ -584,17 +574,12 @@ def _eval_discrete_bracket(bracket: WeatherBracket, cdf) -> float:
 class WeatherSignal:
     ticker: str
     event_ticker: str
-    series_ticker: str
     icao: str
-    strike_type: str
-    floor_strike: float | None
-    cap_strike: float | None
     fair_prob: float
     market_bid: float
     market_ask: float
     edge_vs_mid: float
     hard_bound_state: Literal["dead", "locked", "open"]
-    is_stale_quote: bool
     favorite_side: Literal["yes", "no"] | None
     favorite_maker_bid: float | None
     favorite_ev_per_contract: float
@@ -603,16 +588,11 @@ class WeatherSignal:
 
 @dataclass(frozen=True, slots=True)
 class WeatherEventReport:
-    event_ticker: str
-    series_ticker: str
     icao: str
     target_date: dt.date
     observed_max_f: float | None
-    observed_min_f: float | None
     forecast_rem_max_f: float | None
-    forecast_rem_min_f: float | None
     remaining_hours: float
-    sigma_f: float
     signals: list[WeatherSignal]
     has_sensor_anomaly: bool = False
     ladder_gap: float = 0.0
@@ -631,7 +611,6 @@ def evaluate_weather_event(
     *,
     now_ts: float,
     forecast_hourly: Sequence[tuple[float, float]] = (),
-    min_edge: float = 0.05,
     favorite_min_prob: float = 0.85,
     favorite_edge_margin: float = 0.02,
     cli_rounding_buffer_f: float = 0.5,
@@ -646,11 +625,10 @@ def evaluate_weather_event(
         forecast_problem = forecast_error or "no hourly forecast covers the rest of the day"
 
     signals: list[WeatherSignal] = []
-    used_sigma = 0.0
     ladder_gap = 0.0
 
     for b in brackets:
-        fair, bound, sigma = bracket_fair_probability(
+        fair, bound, _ = bracket_fair_probability(
             b,
             observed_max_f=summary.observed_max_f,
             observed_min_f=summary.observed_min_f,
@@ -662,19 +640,12 @@ def evaluate_weather_event(
             forecast_missing=forecast_problem is not None,
         )
         is_our_estimate = forecast_problem is None or bound.guaranteed_prob is not None
-        if sigma > used_sigma:
-            used_sigma = sigma
 
         edge = fair - b.mid
         if b.is_two_sided:
             gap = abs(edge)
             if gap > ladder_gap:
                 ladder_gap = gap
-        hard_violation = (
-            (bound.state == "dead" and b.yes_bid > 0.0)
-            or (bound.state == "locked" and 0.0 < b.yes_ask < 0.99)
-        )
-        is_stale = hard_violation or abs(edge) >= min_edge
 
         fav_side: Literal["yes", "no"] | None = None
         fav_bid: float | None = None
@@ -697,17 +668,12 @@ def evaluate_weather_event(
             WeatherSignal(
                 ticker=b.ticker,
                 event_ticker=b.event_ticker,
-                series_ticker=b.series_ticker,
                 icao=station.icao,
-                strike_type=b.strike_type,
-                floor_strike=b.floor_strike,
-                cap_strike=b.cap_strike,
                 fair_prob=fair,
                 market_bid=b.yes_bid,
                 market_ask=b.yes_ask,
                 edge_vs_mid=edge,
                 hard_bound_state=bound.state,
-                is_stale_quote=is_stale,
                 favorite_side=fav_side,
                 favorite_maker_bid=fav_bid,
                 favorite_ev_per_contract=fav_ev,
@@ -716,16 +682,11 @@ def evaluate_weather_event(
         )
 
     return WeatherEventReport(
-        event_ticker=brackets[0].event_ticker if brackets else "",
-        series_ticker=brackets[0].series_ticker if brackets else "",
         icao=station.icao,
         target_date=target_date,
         observed_max_f=summary.observed_max_f,
-        observed_min_f=summary.observed_min_f,
         forecast_rem_max_f=max(rem_temps) if rem_temps else None,
-        forecast_rem_min_f=min(rem_temps) if rem_temps else None,
         remaining_hours=remaining_hours,
-        sigma_f=used_sigma,
         signals=signals,
         has_sensor_anomaly=summary.has_sensor_anomaly,
         ladder_gap=ladder_gap,
@@ -905,7 +866,6 @@ def scan_live_weather(
     series_tickers: Sequence[str] = DEFAULT_LIVE_HIGH_SERIES,
     include_lip: bool = True,
     fetch_forecasts: bool = True,
-    min_edge: float = 0.05,
     favorite_min_prob: float = 0.85,
     cli_rounding_buffer_f: float = 0.5,
     merge_nws_realtime: bool = True,
@@ -995,7 +955,6 @@ def scan_live_weather(
                         now_ts=now_ts,
                         forecast_hourly=forecast_cache.get(station.icao) or (),
                         forecast_error=forecast_errors.get(station.icao),
-                        min_edge=min_edge,
                         favorite_min_prob=favorite_min_prob,
                         cli_rounding_buffer_f=cli_rounding_buffer_f,
                     )
@@ -1020,9 +979,7 @@ class EnsembleForecast:
     mean_f: float
     std_f: float
     p10_f: float
-    p25_f: float
     p50_f: float
-    p75_f: float
     p90_f: float
     min_f: float
     max_f: float
@@ -1088,9 +1045,7 @@ def parse_open_meteo_ensemble(
                     mean_f=round(mean_v, 3),
                     std_f=round(math.sqrt(var_v), 3),
                     p10_f=round(_quantile_sorted(vals, 0.10), 3),
-                    p25_f=round(_quantile_sorted(vals, 0.25), 3),
                     p50_f=round(_quantile_sorted(vals, 0.50), 3),
-                    p75_f=round(_quantile_sorted(vals, 0.75), 3),
                     p90_f=round(_quantile_sorted(vals, 0.90), 3),
                     min_f=round(vals[0], 3),
                     max_f=round(vals[-1], 3),

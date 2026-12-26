@@ -239,7 +239,6 @@ def test_a_pair_off_books_its_gain_when_it_pairs_and_leaves_the_rest_at_its_own_
     acct = account(ledger, "shadow", 100)
     assert acct.cash == pytest.approx(100 - 50 * 0.20 - 60 * 0.35 + 50)
     assert acct.realized == pytest.approx(50 * (1 - 0.20 - 0.35))
-    assert acct.equity_at_cost == pytest.approx(100 + acct.realized)
     ledger.execute("UPDATE markets SET result='no', status='finalized'")
     settled = account(ledger, "shadow", 100)
     assert settled.realized == pytest.approx(50 * (1 - 0.20 - 0.35) + 10 * (1 - 0.35))

@@ -27,8 +27,6 @@ def collect(ledger: Ledger, cfg) -> dict:
     mode = cfg.mode
     key = mode if mode == "shadow" else f"{mode}:v2"
     initial = float(cfg.bankroll_usd) if mode == "shadow" else ledger.get_state(f"initial_cash:{mode}")
-    strategy_of = {r["ticker"]: r["strategy"] for r in ledger.query(
-        "SELECT DISTINCT ticker, strategy FROM decisions WHERE mode=? AND action='order'", [mode])}
 
     held, settled_n, realized = [], 0, 0.0
     for p in positions(ledger, mode):
@@ -41,12 +39,12 @@ def collect(ledger: Ledger, cfg) -> dict:
             continue
         value, priced = position_value(ledger, p)
         held.append({"ticker": p.ticker, "side": p.side, "contracts": p.contracts, "cost": p.cost, "value": value,
-                     "priced": priced, "strategy": strategy_of.get(p.ticker, ""), **_title(ledger, p.ticker)})
+                     "priced": priced, **_title(ledger, p.ticker)})
     held.sort(key=lambda r: r["value"] - r["cost"])
 
     resting = []
     for o in ledger.query(
-            """SELECT o.ticker, o.side, o.price, o.contracts, o.created_ts, o.expires_ts, d.strategy, d.reasons, d.kind,
+            """SELECT o.ticker, o.side, o.price, o.contracts, o.created_ts, o.expires_ts, d.reasons, d.kind,
                       o.contracts - COALESCE((SELECT SUM(f.contracts) FROM fills f WHERE f.client_order_id = o.client_order_id), 0) AS remaining
                FROM orders o JOIN decisions d ON d.id = o.decision_id
                WHERE o.mode=? AND o.status IN ('resting','partial') ORDER BY o.price * o.contracts DESC""", [mode]):
@@ -55,7 +53,7 @@ def collect(ledger: Ledger, cfg) -> dict:
         resting.append({"ticker": o["ticker"], "side": o["side"], "price": o["price"], "contracts": o["remaining"],
                         # An offer on a held position pairs it off when it fills: nothing new at risk.
                         "at_risk": 0.0 if o["kind"] == "lp_close" else o["price"] * o["remaining"], "reward_day": reward, "created_ts": o["created_ts"],
-                        "expires_ts": o["expires_ts"], "strategy": o["strategy"], **_title(ledger, o["ticker"])})
+                        "expires_ts": o["expires_ts"], **_title(ledger, o["ticker"])})
 
     fills = [{"ts": f["ts"], "ticker": f["ticker"], "side": f["side"], "price": f["price"], "contracts": f["contracts"],
               "fee": f["fee"], **_title(ledger, f["ticker"])}
@@ -93,11 +91,10 @@ def collect(ledger: Ledger, cfg) -> dict:
 
     events = [dict(r) for r in ledger.query("SELECT ts, kind, substr(detail, 1, 220) AS detail FROM risk_events ORDER BY id DESC LIMIT 12")]
     peak = ledger.get_state(f"peak_equity:{key}")
-    day_open = ledger.get_state(f"day_open_equity:{key}:{time.strftime('%Y-%m-%d', time.gmtime())}")
     return {
         "mode": mode, "generated_ts": int(time.time()), "last_cycle_ts": ledger.get_state(f"lp_last_step:{mode}"),
         "halted": ledger.get_state(f"halted:{mode}"), "initial": initial, "latest": latest,
-        "peak": peak, "day_open": day_open, "max_drawdown": cfg.risk.max_drawdown, "daily_loss_limit": cfg.risk.daily_loss_limit,
+        "peak": peak, "max_drawdown": cfg.risk.max_drawdown,
         "positions": held, "settled_positions": settled_n, "realized": realized,
         "resting": resting, "fills": fills, "fills_total": n_fills, "events": events, "series": series,
         "controls": controls,
@@ -126,8 +123,6 @@ PAGE = r"""<!doctype html>
 @media (prefers-color-scheme:dark){:root:where(:not([data-theme="light"])) .viz-root{color-scheme:dark;--plane:#0d0d0d;--surface:#1a1a19;
   --ink:#f0efec;--ink2:#c3c2b7;--muted:#898781;--grid:#2c2c2a;--axis:#383835;--border:rgba(255,255,255,.10);--s1:#3987e5;--s2:#d95926;
   --up:#0ca30c;--down:#e66767;--wash:rgba(255,255,255,.05)}}
-:root[data-theme="dark"] .viz-root{color-scheme:dark;--plane:#0d0d0d;--surface:#1a1a19;--ink:#f0efec;--ink2:#c3c2b7;--muted:#898781;
-  --grid:#2c2c2a;--axis:#383835;--border:rgba(255,255,255,.10);--s1:#3987e5;--s2:#d95926;--up:#0ca30c;--down:#e66767;--wash:rgba(255,255,255,.05)}
 *{box-sizing:border-box}
 body{margin:0}
 .viz-root{background:var(--plane);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;min-height:100vh;padding:24px}

@@ -9,7 +9,6 @@ import pytest
 from pmbot.kalshi.sbe import (
     SCHEMA_ID,
     SCHEMA_VERSION,
-    TEMPLATE_BLOCK_LENGTHS,
     BatchQuoteAcceptedEvent,
     BatchQuoteAcceptedItem,
     BatchQuoteCreatedEvent,
@@ -48,6 +47,32 @@ UUID_A = UUID("11223344-5566-7788-99aa-bbccddeeff00")
 UUID_B = UUID("ffeeddcc-bbaa-9988-7766-554433221100")
 HASH_A = bytes(range(32))
 HASH_B = bytes(range(32, 64))
+SPEC_BLOCK_LENGTHS: dict[int, int] = {
+    1: 57,
+    2: 75,
+    3: 83,
+    4: 68,
+    5: 118,
+    6: 121,
+    7: 173,
+    8: 105,
+    9: 50,
+    16: 95,
+    17: 94,
+    18: 160,
+    19: 158,
+    20: 117,
+    21: 77,
+    22: 76,
+    23: 85,
+    24: 63,
+    25: 118,
+    26: 85,
+    27: 85,
+    32: 78,
+    33: 57,
+    34: 57,
+}
 
 
 def _hdr(block_length: int, template_id: int, schema_id: int = SCHEMA_ID, version: int = SCHEMA_VERSION) -> bytes:
@@ -64,42 +89,13 @@ def _group(block_length: int, count: int) -> bytes:
 
 
 def _frame(template_id: int, fixed: bytes, tail: bytes = b"", *, extra_fixed: bytes = b"") -> bytes:
+    assert len(fixed) == SPEC_BLOCK_LENGTHS[template_id]
     block = fixed + extra_fixed
     return _hdr(len(block), template_id) + block + tail
 
 
 def _f64_bits(value: float) -> int:
     return struct.unpack("<q", struct.pack("<d", value))[0]
-
-
-def test_template_block_lengths_match_spec():
-    expected = {
-        1: 57,
-        2: 75,
-        3: 83,
-        4: 68,
-        5: 118,
-        6: 121,
-        7: 173,
-        8: 105,
-        9: 50,
-        16: 95,
-        17: 94,
-        18: 160,
-        19: 158,
-        20: 117,
-        21: 77,
-        22: 76,
-        23: 85,
-        24: 63,
-        25: 118,
-        26: 85,
-        27: 85,
-        32: 78,
-        33: 57,
-        34: 57,
-    }
-    assert TEMPLATE_BLOCK_LENGTHS == expected
 
 
 def test_decode_orderbook_snapshot_and_absent_market_id():

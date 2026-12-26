@@ -97,15 +97,8 @@ class TickBuffer:
         while self._ticks and self._ticks[0].ts < cutoff:
             self._ticks.popleft()
 
-    def extend(self, ticks: Sequence[Tick]) -> None:
-        for tick in sorted(ticks, key=lambda item: item.ts):
-            self.push(tick.ts, tick.price)
-
     def latest(self) -> Tick | None:
         return self._ticks[-1] if self._ticks else None
-
-    def samples_in_window(self, start_ts: float, end_ts: float) -> list[Tick]:
-        return [tick for tick in self._ticks if start_ts <= tick.ts <= end_ts]
 
     def realized_vol_annualized(
         self,
@@ -289,34 +282,6 @@ def digital_call_prob(
     return _dist_cdf(d2, df)
 
 
-def digital_range_prob(
-    spot: float,
-    floor_strike: float | None,
-    cap_strike: float | None,
-    strike_type: str,
-    tau_sec: float,
-    sigma: float,
-    *,
-    drift: float = 0.0,
-    df: float | None = None,
-) -> float:
-    if strike_type in ("greater", "greater_or_equal"):
-        if floor_strike is None:
-            raise ValueError("floor_strike required for greater strike_type")
-        return digital_call_prob(spot, floor_strike, tau_sec, sigma, drift=drift, df=df)
-    if strike_type in ("less", "less_or_equal"):
-        if cap_strike is None:
-            raise ValueError("cap_strike required for less strike_type")
-        return 1.0 - digital_call_prob(spot, cap_strike, tau_sec, sigma, drift=drift, df=df)
-    if strike_type == "between":
-        if floor_strike is None or cap_strike is None:
-            raise ValueError("floor_strike and cap_strike required for between strike_type")
-        p_low = digital_call_prob(spot, floor_strike, tau_sec, sigma, drift=drift, df=df)
-        p_high = digital_call_prob(spot, cap_strike, tau_sec, sigma, drift=drift, df=df)
-        return max(0.0, min(1.0, p_low - p_high))
-    raise ValueError(f"unsupported strike_type: {strike_type!r}")
-
-
 def digital_delta(
     spot: float,
     strike: float,
@@ -339,246 +304,6 @@ def delta_cancel_threshold_usd(delta: float, max_fair_move: float = 0.01) -> flo
     if abs_delta < 1e-12:
         return math.inf
     return max_fair_move / abs_delta
-
-
-def twap_remaining_average_variance(
-    spot: float,
-    sigma: float,
-    remaining_samples: int,
-    sample_dt_sec: float = 1.0,
-    pre_window_sec: float = 0.0,
-) -> float:
-    if spot <= 0.0:
-        raise ValueError(f"non-positive spot: {spot}")
-    if sigma < 0.0:
-        raise ValueError(f"negative sigma: {sigma}")
-    if remaining_samples < 0:
-        raise ValueError(f"negative remaining_samples: {remaining_samples}")
-    if pre_window_sec < 0.0:
-        raise ValueError(f"negative pre_window_sec: {pre_window_sec}")
-    if remaining_samples == 0 or sigma == 0.0:
-        return 0.0
-    m = remaining_samples
-    spot_var_per_sec = (spot * sigma) ** 2 / YEAR_SEC
-    in_window = spot_var_per_sec * sample_dt_sec * ((m + 1) * (2 * m + 1) / (6.0 * m))
-    pre_window = spot_var_per_sec * pre_window_sec
-    return pre_window + in_window
-
-
-def twap_full_average_variance(
-    spot: float,
-    sigma: float,
-    observed_samples: int,
-    total_samples: int = 60,
-    sample_dt_sec: float = 1.0,
-    pre_window_sec: float = 0.0,
-) -> float:
-    if total_samples <= 0:
-        raise ValueError(f"non-positive total_samples: {total_samples}")
-    if not (0 <= observed_samples <= total_samples):
-        raise ValueError(f"observed_samples={observed_samples} out of [0, {total_samples}]")
-    remaining = total_samples - observed_samples
-    if remaining == 0:
-        return 0.0
-    var_rem = twap_remaining_average_variance(
-        spot,
-        sigma,
-        remaining,
-        sample_dt_sec=sample_dt_sec,
-        pre_window_sec=pre_window_sec,
-    )
-    weight = remaining / total_samples
-    return weight * weight * var_rem
-
-
-@dataclass(frozen=True, slots=True)
-class TwapLockInResult:
-    prob_yes: float
-    expected_twap: float
-    required_remaining_avg: float | None
-    remaining_avg_std: float
-    full_twap_std: float
-    observed_samples: int
-    remaining_samples: int
-    locked_outcome: Literal["yes", "no"] | None
-    delta: float
-    delta_cancel_usd: float
-
-
-def _twap_above_prob(
-    spot: float,
-    threshold: float,
-    sigma: float,
-    sum_locked: float,
-    observed_samples: int,
-    total_samples: int,
-    *,
-    strict_greater: bool,
-    sample_dt_sec: float,
-    pre_window_sec: float,
-    df: float | None,
-) -> tuple[float, float | None, float, float, Literal["yes", "no"] | None, float]:
-    remaining = total_samples - observed_samples
-    if remaining == 0:
-        realized = sum_locked / total_samples
-        won = realized > threshold if strict_greater else realized >= threshold
-        return (1.0 if won else 0.0), None, 0.0, 0.0, ("yes" if won else "no"), 0.0
-
-    req_rem = (total_samples * threshold - sum_locked) / remaining
-    var_rem = twap_remaining_average_variance(
-        spot,
-        sigma,
-        remaining,
-        sample_dt_sec=sample_dt_sec,
-        pre_window_sec=pre_window_sec,
-    )
-    std_rem = math.sqrt(var_rem)
-    std_full = (remaining / total_samples) * std_rem
-
-    if req_rem <= 0.0:
-        return 1.0, req_rem, std_rem, std_full, "yes", 0.0
-
-    if std_rem <= 0.0:
-        won = spot > req_rem if strict_greater else spot >= req_rem
-        return (1.0 if won else 0.0), req_rem, 0.0, 0.0, None, 0.0
-
-    z = (spot - req_rem) / std_rem
-    prob = _dist_cdf(z, df)
-    delta = _dist_pdf(z, df) / std_rem
-    return prob, req_rem, std_rem, std_full, None, delta
-
-
-def price_twap_settlement(
-    spot: float,
-    strike: float,
-    sigma: float,
-    sum_locked: float,
-    observed_samples: int,
-    total_samples: int = 60,
-    *,
-    strike_type: str = "greater",
-    cap_strike: float | None = None,
-    sample_dt_sec: float = 1.0,
-    pre_window_sec: float = 0.0,
-    df: float | None = None,
-    max_fair_move: float = 0.01,
-) -> TwapLockInResult:
-    if total_samples <= 0:
-        raise ValueError(f"non-positive total_samples: {total_samples}")
-    if not (0 <= observed_samples <= total_samples):
-        raise ValueError(f"observed_samples={observed_samples} out of [0, {total_samples}]")
-    if sum_locked < 0.0:
-        raise ValueError(f"negative sum_locked: {sum_locked}")
-    remaining = total_samples - observed_samples
-    expected_twap = (sum_locked + remaining * spot) / total_samples
-
-    if strike_type in ("greater", "greater_or_equal"):
-        prob, req_rem, std_rem, std_full, locked, delta = _twap_above_prob(
-            spot,
-            strike,
-            sigma,
-            sum_locked,
-            observed_samples,
-            total_samples,
-            strict_greater=(strike_type == "greater"),
-            sample_dt_sec=sample_dt_sec,
-            pre_window_sec=pre_window_sec,
-            df=df,
-        )
-        return TwapLockInResult(
-            prob_yes=prob,
-            expected_twap=expected_twap,
-            required_remaining_avg=req_rem,
-            remaining_avg_std=std_rem,
-            full_twap_std=std_full,
-            observed_samples=observed_samples,
-            remaining_samples=remaining,
-            locked_outcome=locked,
-            delta=delta,
-            delta_cancel_usd=delta_cancel_threshold_usd(delta, max_fair_move),
-        )
-
-    if strike_type in ("less", "less_or_equal"):
-        p_above, req_rem, std_rem, std_full, locked_above, delta_above = _twap_above_prob(
-            spot,
-            strike,
-            sigma,
-            sum_locked,
-            observed_samples,
-            total_samples,
-            strict_greater=(strike_type == "less_or_equal"),
-            sample_dt_sec=sample_dt_sec,
-            pre_window_sec=pre_window_sec,
-            df=df,
-        )
-        locked: Literal["yes", "no"] | None = None
-        if locked_above == "yes":
-            locked = "no"
-        elif locked_above == "no":
-            locked = "yes"
-        delta = -delta_above
-        return TwapLockInResult(
-            prob_yes=1.0 - p_above,
-            expected_twap=expected_twap,
-            required_remaining_avg=req_rem,
-            remaining_avg_std=std_rem,
-            full_twap_std=std_full,
-            observed_samples=observed_samples,
-            remaining_samples=remaining,
-            locked_outcome=locked,
-            delta=delta,
-            delta_cancel_usd=delta_cancel_threshold_usd(delta, max_fair_move),
-        )
-
-    if strike_type == "between":
-        if cap_strike is None:
-            raise ValueError("cap_strike required for between strike_type")
-        p_low, req_low, std_rem, std_full, _, d_low = _twap_above_prob(
-            spot,
-            strike,
-            sigma,
-            sum_locked,
-            observed_samples,
-            total_samples,
-            strict_greater=False,
-            sample_dt_sec=sample_dt_sec,
-            pre_window_sec=pre_window_sec,
-            df=df,
-        )
-        p_high, _, _, _, locked_high, d_high = _twap_above_prob(
-            spot,
-            cap_strike,
-            sigma,
-            sum_locked,
-            observed_samples,
-            total_samples,
-            strict_greater=True,
-            sample_dt_sec=sample_dt_sec,
-            pre_window_sec=pre_window_sec,
-            df=df,
-        )
-        prob = max(0.0, min(1.0, p_low - p_high))
-        locked_between: Literal["yes", "no"] | None = None
-        if remaining == 0:
-            locked_between = "yes" if prob > 0.5 else "no"
-        elif locked_high == "yes":
-            locked_between = "no"
-            prob = 0.0
-        delta = d_low - d_high
-        return TwapLockInResult(
-            prob_yes=prob,
-            expected_twap=expected_twap,
-            required_remaining_avg=req_low,
-            remaining_avg_std=std_rem,
-            full_twap_std=std_full,
-            observed_samples=observed_samples,
-            remaining_samples=remaining,
-            locked_outcome=locked_between,
-            delta=delta,
-            delta_cancel_usd=delta_cancel_threshold_usd(delta, max_fair_move),
-        )
-
-    raise ValueError(f"unsupported strike_type: {strike_type!r}")
 
 
 def implied_vol_digital(
@@ -638,21 +363,6 @@ class CryptoMarketQuote:
 
 
 @dataclass(frozen=True, slots=True)
-class StrikeAnomaly:
-    kind: Literal[
-        "monotonicity_arb",
-        "monotonicity_mid",
-        "partition_bid_sum",
-        "partition_ask_sum",
-        "butterfly_kink",
-    ]
-    event_ticker: str
-    tickers: tuple[str, ...]
-    edge_usd: float
-    description: str
-
-
-@dataclass(frozen=True, slots=True)
 class LipQuoteOpportunity:
     ticker: str
     event_ticker: str
@@ -681,101 +391,7 @@ class EventVolSurface:
     realized_vol: float | None
     atm_implied_vol: float | None
     strike_vols: dict[float, float]
-    anomalies: list[StrikeAnomaly]
     opportunities: list[LipQuoteOpportunity]
-
-
-def check_strike_consistency(
-    quotes: Sequence[CryptoMarketQuote],
-    *,
-    max_butterfly_kink: float = 0.05,
-) -> list[StrikeAnomaly]:
-    anomalies: list[StrikeAnomaly] = []
-    by_event: dict[str, list[CryptoMarketQuote]] = {}
-    for q in quotes:
-        by_event.setdefault(q.event_ticker, []).append(q)
-
-    for event_ticker, group in by_event.items():
-        greater_quotes = sorted(
-            (q for q in group if q.strike_type in ("greater", "greater_or_equal") and q.floor_strike is not None),
-            key=lambda item: float(item.floor_strike or 0.0),
-        )
-        for lower, higher in zip(greater_quotes, greater_quotes[1:]):
-            if lower.yes_ask > 0.0 and higher.yes_bid > lower.yes_ask + 1e-9:
-                edge = higher.yes_bid - lower.yes_ask
-                anomalies.append(
-                    StrikeAnomaly(
-                        kind="monotonicity_arb",
-                        event_ticker=event_ticker,
-                        tickers=(lower.ticker, higher.ticker),
-                        edge_usd=edge,
-                        description=(
-                            f"ask({lower.floor_strike})={lower.yes_ask:.4f} < "
-                            f"bid({higher.floor_strike})={higher.yes_bid:.4f}"
-                        ),
-                    )
-                )
-            elif lower.is_two_sided and higher.is_two_sided and higher.mid > lower.mid + 1e-9:
-                anomalies.append(
-                    StrikeAnomaly(
-                        kind="monotonicity_mid",
-                        event_ticker=event_ticker,
-                        tickers=(lower.ticker, higher.ticker),
-                        edge_usd=higher.mid - lower.mid,
-                        description=(
-                            f"mid({lower.floor_strike})={lower.mid:.4f} < "
-                            f"mid({higher.floor_strike})={higher.mid:.4f}"
-                        ),
-                    )
-                )
-
-        liquid_greater = [q for q in greater_quotes if q.is_two_sided and 0.02 <= q.mid <= 0.98]
-        for q1, q2, q3 in zip(liquid_greater, liquid_greater[1:], liquid_greater[2:]):
-            k1 = float(q1.floor_strike or 0.0)
-            k2 = float(q2.floor_strike or 0.0)
-            k3 = float(q3.floor_strike or 0.0)
-            if not (k1 < k2 < k3):
-                continue
-            weight = (k2 - k1) / (k3 - k1)
-            interp = q1.mid + weight * (q3.mid - q1.mid)
-            kink = abs(q2.mid - interp)
-            if kink > max_butterfly_kink and (q2.mid > q1.mid or q2.mid < q3.mid or kink > max(q1.spread, q2.spread, q3.spread) + max_butterfly_kink):
-                anomalies.append(
-                    StrikeAnomaly(
-                        kind="butterfly_kink",
-                        event_ticker=event_ticker,
-                        tickers=(q1.ticker, q2.ticker, q3.ticker),
-                        edge_usd=kink,
-                        description=f"mid({k2})={q2.mid:.4f} vs linear_interp={interp:.4f}",
-                    )
-                )
-
-        has_partition = any(q.strike_type == "between" for q in group)
-        if has_partition and len(group) >= 3:
-            bid_sum = sum(q.yes_bid for q in group)
-            ask_sum = sum(q.yes_ask for q in group if q.yes_ask > 0.0)
-            if bid_sum > 1.0 + 1e-6:
-                anomalies.append(
-                    StrikeAnomaly(
-                        kind="partition_bid_sum",
-                        event_ticker=event_ticker,
-                        tickers=tuple(q.ticker for q in group),
-                        edge_usd=bid_sum - 1.0,
-                        description=f"sum(yes_bid)={bid_sum:.4f} > 1.0",
-                    )
-                )
-            if all(q.yes_ask > 0.0 for q in group) and ask_sum < 1.0 - 1e-6:
-                anomalies.append(
-                    StrikeAnomaly(
-                        kind="partition_ask_sum",
-                        event_ticker=event_ticker,
-                        tickers=tuple(q.ticker for q in group),
-                        edge_usd=1.0 - ask_sum,
-                        description=f"sum(yes_ask)={ask_sum:.4f} < 1.0",
-                    )
-                )
-
-    return anomalies
 
 
 def fetch_constituent_spot(
@@ -885,7 +501,6 @@ def evaluate_event_surface(
         atm_iv = statistics.median(v for _, v in near_atm)
 
     sigma_model = realized_vol if realized_vol is not None else atm_iv
-    anomalies = check_strike_consistency(quotes)
     opportunities: list[LipQuoteOpportunity] = []
 
     if sigma_model is not None and tau_sec > 0.0:
@@ -929,7 +544,6 @@ def evaluate_event_surface(
         realized_vol=realized_vol,
         atm_implied_vol=atm_iv,
         strike_vols=strike_vols,
-        anomalies=anomalies,
         opportunities=opportunities,
     )
 

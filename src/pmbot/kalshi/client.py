@@ -209,9 +209,6 @@ class KalshiClient:
 
     # --- public market data ------------------------------------------------
 
-    def exchange_status(self) -> dict:
-        return self.get("/exchange/status")
-
     def series_list(self, **params) -> list[dict]:
         return self.get("/series", **params)["series"]
 
@@ -229,9 +226,6 @@ class KalshiClient:
     def market(self, ticker: str) -> dict:
         return self.get(f"/markets/{ticker}")["market"]
 
-    def orderbook(self, ticker: str, depth: int = 10) -> dict:
-        return self.get(f"/markets/{ticker}/orderbook", depth=depth)
-
     def trades(self, historical: bool = False, **params) -> Iterator[dict]:
         params.setdefault("limit", 1000)
         path = "/historical/trades" if historical else "/markets/trades"
@@ -239,9 +233,6 @@ class KalshiClient:
 
     def historical_cutoff(self) -> dict:
         return self.get("/historical/cutoff")
-
-    def incentive_programs(self, **params) -> Iterator[dict]:
-        return self.paginate("/incentive_programs", "incentive_programs", **params)
 
     # --- portfolio (signed) ------------------------------------------------
 
@@ -261,9 +252,6 @@ class KalshiClient:
 
     def fills(self, **params) -> Iterator[dict]:
         return self.paginate("/portfolio/fills", "fills", auth=True, **self._own(params))
-
-    def settlements(self, **params) -> Iterator[dict]:
-        return self.paginate("/portfolio/settlements", "settlements", auth=True, **self._own(params))
 
     # --- orders (signed, V2) -----------------------------------------------
 

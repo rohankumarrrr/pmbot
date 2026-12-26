@@ -20,10 +20,6 @@ class Candidate:
     listing_age_days: float
     days_to_close: float
 
-    @property
-    def tickers(self) -> list[str]:
-        return [q.ticker for q in self.quotes]
-
 
 def market_reasons(q: Quote, u, now: float | None = None) -> list[str]:
     """Why a market is out of the universe; empty list means it is in."""
@@ -73,6 +69,5 @@ def candidates(quotes: list[Quote], u, now: float | None = None) -> list[Candida
             listing_age_days=(now - min(q.open_ts or now for q in qs)) / DAY,
             days_to_close=(min(q.close_ts for q in qs) - now) / DAY,
         ))
-    fresh = u.prefer_listing_age_days
-    out.sort(key=lambda c: (c.listing_age_days > fresh, c.listing_age_days))
+    out.sort(key=lambda c: c.listing_age_days)
     return out
