@@ -1317,7 +1317,7 @@ class SBEDemoGateRunner:
         return min(cash, budget)
 
     def _room_beside_crypto_quotes(self) -> float:
-        resting = sum(o.price * o.remaining for o in self.live_orders.values() if not o.closing)
+        resting = sum(o.price * o.remaining for o in (*self.live_orders.values(), *self._being_sent.values()) if not o.closing)
         return min(self._room(0), self._shard_balances.get(0, 0.0) - resting - self.cfg.min_free_cash_usd)
 
     def _record_fill_inventory(
@@ -1906,8 +1906,7 @@ class SBEDemoGateRunner:
                 balances = await asyncio.to_thread(self._refresh_balances_sync)
                 self._keep_balances(balances, read_from)
                 active_lp = [o for o in self.live_orders.values() if o.engine == "lip" and not o.closing]
-                deployable = self._room_beside_crypto_quotes()
-                if len(active_lp) < self.cfg.max_lp_quotes and deployable >= 0.50 and self._exchange_was_read():
+                if len(active_lp) < self.cfg.max_lp_quotes and self._room_beside_crypto_quotes() >= 0.50 and self._exchange_was_read():
                     if self._allow_prod:
                         accrual_snap = tuple(self._lp_accrual_entries)
                         programs, cands = await asyncio.to_thread(
@@ -1919,21 +1918,26 @@ class SBEDemoGateRunner:
                     else:
                         demo_cands = await asyncio.to_thread(self._select_demo_lip_candidates_sync)
                         cands = [(t, s, p, q, sc, 0.0) for t, s, p, q, sc in demo_cands]
+                    active_lp = [o for o in self.live_orders.values() if o.engine == "lip" and not o.closing]
                     held_tickers = {o.ticker for o in self.live_orders.values()} | self._markets_not_to_open()
                     fam_counts = self._lp_family_counts(active_lp)
                     new_tickers: list[str] = []
-                    spent_this_pass = 0.0
                     for ticker, side, price, qty, _, queue_ahead in cands:
-                        if len(active_lp) >= self.cfg.max_lp_quotes:
+                        if sum(1 for o in self.live_orders.values() if o.engine == "lip" and not o.closing) >= self.cfg.max_lp_quotes:
                             break
-                        if ticker in held_tickers or self.shield.is_ticker_cooling(ticker) or self.shield.is_family_cooling(ticker):
+                        if (
+                            ticker in held_tickers
+                            or ticker in self._markets_not_to_open()
+                            or any(o.ticker == ticker for o in (*self.live_orders.values(), *self._being_sent.values()))
+                            or self.shield.is_ticker_cooling(ticker)
+                            or self.shield.is_family_cooling(ticker)
+                        ):
                             continue
                         fam = self.shield.family_of(ticker)
                         fam_counts[fam] |= {t for t in self._markets_maybe_held() if self.shield.family_of(t) == fam}
                         if self._allow_prod and ticker not in fam_counts[fam] and len(fam_counts[fam]) >= self.cfg.lp_max_markets_per_family:
                             continue
-                        risk = price * qty
-                        if spent_this_pass + risk > deployable:
+                        if price * qty > self._room_beside_crypto_quotes() + EPS:
                             continue
                         lo = await self._place_live_order(
                             engine="lip",
@@ -1946,10 +1950,8 @@ class SBEDemoGateRunner:
                             initial_queue_ahead=queue_ahead,
                         )
                         if lo is not None:
-                            active_lp.append(lo)
                             held_tickers.add(ticker)
                             fam_counts[fam].add(ticker)
-                            spent_this_pass += risk
                             if ticker not in self._subscribed_tickers:
                                 new_tickers.append(ticker)
                         elif self._last_place_error_status in RETRY_STATUS:
@@ -2140,20 +2142,21 @@ class SBEDemoGateRunner:
                     self.weather_signals_evaluated += len(cands)
                     if not self._exchange_was_read():
                         cands = []
-                    deployable = self._room_beside_crypto_quotes()
-                    active_wth = [o for o in self.live_orders.values() if o.engine == "wth" and not o.closing]
                     held_tickers = {o.ticker for o in self.live_orders.values()} | self._markets_not_to_open()
-                    spent = 0.0
                     new_tickers: list[str] = []
                     for sig, side, price, ev in cands:
-                        if len(active_wth) >= self.cfg.weather_max_quotes:
+                        if sum(1 for o in self.live_orders.values() if o.engine == "wth" and not o.closing) >= self.cfg.weather_max_quotes:
                             break
-                        if sig.ticker in held_tickers:
+                        if (
+                            sig.ticker in held_tickers
+                            or sig.ticker in self._markets_not_to_open()
+                            or any(o.ticker == sig.ticker for o in (*self.live_orders.values(), *self._being_sent.values()))
+                        ):
                             continue
                         if self._event_places_used(sig.event_ticker) >= self.cfg.weather_max_quotes_per_event:
                             continue
                         qty = float(min(self.cfg.contracts_per_side, int(self.cfg.max_quote_usd / max(price, 0.01))))
-                        if qty < self.cfg.min_contracts or (spent + price * qty) > deployable:
+                        if qty < self.cfg.min_contracts or price * qty > self._room_beside_crypto_quotes() + EPS:
                             continue
                         lo = await self._place_live_order(
                             engine="wth",
@@ -2165,9 +2168,7 @@ class SBEDemoGateRunner:
                             exchange_index=0,
                         )
                         if lo is not None:
-                            active_wth.append(lo)
                             held_tickers.add(sig.ticker)
-                            spent += price * qty
                             self.weather_orders_placed += 1
                             if sig.ticker not in self._subscribed_tickers:
                                 new_tickers.append(sig.ticker)
