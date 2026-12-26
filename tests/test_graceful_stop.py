@@ -85,8 +85,10 @@ class FakeExchange:
         raise AssertionError(f"unexpected request {method} {path}")
 
     def cancel_entry(self, item: dict) -> dict:
+        if not item.get("order_id"):
+            return {"order_id": "", "error": {"code": "At_least_one_identifier_must_be_provided"}}
         for order_id, order in self.resting.items():
-            if item.get("order_id") == order_id or item.get("client_order_id") == order["client_order_id"]:
+            if item.get("order_id") == order_id:
                 if order.get("exchange_index", 0) == 0 or item.get("market_ticker") == order["ticker"]:
                     del self.resting[order_id]
                     return {
@@ -95,6 +97,19 @@ class FakeExchange:
                         "reduced_by": order.get("count", "2.00"),
                     }
         return {"order_id": item.get("order_id"), "error": {"code": "not_found"}}
+
+    def lookup_orders(self, orders) -> tuple[dict[str, dict[str, dict]], list[str]]:
+        read: dict[str, dict[str, dict]] = {o.ticker: {} for o in orders}
+        for order_id, order in self.resting.items():
+            if order["ticker"] in read:
+                read[order["ticker"]][order["client_order_id"]] = {
+                    "order_id": order_id,
+                    "client_order_id": order["client_order_id"],
+                    "ticker": order["ticker"],
+                    "status": "resting",
+                    "fill_count_fp": "0.00",
+                }
+        return read, []
 
     def sent_cancels(self) -> list[tuple[str, str]]:
         return [c for c in self.calls if c[0] == "DELETE" or c[1].endswith("/trigger")]
@@ -172,7 +187,9 @@ def _demo_runner(tmp_path, exchange: FakeExchange, candidates: int = 0, **cfg) -
     )
     client = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
     runner = SBEDemoGateRunner(config, sync_client=client, executor=_executor(exchange, pem))
-    return _with_offline_reads(runner, candidates)
+    runner = _with_offline_reads(runner, candidates)
+    runner._look_up_orders_sync = exchange.lookup_orders
+    return runner
 
 
 def _add_resting(
@@ -295,7 +312,7 @@ def test_group_trigger_makes_the_exchange_refuse_the_order_under_way(tmp_path):
 
 
 @pytest.mark.parametrize("failure", ["timeout", "504"])
-def test_order_that_was_never_answered_is_cancelled_by_client_id(tmp_path, failure):
+def test_order_that_was_never_answered_is_resolved_and_cancelled_by_order_id(tmp_path, failure):
     exchange = FakeExchange()
     exchange.groups_work = False
 
@@ -315,7 +332,7 @@ def test_order_that_was_never_answered_is_cancelled_by_client_id(tmp_path, failu
 
     asyncio.run(scenario())
     cid = exchange.placed[0]["client_order_id"]
-    assert exchange.cancel_batches == [[{"client_order_id": cid, "market_ticker": "KXFAKE0-T1"}]]
+    assert exchange.cancel_batches == [[{"order_id": "ex-1", "market_ticker": "KXFAKE0-T1"}]]
     assert exchange.resting == {}
     assert _statuses(tmp_path / "stop.sqlite") == {cid: "cancelled"}
 
@@ -327,6 +344,7 @@ def test_a_stop_does_not_take_not_found_as_proof_for_an_order_it_only_just_sent(
     exchange = FakeExchange()
     exchange.groups_work = False
     on_its_way: list[tuple[str, dict]] = []
+    lookups = 0
 
     async def scenario() -> None:
         runner = _demo_runner(tmp_path, exchange, candidates=1)
@@ -340,18 +358,24 @@ def test_a_stop_does_not_take_not_found_as_proof_for_an_order_it_only_just_sent(
                 raise httpx.ReadTimeout("no answer")
             return httpx.Response(504, text="gateway timeout")
 
-        def book_after_answering(orders: list[dict]) -> httpx.Response:
-            answer = httpx.Response(200, json={"orders": [exchange.cancel_entry(item) for item in orders]})
+        def lookup_then_book_late(orders):
+            nonlocal lookups
+            lookups += 1
+            answer = exchange.lookup_orders(orders)
             if books_late and on_its_way:
                 exchange.resting.update([on_its_way.pop()])
             return answer
 
         exchange.after_accept = stop_then_no_verdict
-        exchange.cancel_override = book_after_answering
+        runner._look_up_orders_sync = lookup_then_book_late
         await runner.run()
 
     asyncio.run(scenario())
-    assert exchange.resting == {} and len(exchange.cancel_batches) > 1
+    assert exchange.resting == {} and lookups > 1
+    if books_late:
+        assert exchange.cancel_batches == [[{"order_id": "ex-1", "market_ticker": "KXFAKE0-T1"}]]
+    else:
+        assert exchange.cancel_batches == []
     assert set(_statuses(tmp_path / "stop.sqlite").values()) == {"cancelled" if books_late else "unanswered"}
 
 
@@ -626,50 +650,90 @@ def test_live_runner_stop_covers_both_shard_groups(tmp_path):
 def test_only_confirmed_orders_are_closed_against_a_plain_reference(tmp_path):
     rng = random.Random(7)
     errors = [None, None, {"code": "not_found"}, {"code": "service_unavailable"}, "not_found", "too_many_requests"]
+    lookup_modes = ["resting", "executed", "canceled", "missing", "error"]
     exchange = FakeExchange()
     verdicts: dict[str, object] = {}
+    lookup_state: dict[str, tuple[str, str]] = {}
     exchange.cancel_override = lambda orders: httpx.Response(200, json={"orders": [
         {
-            "order_id": o.get("order_id") or "",
-            "client_order_id": o.get("client_order_id") or "",
-            "reduced_by": "0.00" if verdicts[o.get("order_id") or o["client_order_id"]] else "2.00",
-            "error": verdicts[o.get("order_id") or o["client_order_id"]],
+            "order_id": o["order_id"],
+            "reduced_by": "0.00" if verdicts[o["order_id"]] else "2.00",
+            "error": verdicts[o["order_id"]],
         }
         for o in orders
     ]})
 
+    def fake_lookup(orders):
+        read: dict[str, dict[str, dict]] = {}
+        errs: list[str] = []
+        for o in orders:
+            mode, oid = lookup_state[o.client_order_id]
+            if mode == "error":
+                errs.append(f"lookup failed for {o.ticker}")
+                continue
+            bucket = read.setdefault(o.ticker, {})
+            if mode == "resting":
+                bucket[o.client_order_id] = {"order_id": oid, "client_order_id": o.client_order_id, "status": "resting", "fill_count_fp": "0.00"}
+            elif mode == "executed":
+                bucket[o.client_order_id] = {"order_id": oid, "client_order_id": o.client_order_id, "status": "executed", "fill_count_fp": "2.00"}
+            elif mode == "canceled":
+                bucket[o.client_order_id] = {"order_id": oid, "client_order_id": o.client_order_id, "status": "canceled", "fill_count_fp": "0.00"}
+        return read, errs
+
     async def scenario() -> None:
         runner = _demo_runner(tmp_path, exchange)
+        runner._look_up_orders_sync = fake_lookup
         for _ in range(60):
             runner.store.con.execute("DELETE FROM sbe_demo_orders")
             runner.live_orders.clear()
+            runner._fills_awaited.clear()
             cids = _add_resting(runner, exchange, rng.randrange(0, 70))
             verdicts.clear()
-            open_ids, without_exchange_id, may_still_book, any_not_found = set(), [], set(), False
+            lookup_state.clear()
+            open_ids: set[str] = set()
+            expected_status: dict[str, str] = {}
             for cid in cids:
                 order = runner.live_orders[cid]
-                if rng.random() < 0.1:
-                    order.exchange_order_id = ""
-                    without_exchange_id.append(cid)
-                    if rng.random() < 0.5:
-                        may_still_book.add(cid)
-                    else:
-                        order.placed_ts -= sbe_demo.MAY_STILL_BOOK_S
-                error = verdicts[order.exchange_order_id or cid] = rng.choice(errors)
+                real_oid = order.exchange_order_id
+                error = verdicts[real_oid] = rng.choice(errors)
                 code = error["code"] if isinstance(error, dict) else error
-                if code not in (None, "not_found"):
-                    open_ids.add(cid)
-                any_not_found |= code == "not_found" and not order.exchange_order_id
-            if open_ids & set(without_exchange_id):
-                open_ids |= set(without_exchange_id)
-            if any_not_found:
-                open_ids |= may_still_book
+                if rng.random() < 0.2:
+                    order.exchange_order_id = ""
+                    mode = rng.choice(lookup_modes)
+                    lookup_state[cid] = (mode, real_oid)
+                    may_still_book = rng.random() < 0.5
+                    if not may_still_book:
+                        order.placed_ts -= sbe_demo.MAY_STILL_BOOK_S + 1.0
+                    if mode == "error":
+                        open_ids.add(cid)
+                        expected_status[cid] = "resting"
+                    elif mode == "missing":
+                        if may_still_book:
+                            open_ids.add(cid)
+                            expected_status[cid] = "resting"
+                        else:
+                            expected_status[cid] = "unanswered"
+                    elif mode == "executed":
+                        expected_status[cid] = "unanswered"
+                    elif mode == "canceled":
+                        expected_status[cid] = "canceled"
+                    else:  # resting -> resolved to real_oid and cancelled via batch_cancel_orders
+                        if code not in (None, "not_found"):
+                            open_ids.add(cid)
+                            expected_status[cid] = "resting"
+                        elif code == "not_found":
+                            expected_status[cid] = "unanswered"
+                        else:
+                            expected_status[cid] = "cancelled"
+                else:
+                    if code not in (None, "not_found"):
+                        open_ids.add(cid)
+                        expected_status[cid] = "resting"
+                    else:
+                        expected_status[cid] = "cancelled"
             assert await runner._cancel_tracked_orders_once() is (not open_ids)
             assert set(runner.live_orders) == open_ids
-            not_found = {c for c in without_exchange_id if verdicts[c] in ("not_found", {"code": "not_found"})}
-            assert _statuses(runner.store.path) == {
-                c: "resting" if c in open_ids else "unanswered" if c in not_found else "cancelled" for c in cids
-            }
+            assert _statuses(runner.store.path) == expected_status
         runner.store.close()
 
     asyncio.run(scenario())
