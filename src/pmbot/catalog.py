@@ -33,7 +33,6 @@ class Quote:
     title: str
     yes_sub_title: str
     mutually_exclusive: bool
-    n_event_markets: int
     yes_bid: float
     yes_ask: float
     yes_bid_size: float
@@ -174,7 +173,7 @@ def pull_open_quotes(client: KalshiClient, ledger: Ledger, series: dict[str, dic
                 ticker=m["ticker"], event_ticker=event_ticker, series_ticker=series_ticker,
                 category=category, fee_type=fee_type, fee_multiplier=fee_multiplier,
                 title=m.get("title") or ev.get("title") or "", yes_sub_title=m.get("yes_sub_title") or "",
-                mutually_exclusive=bool(ev.get("mutually_exclusive")), n_event_markets=len(markets),
+                mutually_exclusive=bool(ev.get("mutually_exclusive")),
                 yes_bid=dollars(m.get("yes_bid_dollars")), yes_ask=dollars(m.get("yes_ask_dollars")),
                 yes_bid_size=count(m.get("yes_bid_size_fp")), yes_ask_size=count(m.get("yes_ask_size_fp")),
                 last_price=dollars(m.get("last_price_dollars")), volume=count(m.get("volume_fp")),

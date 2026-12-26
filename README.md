@@ -2,7 +2,7 @@
 
 An experiment: can an automated agent make money on [Kalshi](https://kalshi.com) prediction markets after fees? This is the harness that tests it, with go/no-go thresholds fixed before any result came in.
 
-**Status (2026-12-04):** Two 7-day small real-money tests (`$100` subaccount) verified Kalshi Liquidity Incentive Program payouts (100% match to order-book estimates within 1¢, paid as withdrawable USD cash) while exposing that 5-minute REST polling and `<15¢` quotes bleed to adverse selection. Live is halted while the real-time Binary SBE WebSocket stack (`kalshi.predictions.sbe.v1`) and four quantitative engines run in shadow mode. Nothing here is financial advice.
+**Status:** Two 7-day small real-money tests (`$100` subaccount) verified Kalshi Liquidity Incentive Program payouts (100% match to order-book estimates within 1¢, paid as withdrawable USD cash) while exposing that 5-minute REST polling and `<15¢` quotes bleed to adverse selection. The real-time Binary SBE WebSocket stack (`kalshi.predictions.sbe.v1`) has run with real money (`sbe-live`) since 2026-12-13 alongside the 4-engine shadow harness (`sbe-shadow`). Nothing here is financial advice.
 
 ## What it does
 
@@ -31,7 +31,7 @@ Needs Python 3.12+ and, for forecasts, the [`claude` CLI](https://claude.com/cla
 ```sh
 python3 -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-python -m pytest            # 183 tests, no network
+python -m pytest            # offline test suite, no network
 ```
 
 ## Running it

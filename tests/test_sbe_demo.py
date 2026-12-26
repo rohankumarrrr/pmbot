@@ -14,7 +14,6 @@ from pmbot.kalshi.async_exec import AsyncKalshiExecutor, DEMO, PROD
 from pmbot.kalshi.client import API_PREFIX, KalshiClient
 from pmbot.sbe_demo import (
     DemoGateConfig,
-    DemoGateStore,
     SBEDemoGateRunner,
     compute_logit_closing_offer,
     filter_crypto_surface_with_replay_gates,

@@ -11,7 +11,7 @@ YES = [(0.40, 100), (0.39, 150), (0.38, 800), (0.37, 500)]
 
 def quote(**kw) -> Quote:
     base = dict(ticker="T-1", event_ticker="T", series_ticker="S", category="Economics", fee_type="quadratic",
-                fee_multiplier=1.0, title="", yes_sub_title="", mutually_exclusive=False, n_event_markets=1,
+                fee_multiplier=1.0, title="", yes_sub_title="", mutually_exclusive=False,
                 yes_bid=0.40, yes_ask=0.45, yes_bid_size=100, yes_ask_size=100, last_price=0.42, volume=0,
                 volume_24h=0, open_interest=0, open_ts=0, close_ts=10**10, expected_expiration_ts=None,
                 can_close_early=False, rules="", price_ranges=[(0.0, 1.0, 0.01)], previous_price=0.42)
