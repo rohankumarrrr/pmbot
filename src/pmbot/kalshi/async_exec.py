@@ -146,15 +146,11 @@ class BatchCancelItem:
     exchange_index: int | None = None
 
     def __post_init__(self) -> None:
-        if not self.order_id and not self.client_order_id:
-            raise ValueError("BatchCancelItem requires order_id or client_order_id")
+        if not self.order_id:
+            raise ValueError("BatchCancelItem requires order_id")
 
     def to_payload(self, *, default_subaccount: int | None = None) -> dict[str, Any]:
-        entry: dict[str, Any] = {}
-        if self.order_id:
-            entry["order_id"] = self.order_id
-        if self.client_order_id:
-            entry["client_order_id"] = self.client_order_id
+        entry: dict[str, Any] = {"order_id": self.order_id}
         if self.market_ticker:
             entry["market_ticker"] = self.market_ticker
         sub = self.subaccount if self.subaccount is not None else default_subaccount
@@ -172,10 +168,6 @@ def _cancel_errors(responses: Sequence[dict[str, Any]]) -> Iterator[tuple[str, s
             if error:
                 code = str(error.get("code") or error) if isinstance(error, dict) else str(error)
                 yield str(entry.get("order_id") or ""), code
-
-
-def any_not_found(responses: Sequence[dict[str, Any]]) -> bool:
-    return any(code == "not_found" for _, code in _cancel_errors(responses))
 
 
 def refused_cancels(responses: Sequence[dict[str, Any]]) -> dict[str, str]:

@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import functools
 import json
 import math
 import signal
@@ -52,7 +53,6 @@ from .kalshi.async_exec import (
     FeeGuardViolation,
     OrderRateLimitError,
     OrderRequest,
-    any_not_found,
     contracts_left_when_cancelled,
     refused_cancels,
 )
@@ -479,6 +479,13 @@ class DemoGateStore:
             """UPDATE sbe_demo_orders SET exchange_order_id = ?, status = ?, closed_ts = CASE WHEN ? THEN NULL ELSE ? END
                WHERE client_order_id = ? AND status = 'unanswered'""",
             [exchange_order_id, status, status == "unanswered", time.time(), client_order_id],
+        )
+
+    def set_exchange_order_id(self, client_order_id: str, exchange_order_id: str) -> None:
+        self.con.execute(
+            """UPDATE sbe_demo_orders SET exchange_order_id = ?
+               WHERE client_order_id = ? AND COALESCE(exchange_order_id, '') = ''""",
+            [exchange_order_id, client_order_id],
         )
 
     def contracts_filled(self, client_order_id: str) -> float:
@@ -1028,6 +1035,7 @@ class SBEDemoGateRunner:
                 order, order.placed_ts - wall_minus_monotonic, order.remaining
             )
         self._order_lookup: tuple[float, dict[str, _AwaitedFill], asyncio.Future] | None = None
+        self._cancel_lookups: dict[str, list[Any]] = {}
         self._account_positions: dict[str, float] | None = None
         self._positions_off_record: dict[str, float] = {}
         self._position_difference: tuple[int | None, float | None] = (None, None)
@@ -1169,14 +1177,16 @@ class SBEDemoGateRunner:
             awaited.contracts = filled - self.store.contracts_filled(client_order_id)
         self._record_awaited(awaited)
 
-    def _look_up_orders_sync(self, orders: Sequence[_LiveOrder]) -> tuple[dict[str, dict[str, dict[str, Any]]], list[str]]:
+    def _query_orders_sync(
+        self, orders: Sequence[_LiveOrder], *, stop_on_shutdown: bool
+    ) -> tuple[dict[str, dict[str, dict[str, Any]]], list[str]]:
         oldest: dict[str, float] = {}
         for order in orders:
             oldest[order.ticker] = min(order.placed_ts, oldest.get(order.ticker, math.inf))
         read: dict[str, dict[str, dict[str, Any]]] = {}
         errors: list[str] = []
         for ticker, placed_ts in oldest.items():
-            if self._stopping:
+            if stop_on_shutdown and self._stopping:
                 break
             try:
                 listed = list(self.client.orders(ticker=ticker, min_ts=int(placed_ts) - 120, limit=1000))
@@ -1184,6 +1194,152 @@ class SBEDemoGateRunner:
             except Exception as exc:
                 errors.append(repr(exc)[:200])
         return read, errors
+
+    def _look_up_orders_sync(self, orders: Sequence[_LiveOrder]) -> tuple[dict[str, dict[str, dict[str, Any]]], list[str]]:
+        return self._query_orders_sync(orders, stop_on_shutdown=True)
+
+    async def _resolve_orders_without_exchange_id(
+        self,
+        orders: Sequence[_LiveOrder],
+        *,
+        reasons: Mapping[str, str] | None = None,
+        default_reason: str = "shutdown",
+    ) -> tuple[list[_LiveOrder], list[_LiveOrder], str | None]:
+        """Look up orders missing an exchange order_id via GET /portfolio/orders so cancels always pass order_id."""
+        if not orders:
+            return [], [], None
+        by_ticker: dict[str, list[_LiveOrder]] = {}
+        for o in orders:
+            by_ticker.setdefault(o.ticker, []).append(o)
+
+        loop = asyncio.get_running_loop()
+        lookup_fn = (
+            self._look_up_orders_sync
+            if "_look_up_orders_sync" in self.__dict__
+            else functools.partial(self._query_orders_sync, stop_on_shutdown=False)
+        )
+        entries: dict[str, list[Any]] = {}
+        for ticker, ticker_orders in by_ticker.items():
+            needed_min_ts = min(o.placed_ts for o in ticker_orders)
+            existing = self._cancel_lookups.get(ticker)
+            if existing is not None and existing[1] <= needed_min_ts:
+                entries[ticker] = existing
+            else:
+                fut = loop.run_in_executor(None, lookup_fn, list(ticker_orders))
+                entry: list[Any] = [time.time(), needed_min_ts, fut, False]
+                self._cancel_lookups[ticker] = entry
+                entries[ticker] = entry
+
+        fresh_futs = [e[2] for e in entries.values() if not e[3]]
+        wait_futs = fresh_futs if fresh_futs else [e[2] for e in entries.values()]
+        await asyncio.wait(wait_futs, timeout=MAX_LOOKUP_WAIT_S)
+
+        read: dict[str, dict[str, dict[str, Any]]] = {}
+        began_by_ticker: dict[str, float] = {}
+        errors: list[str] = []
+        new_errors: list[str] = []
+        for ticker, entry in entries.items():
+            began, _, fut, _ = entry
+            if not fut.done():
+                entry[3] = True
+                errors.append("order_lookup_timeout")
+                new_errors.append("timeout")
+                continue
+            was_owner = self._cancel_lookups.get(ticker) is entry
+            if was_owner:
+                del self._cancel_lookups[ticker]
+            try:
+                t_read, t_errors = fut.result()
+            except Exception as exc:
+                err = repr(exc)[:200]
+                errors.append(err)
+                if was_owner:
+                    new_errors.append(err)
+                continue
+            if t_errors:
+                errors.extend(t_errors)
+                if was_owner:
+                    new_errors.extend(t_errors)
+            if ticker in t_read:
+                read[ticker] = t_read[ticker]
+                began_by_ticker[ticker] = began
+        if new_errors:
+            self.store.log_event("order_lookup_error", {"failed": len(new_errors), "first": new_errors[0]})
+
+        self.flush_accruals()
+        now_ts = time.time()
+        to_cancel: list[_LiveOrder] = []
+        unresolved: list[_LiveOrder] = []
+        for o in orders:
+            coid = o.client_order_id
+            live = self.live_orders.get(coid)
+            if live is None:
+                self._forget_pending_cancel(coid)
+                continue
+            if live.exchange_order_id:
+                to_cancel.append(live)
+                continue
+            listed = read.get(live.ticker)
+            if listed is None:
+                unresolved.append(live)
+                continue
+            reason = (reasons or {}).get(coid, default_reason)
+            if found := listed.get(coid):
+                ex_id = str(found.get("order_id") or "")
+                status = str(found.get("status") or "").lower()
+                filled_raw = found.get("fill_count_fp")
+                filled = None if filled_raw is None else count(filled_raw)
+                if ex_id:
+                    if found.get("exchange_index") is not None and not live.exchange_index:
+                        live.exchange_index = int(found["exchange_index"])
+                    self._remember_exchange_order(live, ex_id)
+                    self.store.set_exchange_order_id(coid, ex_id)
+                if status in FINAL_ORDER_STATUSES:
+                    self._forget_pending_cancel(coid)
+                    if self.live_orders.pop(coid, None) is not None:
+                        self._recently_closed_cids[coid] = now_ts
+                        self.shield.remove_quote(coid, now=now_ts)
+                        if coid in self._fills_awaited:
+                            self._exchange_says_of_awaited(coid, ex_id, status, filled)
+                            final_status = "unanswered" if coid in self._fills_awaited else status
+                        else:
+                            already_filled = self.store.contracts_filled(coid)
+                            if filled is None or filled > already_filled + EPS:
+                                missing = live.remaining if filled is None else max(0.0, filled - already_filled)
+                                self._may_have_filled(live, missing)
+                                if coid in self._fills_awaited:
+                                    self._fills_awaited[coid].ended_as = status
+                                final_status = "unanswered"
+                            else:
+                                final_status = status
+                        self.store.mark_order_closed(
+                            coid,
+                            status=final_status,
+                            cancel_reason=reason if status in ("canceled", "cancelled") else None,
+                            closed_ts=now_ts,
+                        )
+                elif ex_id:
+                    to_cancel.append(live)
+                else:
+                    unresolved.append(live)
+            elif began_by_ticker[live.ticker] - live.placed_ts < MAY_STILL_BOOK_S:
+                unresolved.append(live)
+            else:
+                self._forget_pending_cancel(coid)
+                if self.live_orders.pop(coid, None) is not None:
+                    self._recently_closed_cids[coid] = now_ts
+                    self.shield.remove_quote(coid, now=now_ts)
+                    if coid not in self._fills_awaited and live.remaining > EPS:
+                        self._may_have_filled(live, live.remaining)
+                    self.store.mark_order_closed(
+                        coid,
+                        status="unanswered",
+                        cancel_reason=reason,
+                        closed_ts=now_ts,
+                    )
+        self.store.commit()
+        first_err = errors[0] if errors else None
+        return to_cancel, unresolved, first_err
 
     async def _look_up_awaited_orders(self) -> None:
         if self._stopping:
@@ -1620,77 +1776,147 @@ class SBEDemoGateRunner:
         self.store.log_event("cancel_error", {"err": error[:300], "retry_in_s": retry_in_s})
         self.store.commit()
 
+    async def _send_worker_cancels(
+        self,
+        items: Sequence[BatchCancelItem],
+        coid_meta: Sequence[tuple[str, str]],
+        *,
+        unknown_end_cids: set[str] | frozenset[str] = frozenset(),
+    ) -> None:
+        if not items:
+            return
+        t0 = time.perf_counter()
+        refused: dict[str, str] = {}
+        try:
+            if len(items) == 1 and items[0].order_id:
+                lo = self.live_orders.get(coid_meta[0][0])
+                answer = await self.executor.cancel_order(
+                    items[0].order_id,
+                    market_ticker=lo.ticker if (lo is not None and lo.exchange_index) else None,
+                    ignore_not_found=True,
+                )
+                was_resting = {items[0].order_id: count((answer or {}).get("reduced_by"))}
+            else:
+                answers = await self.executor.batch_cancel_orders(items)
+                refused = refused_cancels(answers)
+                was_resting = contracts_left_when_cancelled(answers)
+            rtt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            self._cancel_rtts.append(rtt_ms)
+            now_ts = time.time()
+            still_open = [
+                meta
+                for item, meta in zip(items, coid_meta)
+                if item.order_id in refused or ("" in refused and item.order_id not in was_resting)
+            ]
+            cancelled = [
+                meta
+                for item, meta in zip(items, coid_meta)
+                if not (item.order_id in refused or ("" in refused and item.order_id not in was_resting))
+            ]
+            was_resting_by_cid = {
+                coid: was_resting.get(item.order_id or coid, 0.0) for item, (coid, _) in zip(items, coid_meta)
+            }
+            closed_reasons: list[str] = []
+            for coid, reason in cancelled:
+                self._forget_pending_cancel(coid)
+                lo = self.live_orders.pop(coid, None)
+                if lo is None:
+                    continue
+                self._recently_closed_cids[coid] = now_ts
+                its_end_is_unknown = coid in unknown_end_cids or coid in self._fills_awaited
+                may_have_filled = was_resting_by_cid[coid] < lo.remaining - EPS
+                if may_have_filled:
+                    self._may_have_filled(lo, lo.remaining - was_resting_by_cid[coid])
+                else:
+                    self._fills_awaited.pop(coid, None)
+                self.shield.remove_quote(coid, now=now_ts)
+                self.orders_cancelled += 1
+                closed_reasons.append(reason)
+                self.store.mark_order_closed(
+                    coid,
+                    status="unanswered" if (its_end_is_unknown and may_have_filled) else "cancelled",
+                    cancel_reason=reason,
+                    cancel_rtt_ms=rtt_ms,
+                    closed_ts=now_ts,
+                )
+            if closed_reasons:
+                self.store.log_event(
+                    "batch_cancel",
+                    {"count": len(closed_reasons), "rtt_ms": rtt_ms, "reasons": closed_reasons},
+                )
+            self.store.commit()
+        except Exception as exc:
+            self._retry_cancels(coid_meta, repr(exc))
+            return
+        if still_open:
+            self._retry_cancels(still_open, ", ".join(sorted(set(refused.values()))))
+
+    async def _resolve_and_cancel_without_id(
+        self, orders: Sequence[_LiveOrder], reasons: dict[str, str]
+    ) -> None:
+        try:
+            resolved, unresolved, lookup_err = await self._resolve_orders_without_exchange_id(
+                orders, reasons=reasons
+            )
+            if resolved:
+                resolved_live = [
+                    lo for lo in resolved if lo.client_order_id in self.live_orders and lo.exchange_order_id
+                ]
+                await self._send_worker_cancels(
+                    [BatchCancelItem(order_id=lo.exchange_order_id, market_ticker=lo.ticker) for lo in resolved_live],
+                    [(lo.client_order_id, reasons[lo.client_order_id]) for lo in resolved_live],
+                    unknown_end_cids=set(reasons),
+                )
+            if unresolved:
+                self._retry_cancels(
+                    [(lo.client_order_id, reasons[lo.client_order_id]) for lo in unresolved],
+                    lookup_err or "order_id_not_found_yet",
+                )
+        except Exception as exc:
+            self._retry_cancels([(o.client_order_id, reasons[o.client_order_id]) for o in orders], repr(exc))
+
     async def _cancel_worker_loop(self, stop_event: asyncio.Event) -> None:
         """Coalesces simultaneous shield/delta cancels into single-RTT `batch_cancel_orders`."""
-        while not stop_event.is_set() or not self._cancel_queue.empty():
-            try:
-                first = await asyncio.wait_for(self._cancel_queue.get(), timeout=0.5)
-            except asyncio.TimeoutError:
-                continue
-            batch: list[tuple[str, str]] = [first]
-            while len(batch) < 50:
+        bg_tasks: set[asyncio.Task[None]] = set()
+        try:
+            while not stop_event.is_set() or not self._cancel_queue.empty():
                 try:
-                    batch.append(self._cancel_queue.get_nowait())
-                except asyncio.QueueEmpty:
-                    break
-            items: list[BatchCancelItem] = []
-            coid_meta: list[tuple[str, str]] = []
-            for coid, reason in batch:
-                lo = self.live_orders.get(coid)
-                if lo is None:
-                    self._forget_pending_cancel(coid)
+                    first = await asyncio.wait_for(self._cancel_queue.get(), timeout=0.5)
+                except asyncio.TimeoutError:
                     continue
-                if lo.exchange_order_id:
-                    items.append(BatchCancelItem(order_id=lo.exchange_order_id, market_ticker=lo.ticker))
-                else:
-                    items.append(BatchCancelItem(client_order_id=coid, market_ticker=lo.ticker))
-                coid_meta.append((coid, reason))
-            if not items:
-                continue
-            t0 = time.perf_counter()
-            refused: dict[str, str] = {}
-            try:
-                if len(items) == 1 and items[0].order_id:
-                    lo = self.live_orders[coid_meta[0][0]]
-                    answer = await self.executor.cancel_order(
-                        items[0].order_id,
-                        market_ticker=lo.ticker if lo.exchange_index else None,
-                        ignore_not_found=True,
-                    )
-                    was_resting = {items[0].order_id: count((answer or {}).get("reduced_by"))}
-                else:
-                    answers = await self.executor.batch_cancel_orders(items)
-                    refused = refused_cancels(answers)
-                    was_resting = contracts_left_when_cancelled(answers)
-                rtt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-                self._cancel_rtts.append(rtt_ms)
-                now_ts = time.time()
-                still_open = [meta for item, meta in zip(items, coid_meta) if item.order_id in refused]
-                cancelled = [meta for item, meta in zip(items, coid_meta) if item.order_id not in refused]
-                was_resting_by_cid = {coid: was_resting.get(item.order_id or coid, 0.0) for item, (coid, _) in zip(items, coid_meta)}
-                for coid, reason in cancelled:
-                    lo = self.live_orders.pop(coid, None)
-                    self._recently_closed_cids[coid] = now_ts
-                    if lo is not None:
-                        if was_resting_by_cid[coid] < lo.remaining - EPS:
-                            self._may_have_filled(lo, lo.remaining - was_resting_by_cid[coid])
-                        self.shield.remove_quote(coid, now=now_ts)
-                    self.orders_cancelled += 1
-                    self._forget_pending_cancel(coid)
-                    self.store.mark_order_closed(
-                        coid, status="cancelled", cancel_reason=reason, cancel_rtt_ms=rtt_ms, closed_ts=now_ts
-                    )
-                if cancelled:
-                    self.store.log_event(
-                        "batch_cancel",
-                        {"count": len(cancelled), "rtt_ms": rtt_ms, "reasons": [r for _, r in cancelled]},
-                    )
-                self.store.commit()
-            except Exception as exc:
-                self._retry_cancels(coid_meta, repr(exc))
-                continue
-            if still_open:
-                self._retry_cancels(still_open, ", ".join(sorted(set(refused.values()))))
+                batch: list[tuple[str, str]] = [first]
+                while len(batch) < 50:
+                    try:
+                        batch.append(self._cancel_queue.get_nowait())
+                    except asyncio.QueueEmpty:
+                        break
+                items: list[BatchCancelItem] = []
+                coid_meta: list[tuple[str, str]] = []
+                without_id: list[_LiveOrder] = []
+                without_id_reasons: dict[str, str] = {}
+                for coid, reason in batch:
+                    lo = self.live_orders.get(coid)
+                    if lo is None:
+                        self._forget_pending_cancel(coid)
+                        continue
+                    if lo.exchange_order_id:
+                        items.append(BatchCancelItem(order_id=lo.exchange_order_id, market_ticker=lo.ticker))
+                        coid_meta.append((coid, reason))
+                    else:
+                        if coid not in without_id_reasons:
+                            without_id.append(lo)
+                        without_id_reasons[coid] = reason
+                if without_id:
+                    task = asyncio.create_task(self._resolve_and_cancel_without_id(without_id, without_id_reasons))
+                    bg_tasks.add(task)
+                    task.add_done_callback(bg_tasks.discard)
+                if items:
+                    await self._send_worker_cancels(items, coid_meta)
+        finally:
+            for task in list(bg_tasks):
+                task.cancel()
+            if bg_tasks:
+                await asyncio.gather(*bg_tasks, return_exceptions=True)
 
     def _select_demo_lip_candidates_sync(self) -> list[tuple[str, str, float, float, float]]:
         """Select liquid exchange_index=0 Demo markets with NO-preference optimism-tax filter."""
@@ -2866,48 +3092,67 @@ class SBEDemoGateRunner:
         await self._delete_order_groups()
         await self._cancel_tracked_orders_once()
 
+    async def _batch_cancel_known_orders(
+        self, sent: Sequence[_LiveOrder], *, unknown_end_cids: set[str] | frozenset[str] = frozenset()
+    ) -> None:
+        if not sent:
+            return
+        try:
+            result = await self.executor.batch_cancel_orders(
+                [BatchCancelItem(order_id=o.exchange_order_id, market_ticker=o.ticker) for o in sent]
+            )
+        except Exception as exc:
+            self.store.log_event("cancel_error", {"err": repr(exc)[:300], "orders": len(sent)})
+            return
+        self.flush_accruals()
+        now_ts = time.time()
+        refused, left = refused_cancels(result), contracts_left_when_cancelled(result)
+        if refused:
+            self.store.log_event("cancel_error", {"err": ", ".join(sorted(set(refused.values()))), "orders": len(refused)})
+        for o in sent:
+            if o.exchange_order_id in refused or ("" in refused and o.exchange_order_id not in left):
+                continue
+            self._forget_pending_cancel(o.client_order_id)
+            if self.live_orders.pop(o.client_order_id, None) is not None:
+                self._recently_closed_cids[o.client_order_id] = now_ts
+                self.shield.remove_quote(o.client_order_id, now=now_ts)
+                its_end_is_unknown = o.client_order_id in unknown_end_cids or o.client_order_id in self._fills_awaited
+                cancelled_contracts = left.get(o.exchange_order_id, left.get(o.client_order_id, 0.0))
+                its_fill_may_be_missing = its_end_is_unknown and cancelled_contracts < o.remaining - EPS
+                if its_fill_may_be_missing:
+                    if o.client_order_id not in self._fills_awaited:
+                        self._may_have_filled(o, max(0.0, o.remaining - cancelled_contracts))
+                else:
+                    self._fills_awaited.pop(o.client_order_id, None)
+                self.store.mark_order_closed(
+                    o.client_order_id,
+                    status="unanswered" if its_fill_may_be_missing else "cancelled",
+                    cancel_reason="shutdown",
+                    closed_ts=now_ts,
+                )
+        self.store.commit()
+
     async def _cancel_tracked_orders_once(self) -> bool:
         orders = list(self.live_orders.values())
         self._pending_cancel_cids.update(o.client_order_id for o in orders)
         known = [o for o in orders if o.exchange_order_id]
         unanswered = [o for o in orders if not o.exchange_order_id]
-        results = await asyncio.gather(
-            self.executor.batch_cancel_orders(
-                [BatchCancelItem(order_id=o.exchange_order_id, market_ticker=o.ticker) for o in known]
-            ),
-            self.executor.batch_cancel_orders(
-                [BatchCancelItem(client_order_id=o.client_order_id, market_ticker=o.ticker) for o in unanswered]
-            ),
-            return_exceptions=True,
-        )
+        resolved: list[_LiveOrder] = []
+        if known and unanswered:
+            _, (resolved, _, _) = await asyncio.gather(
+                self._batch_cancel_known_orders(known),
+                self._resolve_orders_without_exchange_id(unanswered, default_reason="shutdown"),
+            )
+        elif known:
+            await self._batch_cancel_known_orders(known)
+        elif unanswered:
+            resolved, _, _ = await self._resolve_orders_without_exchange_id(unanswered, default_reason="shutdown")
+        if resolved:
+            resolved_live = [o for o in resolved if o.client_order_id in self.live_orders and o.exchange_order_id]
+            await self._batch_cancel_known_orders(
+                resolved_live, unknown_end_cids={o.client_order_id for o in unanswered}
+            )
         self.flush_accruals()
-        now_ts = time.time()
-        for sent, result in zip((known, unanswered), results):
-            if isinstance(result, BaseException):
-                self.store.log_event("cancel_error", {"err": repr(result)[:300], "orders": len(sent)})
-                continue
-            refused, left = refused_cancels(result), contracts_left_when_cancelled(result)
-            if refused:
-                self.store.log_event("cancel_error", {"err": ", ".join(sorted(set(refused.values()))), "orders": len(refused)})
-            for o in sent:
-                may_be_refused_one = not o.exchange_order_id or o.exchange_order_id in refused
-                if refused and may_be_refused_one:
-                    continue
-                may_still_book = not o.exchange_order_id and now_ts - o.placed_ts < MAY_STILL_BOOK_S
-                if may_still_book and any_not_found(result):
-                    continue
-                self._forget_pending_cancel(o.client_order_id)
-                if self.live_orders.pop(o.client_order_id, None) is not None:
-                    self._recently_closed_cids[o.client_order_id] = now_ts
-                    self.shield.remove_quote(o.client_order_id, now=now_ts)
-                    its_end_is_unknown = not o.exchange_order_id or o.client_order_id in self._fills_awaited
-                    its_fill_may_be_missing = its_end_is_unknown and left.get(o.client_order_id, 0.0) < o.remaining - EPS
-                    self.store.mark_order_closed(
-                        o.client_order_id,
-                        status="unanswered" if its_fill_may_be_missing else "cancelled",
-                        cancel_reason="shutdown",
-                        closed_ts=now_ts,
-                    )
         self.store.commit()
         return not self.live_orders and not self._unanswered_posts
 
