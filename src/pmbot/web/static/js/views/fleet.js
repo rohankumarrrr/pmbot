@@ -127,6 +127,7 @@
     resting: "Waiting on the board",
     filled: "Filled",
     cancelled: "Cancelled",
+    expired: "Lapsed",
     closed_on_exchange: "Closed by the exchange",
   };
 
@@ -952,7 +953,7 @@
     oWords.append(el("h2", null, "What happened to its orders"), el("div", "panel-sub", "Every order it has sent to the demo exchange, by how it ended up, and which strategy sent it."));
     oHead.append(oWords);
     ordersPanel.append(oHead);
-    const statusOrder = ["filled", "cancelled", "closed_on_exchange", "resting"];
+    const statusOrder = ["filled", "cancelled", "expired", "closed_on_exchange", "resting"];
     const statusKeys = [...statusOrder.filter((k) => byStatus[k] != null), ...Object.keys(byStatus).filter((k) => !statusOrder.includes(k))];
     const statusItems = statusKeys.map((k) => ({ label: DEMO_STATUS_WORDS[k] || humanize(k), value: byStatus[k] }));
     if (statusItems.length) ordersPanel.append(meterList(statusItems));

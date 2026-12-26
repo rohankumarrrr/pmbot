@@ -1749,6 +1749,69 @@ def parse_status_experiments(status_md: Path) -> list[dict[str, Any]]:
     return items[-40:][::-1]
 
 
+_SBE_FILL_EPS = 1e-9
+
+
+def _sbe_order_status_summary(
+    db: Any,
+    expired_before_ts: float,
+    *,
+    include_cancel_reasons: bool = False,
+) -> tuple[dict[str, int], int, list[dict[str, Any]]]:
+    """Count SBE orders by effective status without mutating the ledger.
+
+    - Any order whose recorded fills cover its full contract count counts as ``filled``,
+      even if a racing cancel later saved ``cancelled`` or the row remained ``resting``.
+    - Any remaining ``resting`` row past its expiry grace window counts as ``expired``
+      and is excluded from ``closing_resting``.
+    """
+    cte = """WITH fills_by_order AS (
+                 SELECT client_order_id, SUM(contracts) AS filled
+                 FROM sbe_demo_fills
+                 WHERE client_order_id != ''
+                 GROUP BY client_order_id
+             ),
+             classified AS (
+                 SELECT o.closing,
+                        COALESCE(o.cancel_reason, '') AS reason,
+                        CASE
+                            WHEN o.contracts > 0 AND COALESCE(f.filled, 0.0) >= o.contracts - ? THEN 'filled'
+                            WHEN o.status = 'resting' AND o.expires_ts IS NOT NULL AND o.expires_ts < ? THEN 'expired'
+                            ELSE o.status
+                        END AS status
+                 FROM sbe_demo_orders o
+                 LEFT JOIN fills_by_order f ON f.client_order_id = o.client_order_id
+             )"""
+    rows = db.query(
+        f"""{cte}
+            SELECT status,
+                   COUNT(*) AS n,
+                   SUM(CASE WHEN status = 'resting' AND closing = 1 THEN 1 ELSE 0 END) AS cls_resting
+            FROM classified
+            GROUP BY status""",
+        (_SBE_FILL_EPS, expired_before_ts),
+    )
+    by_status = {str(r["status"]): int(r["n"]) for r in rows}
+    closing_resting = sum(int(r["cls_resting"] or 0) for r in rows)
+    cancel_reasons: list[dict[str, Any]] = []
+    if include_cancel_reasons:
+        cancel_marks = ",".join("?" for _ in SBE_LIVE_CANCEL_STATUSES)
+        cancel_rows = db.query(
+            f"""{cte}
+                SELECT status, reason, COUNT(*) AS n
+                FROM classified
+                WHERE status IN ({cancel_marks})
+                GROUP BY status, reason
+                ORDER BY n DESC""",
+            (_SBE_FILL_EPS, expired_before_ts, *SBE_LIVE_CANCEL_STATUSES),
+        )
+        cancel_reasons = [
+            {"reason": str(r["reason"]), "status": str(r["status"]), "count": int(r["n"])}
+            for r in cancel_rows
+        ]
+    return by_status, closing_resting, cancel_reasons
+
+
 def collect_sbe_demo(root_dir: Path, demo_db: Path | None = None) -> dict[str, Any]:
     """Read-only telemetry collector for the SBE Demo Execution Gate (`data/sbe_demo.sqlite`)."""
     path = demo_db if demo_db is not None else root_dir / "data" / "sbe_demo.sqlite"
@@ -1756,9 +1819,7 @@ def collect_sbe_demo(root_dir: Path, demo_db: Path | None = None) -> dict[str, A
         return {"available": False, "note": "SBE Demo Gate DB not found"}
     try:
         with open_readonly(path) as db:
-            ord_rows = db.query("SELECT status, COUNT(*) AS c FROM sbe_demo_orders GROUP BY status")
             eng_rows = db.query("SELECT engine, COUNT(*) AS c FROM sbe_demo_orders GROUP BY engine")
-            cls_resting = db.one("SELECT COUNT(*) AS c FROM sbe_demo_orders WHERE status = 'resting' AND closing = 1")
             rtts = db.one(
                 """SELECT AVG(place_rtt_ms) AS avg_place, MAX(place_rtt_ms) AS max_place,
                           AVG(cancel_rtt_ms) AS avg_cancel, MAX(cancel_rtt_ms) AS max_cancel
@@ -1787,6 +1848,7 @@ def collect_sbe_demo(root_dir: Path, demo_db: Path | None = None) -> dict[str, A
             )
             last_check_ts = rec_tot["last_ts"] or 0.0
             now = max(time.time(), last_check_ts)
+            orders_by_status, closing_resting, _ = _sbe_order_status_summary(db, now - SBE_LIVE_EXPIRED_GRACE_S)
             if now - last_check_ts > MAX_GAP_BETWEEN_DEMO_CHECKS_S:
                 checked_since = now
             else:
@@ -1808,9 +1870,9 @@ def collect_sbe_demo(root_dir: Path, demo_db: Path | None = None) -> dict[str, A
         "available": True,
         "fake_money": True,
         "uptime_hours": (now - checked_since) / 3600.0,
-        "orders_by_status": {str(r["status"]): int(r["c"]) for r in ord_rows},
+        "orders_by_status": orders_by_status,
         "orders_by_engine": {str(r["engine"]): int(r["c"]) for r in eng_rows},
-        "closing_resting": int(cls_resting["c"]) if cls_resting else 0,
+        "closing_resting": closing_resting,
         "latency_ms": {
             "avg_place": _round_or_none(rtts["avg_place"], 2) if rtts else None,
             "max_place": _round_or_none(rtts["max_place"], 2) if rtts else None,
@@ -1928,7 +1990,6 @@ def collect_sbe_live(
     if not path.exists():
         return {**identity, "available": False, "note": "SBE live DB not found"}
     now = time.time()
-    cancel_marks = ",".join("?" for _ in SBE_LIVE_CANCEL_STATUSES)
     try:
         with open_readonly(path) as db:
             state = {str(r["key"]): r["value"] for r in db.query("SELECT key, value FROM sbe_live_state")}
@@ -1944,16 +2005,10 @@ def collect_sbe_live(
                    WHERE o.status = 'resting'
                    ORDER BY o.placed_ts DESC"""
             )
-            status_rows = db.query("SELECT status, COUNT(*) AS n FROM sbe_demo_orders GROUP BY status")
-            engine_rows = db.query("SELECT engine, COUNT(*) AS n FROM sbe_demo_orders GROUP BY engine")
-            cancel_rows = db.query(
-                f"""SELECT status, COALESCE(cancel_reason, '') AS reason, COUNT(*) AS n
-                    FROM sbe_demo_orders
-                    WHERE status IN ({cancel_marks})
-                    GROUP BY status, reason
-                    ORDER BY n DESC""",
-                SBE_LIVE_CANCEL_STATUSES,
+            orders_by_status, _, cancel_reasons = _sbe_order_status_summary(
+                db, now - SBE_LIVE_EXPIRED_GRACE_S, include_cancel_reasons=True
             )
+            engine_rows = db.query("SELECT engine, COUNT(*) AS n FROM sbe_demo_orders GROUP BY engine")
             fill_rows = db.query(
                 """SELECT fill_ts, engine, ticker, side, price, contracts, fee_cost
                    FROM sbe_demo_fills
@@ -2013,13 +2068,13 @@ def collect_sbe_live(
     resting_quotes: list[dict[str, Any]] = []
     past_expiry = 0
     for r in resting_rows:
+        filled = float(r["filled"] or 0.0)
+        remaining = max(0.0, float(r["contracts"]) - filled)
+        if remaining <= _SBE_FILL_EPS:
+            continue
         expires = _float_or_none(r["expires_ts"])
         if expires is not None and expires < now - SBE_LIVE_EXPIRED_GRACE_S:
             past_expiry += 1
-            continue
-        filled = float(r["filled"] or 0.0)
-        remaining = max(0.0, float(r["contracts"]) - filled)
-        if remaining <= 0.0:
             continue
         price = float(r["price"])
         closing = bool(r["closing"])
@@ -2042,9 +2097,6 @@ def collect_sbe_live(
         )
     closing_offers = sum(1 for q in resting_quotes if q["closing"])
 
-    cancel_reasons = [
-        {"reason": str(r["reason"]), "status": str(r["status"]), "count": int(r["n"])} for r in cancel_rows
-    ]
     equity_series = _downsample(
         [
             {
@@ -2133,7 +2185,7 @@ def collect_sbe_live(
         "fill_notional": round(float(fill_totals["notional"]), 2) if fill_totals else 0.0,
         "fill_fees": round(float(fill_totals["fees"]), 2) if fill_totals else 0.0,
         "equity_series": equity_series,
-        "orders_by_status": {str(r["status"]): int(r["n"]) for r in status_rows},
+        "orders_by_status": orders_by_status,
         "orders_by_engine": {str(r["engine"]): int(r["n"]) for r in engine_rows},
         "cancel_reasons": cancel_reasons,
         "reconcile_latest": reconcile_latest,
