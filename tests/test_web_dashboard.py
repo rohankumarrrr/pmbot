@@ -579,10 +579,11 @@ def test_collect_sbe_demo_and_dynamic_demo_gate_card(tmp_path):
     demo_db = ws / "data" / "sbe_demo.sqlite"
     con = sqlite3.connect(demo_db)
     con.executescript(DEMO_SCHEMA)
-    t0 = time.time() - 12 * 3600
+    now = time.time()
+    t0 = now - 12 * 3600
     con.execute(
         """INSERT INTO sbe_demo_orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        ("sbe-cls-1", "ex-1", "cls", "MKT-A", "yes", 0.49, 5.0, 1, "resting", None, 42.5, None, t0 + 10, t0 + 910, None),
+        ("sbe-cls-1", "ex-1", "cls", "MKT-A", "yes", 0.49, 5.0, 1, "resting", None, 42.5, None, t0 + 10, now + 900, None),
     )
     con.execute(
         """INSERT INTO sbe_demo_orders VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -747,9 +748,9 @@ def test_collect_sbe_live_reads_the_real_money_bot_from_its_own_database(tmp_pat
     assert live["fills_total"] == 1
     assert live["fill_notional"] == pytest.approx(1.8)
     assert live["recent_fills"][0]["title"] == "Synthetic question for SYNTH-LIP-A?"
-    assert live["orders_by_status"] == {"resting": 4, "cancelled": 1, "canceled": 1}
+    assert live["orders_by_status"] == {"resting": 3, "expired": 1, "cancelled": 1, "canceled": 1}
     reasons = {(c["status"], c["reason"]): c["count"] for c in live["cancel_reasons"]}
-    assert reasons == {("cancelled", "ref_moved"): 1, ("canceled", ""): 1}
+    assert reasons == {("cancelled", "ref_moved"): 1, ("canceled", ""): 1, ("expired", ""): 1}
     assert [e["kind"] for e in live["risk_events"]] == ["fee_guard"]
     assert live["reconcile_latest"]["balance_usd"] == 230.0
     assert live["reconcile_latest"]["exchange_resting"] == 3
