@@ -63,8 +63,7 @@ def test_big_order_at_the_touch_moves_the_reference_up():
 
 def test_plan_quotes_both_sides_at_reference_and_splits_the_pool():
     no = [(0.55, 300), (0.54, 900)]
-    cfg = config.load("config/settings.yaml")
-    quotes = lp.plan_market(program(), quote(), (YES, no), 50, cfg.lp, now=0)
+    quotes = lp.plan_market(program(), quote(), (YES, no), 50)
     by_side = {q.side: q for q in quotes}
     assert by_side["yes"].price == 0.39 and by_side["no"].price == 0.55
     # Each side is worth half the pool: $100/day x share / 2.
@@ -75,14 +74,12 @@ def test_plan_quotes_both_sides_at_reference_and_splits_the_pool():
 
 
 def test_no_reward_when_either_side_is_short_of_target():
-    cfg = config.load("config/settings.yaml")
-    assert lp.plan_market(program(), quote(), (YES, [(0.55, 300)]), 50, cfg.lp, now=0) == []
+    assert lp.plan_market(program(), quote(), (YES, [(0.55, 300)]), 50) == []
 
 
 def test_never_quote_a_price_that_would_cross():
-    cfg = config.load("config/settings.yaml")
     no = [(0.61, 300), (0.60, 900)]          # NO bid 0.61 = YES ask 0.39: locked against our 0.39 reference
-    sides = {q.side for q in lp.plan_market(program(), quote(), (YES, no), 50, cfg.lp, now=0)}
+    sides = {q.side for q in lp.plan_market(program(), quote(), (YES, no), 50)}
     assert "yes" not in sides
 
 

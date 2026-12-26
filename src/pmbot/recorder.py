@@ -13,7 +13,7 @@ from dataclasses import dataclass, fields, is_dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
-from .kalshi.ws import ControlMessage, StreamEvent
+from .kalshi.ws import StreamEvent
 
 
 @dataclass(slots=True)
@@ -45,8 +45,6 @@ def _to_jsonable(value: Any) -> Any:
         return {f.name: _to_jsonable(getattr(value, f.name)) for f in fields(value)}
     if isinstance(value, (list, tuple)):
         return [_to_jsonable(item) for item in value]
-    if isinstance(value, dict):
-        return {str(k): _to_jsonable(v) for k, v in value.items()}
     return str(value)
 
 
@@ -72,8 +70,6 @@ class SBERecorder:
         rotate_max_bytes: int = 32 * 1024 * 1024,
         rotate_interval_s: float = 3600.0,
         rotate_max_events: int | None = None,
-        compresslevel: int = 1,
-        record_control: bool = False,
         telemetry_interval_s: float = 30.0,
         latency_window: int = 4096,
         on_telemetry: Callable[[RecorderStats], None] | None = None,
@@ -83,8 +79,6 @@ class SBERecorder:
         self.rotate_max_bytes = rotate_max_bytes
         self.rotate_interval_s = rotate_interval_s
         self.rotate_max_events = rotate_max_events
-        self.compresslevel = compresslevel
-        self.record_control = record_control
         self.telemetry_interval_s = telemetry_interval_s
         self.on_telemetry = on_telemetry
 
@@ -113,7 +107,7 @@ class SBERecorder:
         stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         path = self.output_dir / f"{self.prefix}_{stamp}_{self._file_seq:04d}.jsonl.gz"
         self._file_seq += 1
-        self._fh = gzip.open(path, "wt", encoding="utf-8", compresslevel=self.compresslevel)
+        self._fh = gzip.open(path, "wt", encoding="utf-8", compresslevel=1)
         self._current_path = path
         self._file_opened_mono = now_mono
         self._file_bytes = 0
@@ -156,8 +150,6 @@ class SBERecorder:
         self.close()
 
     def record(self, event: StreamEvent, *, recv_ts_ms: int | None = None) -> bool:
-        if isinstance(event, ControlMessage) and not self.record_control:
-            return False
         now_mono = time.monotonic()
         if recv_ts_ms is None:
             recv_ts_ms = int(time.time() * 1000)

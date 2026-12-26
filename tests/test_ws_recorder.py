@@ -272,7 +272,6 @@ def test_sbe_recorder_rotation_nonfinite_and_telemetry(tmp_path):
         on_telemetry=telemetry_snapshots.append,
     )
     with rec:
-        assert rec.record(ControlMessage("ok", 1, 1, {}, {})) is False
         rec.record(
             TradeEvent(1, 1, 1_700_000_000_000, None, "T-1", 10.0, 1_700_000_000_000, 0.55, "yes", False, str(UUID_A)),
             recv_ts_ms=1_700_000_000_012,

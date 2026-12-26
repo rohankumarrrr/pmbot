@@ -78,10 +78,6 @@
       name: "Two crypto bets ending in the same hour",
       text: "Crypto bets that settle in the same clock hour move together, and we only price bets that can't sway each other.",
     },
-    missing_leg_orderbook: {
-      name: "No prices for a bet",
-      text: "We had no current prices for at least one bet in the bundle.",
-    },
     too_few_legs: {
       name: "Only one bet",
       text: "A bundle needs at least two bets.",

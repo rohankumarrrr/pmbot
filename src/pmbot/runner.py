@@ -12,7 +12,6 @@ from .catalog import Quote
 from .config import Config
 from .execution.brokers import Broker, KalshiBroker, ShadowBroker
 from .kalshi.client import DEMO, PROD, KalshiClient
-from .kalshi.fees import fee_per_contract
 from .ledger.db import Ledger, new_id, now
 from .llm.pipeline import FAILED, PIPELINE_VERSION, EventForecast, Forecaster
 from .lp_runner import LiquidityProvider
@@ -105,8 +104,6 @@ class Runner:
             "estimated_rewards": one("SELECT COALESCE(SUM(usd), 0) AS v FROM lp_accruals WHERE mode=?"),
             "credited": credited,
         }, replace=True)
-
-    # --- the cycle ---------------------------------------------------------
 
     def cycle(self, forecast: bool = True) -> dict:
         stats: dict = {"mode": self.mode}

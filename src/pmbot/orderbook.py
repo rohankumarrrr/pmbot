@@ -71,9 +71,6 @@ class OrderBook:
             for price_cc, qty_cc in sorted(self.no.items(), reverse=True)
         ]
 
-    def levels(self) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
-        return self.yes_levels(), self.no_levels()
-
     def best_yes_bid(self) -> float | None:
         if not self.yes:
             return None
@@ -84,29 +81,12 @@ class OrderBook:
             return None
         return max(self.no) / CENTICENTS_PER_DOLLAR
 
-    def best_yes_ask(self) -> float | None:
-        if not self.no:
-            return None
-        return (CENTICENTS_PER_DOLLAR - max(self.no)) / CENTICENTS_PER_DOLLAR
-
-    def best_no_ask(self) -> float | None:
-        if not self.yes:
-            return None
-        return (CENTICENTS_PER_DOLLAR - max(self.yes)) / CENTICENTS_PER_DOLLAR
-
     def mid(self) -> float | None:
         if not self.yes or not self.no:
             return None
         yes_bid_cc = max(self.yes)
         yes_ask_cc = CENTICENTS_PER_DOLLAR - max(self.no)
         return (yes_bid_cc + yes_ask_cc) / (2 * CENTICENTS_PER_DOLLAR)
-
-    def spread(self) -> float | None:
-        if not self.yes or not self.no:
-            return None
-        yes_bid_cc = max(self.yes)
-        yes_ask_cc = CENTICENTS_PER_DOLLAR - max(self.no)
-        return (yes_ask_cc - yes_bid_cc) / CENTICENTS_PER_DOLLAR
 
     def depth_at(self, side: str, price: float) -> float:
         levels = self._side_map(side)
@@ -134,10 +114,6 @@ class BookManager:
             ob = OrderBook(ticker=ticker)
             self.books[ticker] = ob
         return ob
-
-    def levels(self, ticker: str) -> tuple[list[tuple[float, float]], list[tuple[float, float]]] | None:
-        ob = self.books.get(ticker)
-        return ob.levels() if ob is not None else None
 
     def expected_seq(self, sid: int) -> int | None:
         return self._expected_seq.get(sid)
@@ -183,9 +159,3 @@ class BookManager:
             if not stale_seq:
                 ob.apply_delta(msg)
         return gap_detected
-
-    def apply_snapshot(self, msg: OrderbookSnapshot) -> bool:
-        return self.apply(msg)
-
-    def apply_delta(self, msg: OrderbookDelta) -> bool:
-        return self.apply(msg)

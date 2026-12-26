@@ -71,7 +71,6 @@ def size_order(
     kelly_mult: float = 0.2,
     max_fraction: float = 0.03,
     min_edge: float = 0.03,
-    max_contracts: int | None = None,
 ) -> Sizing:
     """Pick the better side at the given limit prices and size it.
 
@@ -90,8 +89,6 @@ def size_order(
         return Sizing(None, best.price, best.fee, best.edge, best.kelly, 0, "edge_below_min")
     stake = min(kelly_mult * best.kelly, max_fraction) * bankroll
     n = floor(stake / (best.price + best.fee))
-    if max_contracts is not None:
-        n = min(n, max_contracts)
     if n < 1:
         return Sizing(None, best.price, best.fee, best.edge, best.kelly, 0, "size_below_one_contract")
     return Sizing(best.side, best.price, best.fee, best.edge, best.kelly, n)

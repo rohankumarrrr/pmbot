@@ -111,7 +111,7 @@ def test_sbe_shadow_counterfactual_shield_save_and_accrual(tmp_path):
         yes_levels=[(0.60, 100.0), (0.59, 100.0)],
         no_levels=[(0.38, 100.0), (0.37, 100.0)],
     )
-    eng.books.apply_snapshot(snap)
+    eng.books.apply(snap)
     cid = eng.place_shadow_lp_quote(ticker, "yes", 0.60, 20.0, 100.0, 100.0, now_ts=t0)
     assert cid is not None
     eng.handle_main_event(snap, now_ts=t0)
@@ -129,7 +129,7 @@ def test_sbe_shadow_counterfactual_shield_save_and_accrual(tmp_path):
         side="yes",
         updated_ts_ms=int((t0 + 10.0) * 1000),
     )
-    eng.books.apply_delta(drain)
+    eng.books.apply(drain)
     eng.handle_main_event(drain, now_ts=t0 + 10.0)
     assert eng.shield_cancels["queue_drained"] == 1
     assert cid in eng.shadow_orders
@@ -191,7 +191,7 @@ def test_sbe_shadow_rfq_evaluation_and_cf5hz_delta_cancel(tmp_path):
     from pmbot.sbe_shadow import _CryptoShadowOrder
 
     eng.crypto_orders["KXBTCD-TEST"] = _CryptoShadowOrder(
-        row_id, "KXBTCD-TEST", "KXBTCD-EV", "BRTI", "no", 0.73, 50000.0, 25.0, t0, adverse_sign=1
+        row_id, "KXBTCD-TEST", "KXBTCD-EV", "BRTI", "no", 0.73, 50000.0, 25.0, adverse_sign=1
     )
     favorable_tick = sbe.CfBenchmarks5HzEvent(
         sid=1,
@@ -226,8 +226,7 @@ def test_sbe_shadow_rfq_evaluation_and_cf5hz_delta_cancel(tmp_path):
     hit_after_cancel = _trade("KXBTCD-TEST", 0.28, 15.0, "yes", t0 + 1.0)
     eng.handle_main_event(hit_after_cancel, now_ts=t0 + 1.0)
     assert "KXBTCD-TEST" not in eng.crypto_orders
-    assert eng.crypto_fills_count == 0
-    assert eng.crypto_counterfactual_saves == 1
+    assert [r[0] for r in eng.store.con.execute("SELECT is_counterfactual FROM sbe_crypto_fills").fetchall()] == [1]
 
     eng._prune_memory_caches(t0 + 400.0)
     assert "LEG-A" not in eng.leg_cache
@@ -257,7 +256,7 @@ def test_inflight_cancel_fill_does_not_double_count_as_ghost_and_kxrt_family_spl
         yes_levels=[(0.60, 100.0)],
         no_levels=[(0.38, 100.0)],
     )
-    eng.books.apply_snapshot(snap)
+    eng.books.apply(snap)
     cid = eng.place_shadow_lp_quote(ticker, "yes", 0.60, 20.0, 100.0, 100.0, now_ts=t0)
     assert cid is not None
     drain = sbe.OrderbookDelta(
@@ -273,7 +272,7 @@ def test_inflight_cancel_fill_does_not_double_count_as_ghost_and_kxrt_family_spl
         side="yes",
         updated_ts_ms=int((t0 + 5.0) * 1000),
     )
-    eng.books.apply_delta(drain)
+    eng.books.apply(drain)
     eng.handle_main_event(drain, now_ts=t0 + 5.0)
 
     # Trade arrives 10ms later (< 50ms cancel latency): fills real order ONLY, never counterfactual ghost.
@@ -294,18 +293,17 @@ def test_crypto_queue_ahead_blocks_partial_at_price_fills_and_fills_after_drain(
     from pmbot.sbe_shadow import _CryptoShadowOrder
 
     eng.crypto_orders["KXBTCD-QTEST"] = _CryptoShadowOrder(
-        row_id, "KXBTCD-QTEST", "KXBTCD-EV", "BRTI", "no", 0.73, 50000.0, 50.0, t0, adverse_sign=1, queue_ahead=50.0
+        row_id, "KXBTCD-QTEST", "KXBTCD-EV", "BRTI", "no", 0.73, 50000.0, 50.0, adverse_sign=1, queue_ahead=50.0
     )
     # Trade AT our price (yes=0.27 -> no=0.73) for 40 contracts: drains queue from 50 -> 10, 0 fill.
     t1 = _trade("KXBTCD-QTEST", 0.27, 40.0, "yes", t0 + 1.0)
     eng.handle_main_event(t1, now_ts=t0 + 1.0)
-    assert eng.crypto_fills_count == 0
+    assert eng.crypto_orders["KXBTCD-QTEST"].remaining == 10.0
     assert eng.crypto_orders["KXBTCD-QTEST"].queue_ahead == 10.0
 
     # Next trade AT our price for 15 contracts: clears last 10 queue, fills 5 of our 10 contracts.
     t2 = _trade("KXBTCD-QTEST", 0.27, 15.0, "yes", t0 + 2.0)
     eng.handle_main_event(t2, now_ts=t0 + 2.0)
-    assert eng.crypto_fills_count == 1
     assert eng.crypto_orders["KXBTCD-QTEST"].remaining == 5.0
     eng.store.close()
 
@@ -360,7 +358,7 @@ def test_ws_consumers_retry_initial_connect_and_resubscribe_active_orders(tmp_pa
         t0, "KXBTCD-RETRY", "KXBTCD-EV", "BRTI", 50000.0, 50500.0, 3600.0, 0.8, 1.5, 0.15, 0.25, 0.27, -0.11, "no", 50.0
     )
     eng.crypto_orders["KXBTCD-RETRY"] = _CryptoShadowOrder(
-        row_id, "KXBTCD-RETRY", "KXBTCD-EV", "BRTI", "no", 0.73, 50000.0, 50.0, t0, adverse_sign=1, queue_ahead=10.0
+        row_id, "KXBTCD-RETRY", "KXBTCD-EV", "BRTI", "no", 0.73, 50000.0, 50.0, adverse_sign=1, queue_ahead=10.0
     )
 
     main_stop = asyncio.Event()
@@ -800,12 +798,12 @@ def test_shadow_leg_fetcher_coalesces_batches_and_records_repeat_emptied_combo(t
         ),
         now_ts=t0 + 61.0,
     )
-    assert eng.rfqs_book_emptied == 1
     rows = {
         r["rfq_id"]: json.loads(r["reject_reasons"])
         for r in eng.store.con.execute("SELECT rfq_id, reject_reasons FROM sbe_rfq_signals").fetchall()
     }
     assert "rfq-pre-review" in rows
+    assert "leg_book_emptied" not in rows["rfq-pre-review"]
     assert "rfq-during-review" in rows
     assert "leg_book_emptied" in rows["rfq-during-review"]
 
@@ -1085,33 +1083,23 @@ def test_shadow_store_migrates_and_records_weather_ladder_gap(tmp_path):
         sig = weather_anchor.WeatherSignal(
             ticker="KXHIGHMIA-26DEC16-B73.5",
             event_ticker="KXHIGHMIA-26DEC16",
-            series_ticker="KXHIGHMIA",
             icao="KMIA",
-            strike_type="between",
-            floor_strike=73.0,
-            cap_strike=74.0,
             fair_prob=0.0076,
             market_bid=0.03,
             market_ask=0.08,
             edge_vs_mid=-0.0474,
             hard_bound_state="open",
-            is_stale_quote=False,
             favorite_side="no",
             favorite_maker_bid=0.97,
             favorite_ev_per_contract=0.0224,
             lip_reward_day=0.0,
         )
         rep = weather_anchor.WeatherEventReport(
-            event_ticker="KXHIGHMIA-26DEC16",
-            series_ticker="KXHIGHMIA",
             icao="KMIA",
             target_date=dt.date(2026, 12, 16),
             observed_max_f=69.5,
-            observed_min_f=64.0,
             forecast_rem_max_f=70.5,
-            forecast_rem_min_f=68.0,
             remaining_hours=4.0,
-            sigma_f=1.2,
             signals=[sig],
             ladder_gap=0.609,
         )
@@ -1172,7 +1160,7 @@ def test_partly_filled_quote_is_moved_at_the_size_still_unfilled(tmp_path, closi
     eng.programs[ticker] = Program(ticker, "KXTEST", 100.0, 100.0, 0.5, t0 - 3600, t0 + 86400)
     eng.shield.set_program(eng.programs[ticker])
     before = _book(ticker, [(0.60, 1000.0)], [(0.30, 1000.0)], t0)
-    eng.books.apply_snapshot(before)
+    eng.books.apply(before)
     if closing:
         eng.held_positions[(ticker, "no")] = 100.0
     cid = eng.place_shadow_lp_quote(ticker, "yes", 0.60, 100.0, 0.0, 100.0, closing=closing, now_ts=t0)
@@ -1184,7 +1172,7 @@ def test_partly_filled_quote_is_moved_at_the_size_still_unfilled(tmp_path, closi
     assert 0.0 < eng.shield.accrual.current_share(cid) < share_of_100
 
     after = _book(ticker, [(0.61, 1000.0)], [(0.30, 1000.0)], t0 + 30)
-    eng.books.apply_snapshot(after)
+    eng.books.apply(after)
     eng.handle_main_event(after, now_ts=t0 + 30)
 
     old, new = eng.store.con.execute(
@@ -1219,7 +1207,7 @@ def _crypto_order_after_one_scan(tmp_path, monkeypatch, closes_in):
         maker_fee_rate=0.0, lip_reward_day=0.0, implied_vol=1.2)
     surface = crypto_pricer.EventVolSurface(
         event_ticker="KXBTCD-26DEC1015", series_ticker="KXBTCD", index_id="BRTI", spot=50100.0, tau_sec=closes_in,
-        realized_vol=0.5, atm_implied_vol=1.2, strike_vols={}, anomalies=[], opportunities=[opportunity])
+        realized_vol=0.5, atm_implied_vol=1.2, strike_vols={}, opportunities=[opportunity])
     monkeypatch.setattr(crypto_pricer, "scan_live_crypto", lambda client: [surface])
     started = time.time()
     _run_once(eng._crypto_loop, _Connected())
@@ -1263,7 +1251,7 @@ def _side_quote(ticker, side="yes", closing=False):
 def _refresh(eng, monkeypatch, ranked):
     now = time.time()
     programs = {sq.ticker: Program(sq.ticker, sq.ticker.split("-")[0], 100.0, 100.0, 0.5, now - 3600, now + 86400) for sq in ranked}
-    monkeypatch.setattr(eng, "_select_lp_candidates", lambda: (programs, {}, ranked))
+    monkeypatch.setattr(eng, "_select_lp_candidates", lambda: (programs, ranked))
     _run_once(eng._lp_refresh_loop, _Connected())
     return sorted(st.quote.ticker for st in eng.shadow_orders.values())
 

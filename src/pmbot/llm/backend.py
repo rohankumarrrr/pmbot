@@ -17,7 +17,7 @@ import os
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 SCRUB_ENV = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID")
@@ -35,8 +35,6 @@ class LLMResult:
     cost_usd: float
     duration_s: float
     model: str
-    turns: int = 0
-    raw: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
 class ClaudeCLI:
@@ -53,7 +51,6 @@ class ClaudeCLI:
         web: bool = False,
         effort: str | None = None,
         timeout_s: int = 900,
-        max_budget_usd: float | None = None,
     ) -> LLMResult:
         cmd = [
             self.binary, "-p", prompt,
@@ -70,8 +67,6 @@ class ClaudeCLI:
             cmd += ["--allowedTools", "WebSearch", "WebFetch"]
         if effort:
             cmd += ["--effort", effort]
-        if max_budget_usd:
-            cmd += ["--max-budget-usd", str(max_budget_usd)]
         env = {k: v for k, v in os.environ.items() if k not in SCRUB_ENV}
         if "TMPDIR" in env and not os.path.isdir(env["TMPDIR"]):
             env.pop("TMPDIR")
@@ -98,6 +93,4 @@ class ClaudeCLI:
             cost_usd=cost_usd,
             duration_s=time.time() - started,
             model=model,
-            turns=int(out.get("num_turns") or 0),
-            raw=out,
         )

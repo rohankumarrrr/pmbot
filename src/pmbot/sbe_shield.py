@@ -19,7 +19,6 @@ class OrderbookSnapshotLike(Protocol):
     no_levels: Levels
 
 
-@runtime_checkable
 class OrderbookDeltaLike(Protocol):
     market_ticker: str
     clock: int
@@ -29,7 +28,6 @@ class OrderbookDeltaLike(Protocol):
     client_order_id: str
 
 
-@runtime_checkable
 class TradeEventLike(Protocol):
     market_ticker: str
     count: float
@@ -39,19 +37,6 @@ class TradeEventLike(Protocol):
     is_block_trade: bool
 
 
-@runtime_checkable
-class FillEventLike(Protocol):
-    market_ticker: str
-    client_order_id: str
-    order_id: str
-    yes_price: float
-    count: float
-    fee_cost: float
-    post_position: float
-    purchased_side: str
-
-
-@runtime_checkable
 class OrderbookView(Protocol):
     def yes_levels(self) -> Levels: ...
     def no_levels(self) -> Levels: ...
@@ -99,7 +84,6 @@ class ShieldConfig:
     contagion_cooldown_s: float = 60.0
     ref_requote_ticks: int = 1
     price_min: float = 0.15
-    favorite_bonus_band: tuple[float, float] = (0.50, 0.90)
     sweep_cooldown_s: float = 15.0
     mid_window_s: float = 30.0
     family_prefix_len: int = 8
@@ -107,10 +91,6 @@ class ShieldConfig:
 
     def meets_price_floor(self, price: float, closing: bool = False) -> bool:
         return closing or price >= self.price_min - EPS
-
-    def in_favorite_band(self, price: float) -> bool:
-        lo, hi = self.favorite_bonus_band
-        return lo - EPS <= price <= hi + EPS
 
 
 @dataclass
@@ -164,10 +144,6 @@ class CloseAction:
     ticker: str
     close_side: str
     contracts: float
-    source_client_order_id: str = ""
-    source_order_id: str = ""
-    fill_price: float = 0.0
-    post_position: float = 0.0
 
 
 ShieldAction = CancelAction | RequoteAction | CloseAction
@@ -223,7 +199,6 @@ class RealtimeAccrualTracker:
     def __init__(self, *, in_book: bool = True):
         self._in_book = in_book
         self._active: dict[str, _AccrualState] = {}
-        self._by_order: dict[str, float] = {}
         self._by_ticker: dict[str, float] = {}
 
     def update(
@@ -274,12 +249,6 @@ class RealtimeAccrualTracker:
         state = self._active.get(client_order_id)
         return state.last_share if state else 0.0
 
-    def accrued_for_order(self, client_order_id: str) -> float:
-        return self._by_order.get(client_order_id, 0.0)
-
-    def accrued_for_ticker(self, ticker: str) -> float:
-        return self._by_ticker.get(ticker, 0.0)
-
     def total_accrued(self) -> float:
         return sum(self._by_ticker.values())
 
@@ -294,7 +263,6 @@ class RealtimeAccrualTracker:
         earned = 0.0
         if dt > 0.0 and state.last_share > 0.0:
             earned = state.last_share * (state.reward_day / 2.0) * (dt / DAY_SECONDS)
-            self._by_order[client_order_id] = self._by_order.get(client_order_id, 0.0) + earned
             self._by_ticker[state.ticker] = self._by_ticker.get(state.ticker, 0.0) + earned
         if ts > state.last_ts:
             state.last_ts = ts
@@ -320,7 +288,6 @@ class ToxicFlowShield:
         self._quotes_by_family: dict[str, set[str]] = {}
         self._pending_cancels: set[str] = set()
         self._pending_requotes: dict[str, float] = {}
-        self._closing_order_ids: set[str] = set()
         self._programs: dict[str, lp.Program] = {}
         self._ticks: dict[str, float] = {}
         self._mid_history: dict[str, deque[tuple[float, float]]] = {}
@@ -353,8 +320,6 @@ class ToxicFlowShield:
         self._quotes_by_family.setdefault(quote.family, set()).add(quote.client_order_id)
         self._pending_cancels.discard(quote.client_order_id)
         self._pending_requotes.pop(quote.client_order_id, None)
-        if quote.closing:
-            self._closing_order_ids.add(quote.client_order_id)
 
     def remove_quote(self, client_order_id: str, *, now: float | None = None) -> TrackedQuote | None:
         quote = self._quotes.pop(client_order_id, None)
@@ -596,38 +561,6 @@ class ToxicFlowShield:
                 )
             )
         return actions
-
-    def on_fill(self, fill: FillEventLike, *, now: float | None = None) -> list[ShieldAction]:
-        ts = time.time() if now is None else now
-        quote = self._quotes.get(fill.client_order_id)
-        was_closing = (quote.closing if quote is not None else False) or (
-            fill.client_order_id in self._closing_order_ids
-        )
-        if quote is not None:
-            self.accrual.flush(quote.client_order_id, ts)
-            quote.contracts = max(0.0, quote.contracts - fill.count)
-            if quote.contracts <= EPS:
-                self.remove_quote(quote.client_order_id, now=ts)
-
-        if fill.count <= EPS or was_closing:
-            return []
-        if quote is None and abs(fill.post_position) <= EPS:
-            return []
-
-        close_side = "no" if fill.purchased_side == "yes" else "yes"
-        close_contracts = fill.count
-        fill_price = fill.yes_price if fill.purchased_side == "yes" else round(1.0 - fill.yes_price, 6)
-        return [
-            CloseAction(
-                ticker=fill.market_ticker,
-                close_side=close_side,
-                contracts=close_contracts,
-                source_client_order_id=fill.client_order_id,
-                source_order_id=fill.order_id,
-                fill_price=fill_price,
-                post_position=fill.post_position,
-            )
-        ]
 
     def _resolve_pre_trade_depth(
         self,

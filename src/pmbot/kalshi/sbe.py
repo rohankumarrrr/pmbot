@@ -54,33 +54,6 @@ _S_CF_VALUE = struct.Struct("<QQqQqBqBqIqq")
 _S_INDEX_WINDOW = struct.Struct("<BqIqq")
 _S_INDEX_TICK = struct.Struct("<QQqQqqBq")
 
-TEMPLATE_BLOCK_LENGTHS: dict[int, int] = {
-    1: _S_SNAPSHOT.size,
-    2: _S_DELTA.size,
-    3: _S_OWNER_DELTA.size,
-    4: _S_TRADE.size,
-    5: _S_TICKER.size,
-    6: _S_FILL.size,
-    7: _S_USER_ORDER.size,
-    8: _S_POSITION.size,
-    9: _S_ORDER_GROUP.size,
-    16: _S_RFQ_CREATED.size,
-    17: _S_RFQ_DELETED.size,
-    18: _S_QUOTE_CREATED.size,
-    19: _S_QUOTE_ACCEPTED.size,
-    20: _S_QUOTE_EXECUTED.size,
-    21: _S_RFQ_BATCH_CREATED.size,
-    22: _S_RFQ_BATCH_DELETED.size,
-    23: _S_BATCH_QUOTE_CREATED.size,
-    24: _S_RFQ_BATCH_BEST_QUOTES.size,
-    25: _S_BATCH_QUOTE_ACCEPTED.size,
-    26: _S_RFQ_BATCH_EXECUTED.size,
-    27: _S_RFQ_BATCH_EXECUTED.size,
-    32: _S_CF_VALUE.size,
-    33: _S_INDEX_TICK.size,
-    34: _S_INDEX_TICK.size,
-}
-
 _MARKET_SIDE = {1: "yes", 2: "no"}
 _FILL_ACTION = {0: "", 1: "buy", 2: "sell", 3: "sell_partial", 4: "sell_to_close"}
 _USER_ORDER_STATUS = {0: "unknown", 1: "resting", 2: "canceled", 3: "executed"}

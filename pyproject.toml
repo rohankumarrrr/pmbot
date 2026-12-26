@@ -8,7 +8,6 @@ dependencies = [
     "cryptography>=42",
     "numpy>=2",
     "pandas>=2.2",
-    "duckdb>=1.0",
     "pyarrow>=16",
     "websockets>=13",
     "pyyaml>=6",

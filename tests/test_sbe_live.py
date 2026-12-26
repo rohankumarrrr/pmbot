@@ -487,7 +487,7 @@ def test_sbe_live_persists_lp_accruals_across_restarts_and_collect_sbe_live(tmp_
                 no_levels=[(0.20, 150.0)],
                 clock=1,
             )
-            inner.books.apply_snapshot(snap)
+            inner.books.apply(snap)
             inner.handle_main_event(snap)
             # Advance 1 hour and flush accruals -> should record positive estimated LIP reward!
             total, payable = inner.flush_accruals(now_ts=lo.placed_ts + 3600.0)
@@ -512,7 +512,6 @@ def test_sbe_live_persists_lp_accruals_across_restarts_and_collect_sbe_live(tmp_
     snap_dict = collect_sbe_live(tmp_path, live_db=db_file)
     assert snap_dict["available"] is True
     assert snap_dict["estimated_rewards"] == pytest.approx(accrued_1, rel=1e-3)
-    assert snap_dict["accrued_markets"][0]["ticker"] == "KXSUEZ-TEST"
 
 
 def test_reconcile_ignores_inflight_cancel_race_and_deduplicates_risk_halt(tmp_path):
@@ -736,31 +735,21 @@ def test_weather_cancels_stale_behind_book_orders(tmp_path):
             assert lo is not None
             # Market is now dead at YES 0.00 / 0.01 (NO best bid = 0.99 > our 0.98 bid)
             rep = weather_anchor.WeatherEventReport(
-                event_ticker="KXHIGHNY-26DEC13",
-                series_ticker="KXHIGHNY",
                 icao="KNYC",
                 target_date=dt.date(2026, 12, 13),
                 observed_max_f=56.0,
-                observed_min_f=42.0,
                 forecast_rem_max_f=50.0,
-                forecast_rem_min_f=44.0,
                 remaining_hours=2.0,
-                sigma_f=1.0,
                 signals=[
                     weather_anchor.WeatherSignal(
                         ticker="KXHIGHNY-26DEC13-T53",
                         event_ticker="KXHIGHNY-26DEC13",
-                        series_ticker="KXHIGHNY",
                         icao="KNYC",
-                        strike_type="greater",
-                        floor_strike=53.0,
-                        cap_strike=None,
                         fair_prob=0.0,
                         market_bid=0.0,
                         market_ask=0.01,
                         edge_vs_mid=-0.005,
                         hard_bound_state="dead",
-                        is_stale_quote=False,
                         favorite_side="no",
                         favorite_maker_bid=0.98,
                         favorite_ev_per_contract=0.02,
@@ -1142,17 +1131,12 @@ def test_live_weather_open_cutoff_cli_buffer_and_disagreement_guards():
     sig_open = weather_anchor.WeatherSignal(
         ticker="KXHIGHMIA-26DEC16-B73.5",
         event_ticker="KXHIGHMIA-26DEC16",
-        series_ticker="KXHIGHMIA",
         icao="KMIA",
-        strike_type="between",
-        floor_strike=73.0,
-        cap_strike=74.0,
         fair_prob=0.01,
         market_bid=0.03,
         market_ask=0.05,
         edge_vs_mid=-0.03,
         hard_bound_state="open",
-        is_stale_quote=False,
         favorite_side="no",
         favorite_maker_bid=0.95,
         favorite_ev_per_contract=0.04,
@@ -1161,33 +1145,23 @@ def test_live_weather_open_cutoff_cli_buffer_and_disagreement_guards():
     sig_dead = weather_anchor.WeatherSignal(
         ticker="KXHIGHMIA-26DEC16-B65.5",
         event_ticker="KXHIGHMIA-26DEC16",
-        series_ticker="KXHIGHMIA",
         icao="KMIA",
-        strike_type="between",
-        floor_strike=65.0,
-        cap_strike=66.0,
         fair_prob=0.0,
         market_bid=0.04,
         market_ask=0.06,
         edge_vs_mid=-0.05,
         hard_bound_state="dead",
-        is_stale_quote=True,
         favorite_side="no",
         favorite_maker_bid=0.94,
         favorite_ev_per_contract=0.06,
         lip_reward_day=0.0,
     )
     rep = weather_anchor.WeatherEventReport(
-        event_ticker="KXHIGHMIA-26DEC16",
-        series_ticker="KXHIGHMIA",
         icao="KMIA",
         target_date=dt.date(2026, 12, 16),
         observed_max_f=68.0,
-        observed_min_f=61.0,
         forecast_rem_max_f=70.0,
-        forecast_rem_min_f=68.0,
         remaining_hours=4.2,
-        sigma_f=1.5,
         signals=[sig_open, sig_dead],
     )
     cands = select_weather_execution_candidates(

@@ -9,8 +9,6 @@ from .blend import Sizing
 from .ledger.db import Ledger
 from .portfolio import Account, account, mark_to_market
 
-DAY = 86400
-
 
 @dataclass
 class Verdict:
@@ -33,8 +31,6 @@ class RiskManager:
         self.t = cfg.trading
         self.r = cfg.risk
 
-    # --- halting -----------------------------------------------------------
-
     @property
     def halted(self) -> str | None:
         return self.ledger.get_state(f"halted:{self.mode}")
@@ -48,8 +44,6 @@ class RiskManager:
         """Manual only: a human clears a halt after looking at why it fired."""
         self.ledger.execute("DELETE FROM kv WHERE key=?", [f"halted:{self.mode}"])
         self.ledger.risk_event("resume", self.mode)
-
-    # --- account-level checks ----------------------------------------------
 
     def check_account(self) -> str | None:
         """Run every cycle. Returns the halt reason if a limit is breached."""
@@ -70,8 +64,6 @@ class RiskManager:
             self.halt(f"daily loss: equity {equity:.2f} vs {day_open:.2f} at start of day")
             return self.halted
         return None
-
-    # --- per-order checks --------------------------------------------------
 
     def review(self, sizing: Sizing, ticker: str, cluster: str, acct: Account | None = None,
                closing: bool = False) -> Verdict:

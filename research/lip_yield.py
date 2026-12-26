@@ -24,6 +24,7 @@ import pandas as pd
 
 import inputs
 from pmbot.kalshi import KalshiClient
+from pmbot.lp import score_side
 
 S = float(sys.argv[1]) if len(sys.argv) > 1 else 100.0   # contracts added per side
 pd.set_option("display.width", 220)
@@ -33,31 +34,6 @@ pd.set_option("display.float_format", lambda x: f"{x:,.3f}")
 
 def parse(t: str) -> dt.datetime:
     return dt.datetime.fromisoformat(t.replace("Z", "+00:00"))
-
-
-def side_score(levels: list[tuple[float, float]], target: float, discount: float, tick: float) -> dict:
-    """levels: (price, size) with best first. Scores the side as one program snapshot would.
-
-    Per the CFTC filing: walk down from the best bid adding *whole* price levels until
-    cumulative size reaches Target Size; every order at those levels qualifies. The
-    reference price is the level where cumulative size first reaches Target Size / 5
-    (help-centre wording; the Feb 2026 filing used the best bid itself).
-    """
-    depth = sum(s for _, s in levels)
-    out = {"qualifies": False, "depth": depth, "score": 0.0, "best": levels[0][0] if levels else None,
-           "ref": None, "best_size": levels[0][1] if levels else 0.0}
-    if depth < target or not levels:
-        return out
-    qualifying, cum, ref = [], 0.0, None
-    for price, size in levels:
-        qualifying.append((price, size))
-        cum += size
-        if ref is None and cum >= target / 5:
-            ref = price
-        if cum >= target:
-            break
-    score = sum(size * discount ** max(0.0, round((ref - price) / tick)) for price, size in qualifying)
-    return {**out, "qualifies": True, "score": score, "ref": ref}
 
 
 def main() -> None:
@@ -81,17 +57,18 @@ def main() -> None:
         tick = q.tick(q.mid if q.two_sided else 0.5)
         yes = sorted(((float(a), float(b)) for a, b in ob.get("yes_dollars") or []), reverse=True)
         no = sorted(((float(a), float(b)) for a, b in ob.get("no_dollars") or []), reverse=True)
-        ys, ns = side_score(yes, target, discount, tick), side_score(no, target, discount, tick)
-        valid = ys["qualifies"] and ns["qualifies"]
+        ys, ns = score_side(yes, target, discount, tick), score_side(no, target, discount, tick)
+        valid = ys.qualifies and ns.qualifies
         # Joining at the best price scores 1.0 per contract (it is at or above the reference).
-        share = (S / (ys["score"] + S) + S / (ns["score"] + S)) / 2 if valid else 0.0
-        capital = S * ((ys["best"] or 0) + (ns["best"] or 0))
+        share = (S / (ys.score + S) + S / (ns.score + S)) / 2 if valid else 0.0
+        capital = S * ((ys.best or 0) + (ns.best or 0))
         rows.append({
             "ticker": t, "series": p["series_ticker"], "category": q.category, "title": q.title[:60],
             "reward_day": reward_day, "period_days": days, "target": target, "discount": discount,
-            "yes_bid": ys["best"], "no_bid": ns["best"], "spread": 1 - (ys["best"] or 0) - (ns["best"] or 0),
-            "yes_depth": ys["depth"], "no_depth": ns["depth"], "valid": valid,
-            "yes_score": ys["score"], "no_score": ns["score"], "yes_best_size": ys["best_size"], "no_best_size": ns["best_size"],
+            "yes_bid": ys.best, "no_bid": ns.best, "spread": 1 - (ys.best or 0) - (ns.best or 0),
+            "yes_depth": ys.depth, "no_depth": ns.depth, "valid": valid,
+            "yes_score": ys.score, "no_score": ns.score,
+            "yes_best_size": yes[0][1] if yes else 0.0, "no_best_size": no[0][1] if no else 0.0,
             "my_share": share, "my_reward_day": reward_day * share, "capital": capital,
             "yield_day": reward_day * share / capital if capital > 0 else 0.0,
             "volume_24h": q.volume_24h, "close_days": ((q.close_ts or 0) - dt.datetime.now(dt.timezone.utc).timestamp()) / 86400,

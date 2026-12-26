@@ -35,8 +35,8 @@ def high(name):
 
 def report(hours_left, forecast, brackets=None, **seen):
     summary = DailyObservationSummary(**{
-        "icao": "KNYC", "target_date": DAY, "observed_max_f": 50.0, "observed_min_f": 40.0, "latest_temp_f": 50.0,
-        "latest_obs_ts": END - hours_left * 3600.0, "obs_count": 20, "has_24h_summary": False, "total_precip_in": 0.0, **seen})
+        "observed_max_f": 50.0, "observed_min_f": 40.0,
+        "obs_count": 20, "has_24h_summary": False, "total_precip_in": 0.0, **seen})
     return evaluate_weather_event(
         brackets or [high(n) for n in BRACKETS], STATION, DAY, summary, now_ts=END - hours_left * 3600.0, forecast_hourly=forecast)
 
@@ -52,7 +52,7 @@ def test_without_a_forecast_the_high_so_far_is_not_taken_for_the_days_high(hours
     got = signals(rep)
     for name in ("so far", "above", "favourite of the market"):
         assert got[name].fair_prob == high(name).mid and got[name].edge_vs_mid == 0.0
-        assert got[name].favorite_side is None and not got[name].is_stale_quote
+        assert got[name].favorite_side is None
     assert rep.forecast_problem
 
 

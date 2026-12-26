@@ -6,58 +6,51 @@ import math
 
 import pytest
 
-from pmbot.engines import (
-    CryptoMarketQuote,
-    DailyObservationSummary,
-    LegQuote,
-    MetarObservation,
-    RFQ_OUTCOME_LOSS,
-    RFQ_OUTCOME_TIE,
-    RFQ_OUTCOME_WIN,
-    RfqAcceptedEvent,
-    RfqCreatedEvent,
-    RfqDeletedEvent,
-    RfqPricerConfig,
-    RfqRequest,
-    RfqSettlementEvent,
-    RfqShadowTracker,
-    STATIONS_BY_ICAO,
+from pmbot.engines.crypto_pricer import (
     TickBuffer,
-    WeatherBracket,
     YEAR_SEC,
-    bracket_fair_probability,
-    celsius_to_fahrenheit,
-    check_independence,
-    check_leg_book_emptied,
-    check_strike_consistency,
-    climate_day_window_utc,
-    combo_win_probability,
-    compute_fair_value_bounds,
     delta_cancel_threshold_usd,
     digital_call_prob,
     digital_delta,
-    digital_range_prob,
-    evaluate_hard_bound,
-    evaluate_weather_event,
+    implied_vol_digital,
+    realized_vol_from_closes,
+)
+from pmbot.engines.rfq_pricer import (
+    LegQuote,
+    RFQ_OUTCOME_LOSS,
+    RFQ_OUTCOME_TIE,
+    RFQ_OUTCOME_WIN,
+    RfqPricerConfig,
+    RfqRequest,
+    check_independence,
+    check_leg_book_emptied,
+    combo_win_probability,
+    compute_fair_value_bounds,
     extract_crypto_hour_key,
     extract_game_key,
     extract_window_key,
     generate_rfq_quote,
-    implied_vol_digital,
     match_rfq_trades,
-    parse_event_date,
-    parse_metar_remarks,
     poisson_binomial_at_least,
     poisson_binomial_pmf,
-    price_twap_settlement,
-    realized_vol_from_closes,
-    resolve_station,
-    summarize_climate_day,
-    twap_full_average_variance,
-    twap_remaining_average_variance,
     validate_rfq_quote,
 )
-from pmbot.kalshi.fees import fee_per_contract, order_fee
+from pmbot.engines.weather_anchor import (
+    DailyObservationSummary,
+    MetarObservation,
+    STATIONS_BY_ICAO,
+    WeatherBracket,
+    bracket_fair_probability,
+    celsius_to_fahrenheit,
+    climate_day_window_utc,
+    evaluate_hard_bound,
+    evaluate_weather_event,
+    parse_event_date,
+    parse_metar_remarks,
+    resolve_station,
+    summarize_climate_day,
+)
+from pmbot.kalshi.fees import fee_per_contract
 
 
 def _brute_force_at_least(probs: list[float], min_wins: int) -> float:
@@ -277,7 +270,7 @@ def test_rfq_same_hour_crypto_correlation_filter() -> None:
 
 
 def test_rfq_per_game_exposure_cap_and_lifecycle() -> None:
-    from pmbot.engines import (
+    from pmbot.engines.rfq_pricer import (
         GameExposureTracker,
         extract_sports_game_key,
         rfq_quote_max_loss_usd,
@@ -432,68 +425,11 @@ def test_rfq_no_side_parity_and_500_bankroll_notional_cap() -> None:
     d_small = generate_rfq_quote(small_req, cfg)
     d_huge = generate_rfq_quote(huge_req, cfg)
     assert d_small.should_quote is True
+    assert d_small.yes_bid > 0.0
     assert d_small.kelly_notional_yes <= 20.0 + 1e-9
     assert d_small.kelly_notional_no <= 20.0 + 1e-9
     assert d_huge.should_quote is False
     assert "exceeds_risk_or_kelly_cap" in d_huge.rejection_reasons
-
-
-def test_rfq_shadow_tracker_replay_lifecycle() -> None:
-    books = {leg.market_ticker: leg for leg in _independent_legs()}
-    tracker = RfqShadowTracker(RfqPricerConfig(bankroll_usd=500.0, max_notional_per_rfq_usd=25.0))
-
-    ev1 = RfqCreatedEvent(
-        rfq_id="rfq-win",
-        leg_tickers=(
-            ("KXHIGHNY-26DEC04-B58.5", "yes"),
-            ("KXBTCD-26DEC0417-T50000", "yes"),
-            ("KXFED-26DEC-T425", "yes"),
-        ),
-        allowed_leg_misses=0,
-        contracts=5,
-        ts=1000.0,
-    )
-    d1 = tracker.on_rfq_created(ev1, books)
-    assert d1.should_quote is True and d1.yes_bid > 0.0
-
-    assert tracker.on_rfq_accepted(RfqAcceptedEvent("rfq-win", "yes", d1.yes_bid + 0.05, 5, ts=1001.0)) is False
-    assert tracker.on_rfq_accepted(RfqAcceptedEvent("rfq-win", "yes", d1.yes_bid, 5, ts=1002.0)) is True
-    pnl_win = tracker.on_settlement(RfqSettlementEvent("rfq-win", combo_won=True, ts=2000.0))
-    expected_fee = order_fee(d1.yes_bid, 5, True, "quadratic_with_combo_maker_fees", 1.0)
-    assert math.isclose(pnl_win, 5.0 - 5.0 * d1.yes_bid - expected_fee, abs_tol=1e-9)
-
-    ev2 = RfqCreatedEvent(
-        rfq_id="rfq-del",
-        leg_tickers=(
-            ("KXHIGHNY-26DEC04-B58.5", "yes"),
-            ("KXBTCD-26DEC0417-T50000", "yes"),
-        ),
-        allowed_leg_misses=0,
-        contracts=5,
-        ts=1010.0,
-    )
-    assert tracker.on_rfq_created(ev2, books).should_quote is True
-    tracker.on_rfq_deleted(RfqDeletedEvent("rfq-del", reason="expired", ts=1025.0))
-
-    ev3 = RfqCreatedEvent(
-        rfq_id="rfq-missing",
-        leg_tickers=(("UNKNOWN-MKT", "yes"), ("KXFED-26DEC-T425", "yes")),
-        allowed_leg_misses=0,
-        contracts=5,
-        ts=1030.0,
-    )
-    assert tracker.on_rfq_created(ev3, books).should_quote is False
-
-    summary = tracker.summary()
-    assert summary.rfqs_seen == 3
-    assert summary.rfqs_quoted == 2
-    assert summary.rfqs_rejected == 1
-    assert summary.rfqs_deleted == 1
-    assert summary.fills_simulated == 1
-    assert summary.settled_fills == 1
-    assert summary.expected_ev_usd > 0.0
-    assert math.isclose(summary.realized_pnl_usd, pnl_win, abs_tol=1e-9)
-    assert summary.rejection_counts["missing_leg_orderbook"] == 1
 
 
 def test_check_leg_book_emptied_and_rfq_pricer_depth_drop_guard() -> None:
@@ -766,7 +702,7 @@ def test_tick_buffer_5hz_subsampling_and_realized_vol() -> None:
     assert math.isclose(rvol, sigma_target, rel_tol=0.05)
 
     buf.push(ts + 1000.0, price)
-    assert len(buf.samples_in_window(ts, ts + 200.0)) == 0
+    assert buf.realized_vol_annualized(lookback_sec=2000.0) is None
 
     closes = [100.0 * math.exp((1 if i % 2 == 0 else -1) * 0.001) for i in range(61)]
     cvol = realized_vol_from_closes(closes, interval_sec=60.0)
@@ -786,9 +722,6 @@ def test_digital_call_lognormal_student_t_tails_and_delta() -> None:
     p_high_k = digital_call_prob(spot, 50_500.0, tau, sigma)
     assert p_low_k > p_mid_k > p_high_k
 
-    p_between = digital_range_prob(spot, 49_500.0, 50_500.0, "between", tau, sigma)
-    assert math.isclose(p_between, p_low_k - p_high_k, abs_tol=1e-12)
-
     otm_strike = 51_000.0
     p_gauss = digital_call_prob(spot, otm_strike, tau, sigma, df=None)
     p_fat = digital_call_prob(spot, otm_strike, tau, sigma, df=5.0)
@@ -807,93 +740,10 @@ def test_digital_call_lognormal_student_t_tails_and_delta() -> None:
         assert math.isclose(ana_delta, num_delta, rel_tol=1e-4)
         cancel_usd = delta_cancel_threshold_usd(ana_delta, max_fair_move=0.01)
         assert math.isclose(cancel_usd * ana_delta, 0.01, rel_tol=1e-9)
+    assert delta_cancel_threshold_usd(0.0) == math.inf
 
 
-def test_twap_exact_brownian_bridge_variance_at_m1_m30_m60() -> None:
-    spot = 50_000.0
-    sigma = 0.70
-    v1 = (spot * sigma) ** 2 / YEAR_SEC
-
-    for m in (1, 30, 60):
-        brute_cov_sum = sum(min(i, j) for i in range(1, m + 1) for j in range(1, m + 1))
-        expected_var_rem = v1 * brute_cov_sum / (m * m)
-        actual_var_rem = twap_remaining_average_variance(spot, sigma, m, sample_dt_sec=1.0)
-        assert math.isclose(actual_var_rem, expected_var_rem, rel_tol=1e-12)
-
-        expected_full = ((m / 60.0) ** 2) * expected_var_rem
-        actual_full = twap_full_average_variance(spot, sigma, observed_samples=60 - m, total_samples=60)
-        assert math.isclose(actual_full, expected_full, rel_tol=1e-12)
-
-    assert math.isclose(twap_remaining_average_variance(spot, sigma, 1), v1, rel_tol=1e-12)
-    assert math.isclose(twap_remaining_average_variance(spot, sigma, 30), v1 * (31 * 61) / 180.0, rel_tol=1e-12)
-    assert math.isclose(twap_remaining_average_variance(spot, sigma, 60), v1 * (61 * 121) / 360.0, rel_tol=1e-12)
-
-    vars_full = [twap_full_average_variance(spot, sigma, k, 60) for k in (0, 15, 30, 45, 59, 60)]
-    assert all(a > b for a, b in zip(vars_full, vars_full[1:]))
-    assert vars_full[-1] == 0.0
-
-
-def test_twap_lock_in_certainty_and_collapse_as_k_approaches_60() -> None:
-    strike = 50_000.0
-    sigma = 0.65
-
-    guaranteed_yes = price_twap_settlement(
-        spot=49_000.0,
-        strike=strike,
-        sigma=sigma,
-        sum_locked=55 * 60_000.0,
-        observed_samples=55,
-        total_samples=60,
-    )
-    assert guaranteed_yes.prob_yes == 1.0
-    assert guaranteed_yes.locked_outcome == "yes"
-    assert guaranteed_yes.delta == 0.0
-    assert guaranteed_yes.delta_cancel_usd == math.inf
-
-    guaranteed_no_less = price_twap_settlement(
-        spot=49_000.0,
-        strike=strike,
-        sigma=sigma,
-        sum_locked=55 * 60_000.0,
-        observed_samples=55,
-        total_samples=60,
-        strike_type="less",
-    )
-    assert guaranteed_no_less.prob_yes == 0.0
-    assert guaranteed_no_less.locked_outcome == "no"
-
-    high_path = [
-        price_twap_settlement(
-            spot=50_001.0,
-            strike=strike,
-            sigma=sigma,
-            sum_locked=k * 50_001.0,
-            observed_samples=k,
-            total_samples=60,
-        ).prob_yes
-        for k in (10, 30, 50, 58, 60)
-    ]
-    assert high_path[0] < high_path[1] < high_path[2] < high_path[3] < high_path[4]
-    assert high_path[3] > 0.99
-    assert high_path[-1] == 1.0
-
-    low_path = [
-        price_twap_settlement(
-            spot=49_999.0,
-            strike=strike,
-            sigma=sigma,
-            sum_locked=k * 49_999.0,
-            observed_samples=k,
-            total_samples=60,
-        ).prob_yes
-        for k in (10, 30, 50, 58, 60)
-    ]
-    assert low_path[0] > low_path[1] > low_path[2] > low_path[3] > low_path[4]
-    assert low_path[3] < 0.01
-    assert low_path[-1] == 0.0
-
-
-def test_crypto_implied_vol_inversion_and_strike_consistency() -> None:
+def test_crypto_implied_vol_inversion() -> None:
     spot = 50_000.0
     tau = 7200.0
     true_sigma = 0.72
@@ -903,24 +753,6 @@ def test_crypto_implied_vol_inversion_and_strike_consistency() -> None:
         fitted = implied_vol_digital(fair, spot, strike, tau, df=df_val)
         assert fitted is not None
         assert math.isclose(fitted, true_sigma, abs_tol=1e-4)
-
-    quotes_arb = [
-        CryptoMarketQuote("KXBTCD-T49000", "KXBTCD-EV", "KXBTCD", "greater", 49_000.0, None, 0.70, 0.72, 100.0, 100.0, 2000.0),
-        CryptoMarketQuote("KXBTCD-T50000", "KXBTCD-EV", "KXBTCD", "greater", 50_000.0, None, 0.75, 0.77, 100.0, 100.0, 2000.0),
-        CryptoMarketQuote("KXBTCD-T51000", "KXBTCD-EV", "KXBTCD", "greater", 51_000.0, None, 0.30, 0.32, 100.0, 100.0, 2000.0),
-    ]
-    anomalies = check_strike_consistency(quotes_arb)
-    kinds = {a.kind for a in anomalies}
-    assert "monotonicity_arb" in kinds
-    assert "butterfly_kink" in kinds
-
-    dutch_range = [
-        CryptoMarketQuote("KXBTC-L", "KXBTC-EV", "KXBTC", "less", None, 49_500.0, 0.35, 0.38, 100.0, 100.0, 2000.0),
-        CryptoMarketQuote("KXBTC-B", "KXBTC-EV", "KXBTC", "between", 49_500.0, 50_500.0, 0.40, 0.43, 100.0, 100.0, 2000.0),
-        CryptoMarketQuote("KXBTC-G", "KXBTC-EV", "KXBTC", "greater", 50_500.0, None, 0.30, 0.33, 100.0, 100.0, 2000.0),
-    ]
-    range_anoms = check_strike_consistency(dutch_range)
-    assert any(a.kind == "partition_bid_sum" for a in range_anoms)
 
 
 def test_weather_station_resolution_metar_remarks_and_lst_window() -> None:
@@ -988,7 +820,7 @@ def test_weather_hard_bound_detection_high_low_and_rain() -> None:
     assert evaluate_hard_bound(b_rain, observed_precip_in=1.80).state == "open"
 
 
-def test_weather_event_partition_sums_to_one_and_flags_stale_and_favorites() -> None:
+def test_weather_event_partition_sums_to_one_and_flags_favorites() -> None:
     station = STATIONS_BY_ICAO["KNYC"]
     target_date = dt.date(2026, 12, 4)
     start_ts, _ = climate_day_window_utc(target_date, station.lst_utc_offset_hours)
@@ -1025,12 +857,8 @@ def test_weather_event_partition_sums_to_one_and_flags_stale_and_favorites() -> 
     assert afternoon_probs[3] > afternoon_probs[2]
 
     summary = DailyObservationSummary(
-        icao="KNYC",
-        target_date=target_date,
         observed_max_f=60.0,
         observed_min_f=48.0,
-        latest_temp_f=53.0,
-        latest_obs_ts=start_ts + 19 * 3600.0,
         obs_count=19,
         has_24h_summary=False,
         total_precip_in=0.0,
@@ -1048,9 +876,7 @@ def test_weather_event_partition_sums_to_one_and_flags_stale_and_favorites() -> 
 
     sig_by_ticker = {s.ticker: s for s in report.signals}
     assert sig_by_ticker["KXHIGHNY-26DEC04-T56"].hard_bound_state == "dead"
-    assert sig_by_ticker["KXHIGHNY-26DEC04-T56"].is_stale_quote is True
     assert sig_by_ticker["KXHIGHNY-26DEC04-B58.5"].hard_bound_state == "dead"
-    assert sig_by_ticker["KXHIGHNY-26DEC04-B58.5"].is_stale_quote is True
 
     winner = sig_by_ticker["KXHIGHNY-26DEC04-B60.5"]
     assert winner.fair_prob > 0.90

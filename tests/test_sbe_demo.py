@@ -93,7 +93,7 @@ def test_logit_closing_offer_and_rfq_winners_curse_shading():
         yes_bid=0.45,
         no_bid=0.50,
         contracts=10,
-        bounds=rfq_pricer.FairValueBounds(2, 0.48, 0.50, 0.52, 0.46, 0.54),
+        bounds=rfq_pricer.FairValueBounds(0.48, 0.50, 0.52, 0.46, 0.54),
         correlation=rfq_pricer.CorrelationAssessment(True, False, ()),
         ev_yes_conservative=0.02,
         ev_no_conservative=0.02,
@@ -143,7 +143,6 @@ def test_crypto_replay_gates_enforce_asset_rvol_pin_and_monotonicity():
         realized_vol=0.95,
         atm_implied_vol=1.30,
         strike_vols={},
-        anomalies=[],
         opportunities=[
             _opp("T1", 49000.0, 0.82, 0.84),
             _opp("T2", 50000.0, 0.50, 0.52),
@@ -163,7 +162,6 @@ def test_crypto_replay_gates_enforce_asset_rvol_pin_and_monotonicity():
         realized_vol=0.65,
         atm_implied_vol=1.10,
         strike_vols={},
-        anomalies=[],
         opportunities=surf_ok.opportunities,
     )
     assert filter_crypto_surface_with_replay_gates(surf_low_rv) == []
@@ -178,7 +176,6 @@ def test_crypto_replay_gates_enforce_asset_rvol_pin_and_monotonicity():
         realized_vol=0.95,
         atm_implied_vol=1.30,
         strike_vols={},
-        anomalies=[],
         opportunities=[
             _opp("T_FAR_LOW", 45000.0, 0.85, 0.87),
             _opp("T_PIN_ATM", 50000.0, 0.50, 0.52),
@@ -199,7 +196,6 @@ def test_crypto_replay_gates_enforce_asset_rvol_pin_and_monotonicity():
         realized_vol=0.95,
         atm_implied_vol=1.30,
         strike_vols={},
-        anomalies=[],
         opportunities=[
             _opp("T1", 49000.0, 0.80, 0.82),
             _opp("T2", 50000.0, 0.19, 0.21),
@@ -551,17 +547,12 @@ def test_pre_entry_quietness_filter_and_weather_execution_selector():
         return weather_anchor.WeatherSignal(
             ticker=ticker,
             event_ticker="KXHIGHNY-26DEC11",
-            series_ticker="KXHIGHNY",
             icao="KNYC",
-            strike_type="less",
-            floor_strike=None,
-            cap_strike=47.0,
             fair_prob=0.0 if side == "no" else 0.99,
             market_bid=yb,
             market_ask=ya,
             edge_vs_mid=-0.02,
             hard_bound_state=state,  # type: ignore[arg-type]
-            is_stale_quote=True,
             favorite_side=side,  # type: ignore[arg-type]
             favorite_maker_bid=bid,
             favorite_ev_per_contract=ev,
@@ -569,16 +560,11 @@ def test_pre_entry_quietness_filter_and_weather_execution_selector():
         )
 
     rep_late = weather_anchor.WeatherEventReport(
-        event_ticker="KXHIGHNY-26DEC11",
-        series_ticker="KXHIGHNY",
         icao="KNYC",
         target_date=dt.date(2026, 12, 11),
         observed_max_f=50.0,
-        observed_min_f=38.0,
         forecast_rem_max_f=49.0,
-        forecast_rem_min_f=42.0,
         remaining_hours=2.5,
-        sigma_f=1.2,
         signals=[
             _wsig("WTH-OPEN", "open", "no", 0.90, 0.030, yb=0.08, ya=0.11),
             _wsig("WTH-DEAD", "dead", "no", 0.98, 0.020, yb=0.01, ya=0.03),
@@ -590,16 +576,11 @@ def test_pre_entry_quietness_filter_and_weather_execution_selector():
         ],
     )
     rep_early = weather_anchor.WeatherEventReport(
-        event_ticker="KXHIGHNY-26DEC12",
-        series_ticker="KXHIGHNY",
         icao="KNYC",
         target_date=dt.date(2026, 12, 12),
         observed_max_f=None,
-        observed_min_f=None,
         forecast_rem_max_f=50.0,
-        forecast_rem_min_f=38.0,
         remaining_hours=24.0,
-        sigma_f=2.5,
         signals=[_wsig("WTH-TOMORROW", "open", "no", 0.95, 0.040)],
     )
     selected = select_weather_execution_candidates([rep_early, rep_late])
@@ -709,12 +690,8 @@ def test_weather_ladder_disagreement_skips_miami_shape_event():
     _, end_ts = weather_anchor.climate_day_window_utc(target_date, station.lst_utc_offset_hours)
     now_ts = end_ts - 4.0 * 3600.0
     summary = weather_anchor.DailyObservationSummary(
-        icao="KMIA",
-        target_date=target_date,
         observed_max_f=69.0,
         observed_min_f=64.0,
-        latest_temp_f=68.5,
-        latest_obs_ts=now_ts - 300.0,
         obs_count=18,
         has_24h_summary=False,
         total_precip_in=0.0,
@@ -878,12 +855,8 @@ def test_weather_ladder_disagreement_exempts_dead_brackets_without_sensor_anomal
     _, end_ts = weather_anchor.climate_day_window_utc(target_date, station.lst_utc_offset_hours)
     now_ts = end_ts - 4.0 * 3600.0
     summary = weather_anchor.DailyObservationSummary(
-        icao="KMIA",
-        target_date=target_date,
         observed_max_f=70.0,
         observed_min_f=64.0,
-        latest_temp_f=69.5,
-        latest_obs_ts=now_ts - 300.0,
         obs_count=18,
         has_24h_summary=False,
         total_precip_in=0.0,

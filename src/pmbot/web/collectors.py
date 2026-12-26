@@ -2025,7 +2025,7 @@ def collect_sbe_live(
             )
             try:
                 accrual_rows = db.query(
-                    """SELECT ticker, COALESCE(SUM(delta_usd), 0.0) AS accrued_usd, MAX(ts) AS last_ts
+                    """SELECT ticker, COALESCE(SUM(delta_usd), 0.0) AS accrued_usd
                        FROM sbe_lp_accruals
                        GROUP BY ticker
                        ORDER BY accrued_usd DESC"""
@@ -2124,15 +2124,6 @@ def collect_sbe_live(
         "verified_credits_checked_at": verified_credits_checked_at,
         "payable_markets_count": len(payable_rows),
         "payable_subtotal_est_usd": payable_subtotal,
-        "accrued_markets": [
-            {
-                "ticker": str(r["ticker"]),
-                "accrued_est_usd": round(float(r["accrued_usd"] or 0.0), 4),
-                "payable": float(r["accrued_usd"] or 0.0) >= 1.0,
-                "last_ts": int(r["last_ts"]),
-            }
-            for r in accrual_rows[:25]
-        ],
         "status": status,
         "halted_reason": sanitize_text(str(halted_reason)) if halted_reason else None,
         "consistency": None if drift is None else ("CONSISTENT" if drift == 0 else f"DRIFT:{drift}"),

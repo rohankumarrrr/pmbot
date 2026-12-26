@@ -19,7 +19,6 @@ universe:
   min_top_size: 20            # contracts at both best bid and best ask
   min_days_to_close: 2
   max_days_to_close: 60
-  prefer_listing_age_days: 7  # newer listings rank first; not a hard cut
   max_markets_per_event: 12
 
 forecast:
