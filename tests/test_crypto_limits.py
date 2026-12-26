@@ -79,6 +79,10 @@ class Crypto:
         for ticker in self.runner._last_fill_recorded_at:
             self.runner._last_fill_recorded_at[ticker] -= seconds
         self.runner._holdings_unsure_from -= seconds
+        self.runner._fills_maybe_not_in_balances = [
+            (at - seconds, *fill) for at, *fill in self.runner._fills_maybe_not_in_balances]
+        for awaited in self.runner._fills_awaited.values():
+            awaited.since -= seconds
 
     async def passes(self, n, *, fills=False, apart=sbe_demo.MAY_STILL_BOOK_S + 1):
         placed = []
