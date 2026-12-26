@@ -243,7 +243,7 @@ def test_only_the_unrecorded_part_of_an_order_update_counts(bot, updated, more_o
     assert asyncio.run(scenario()) == more_orders
 
 
-def test_an_order_that_got_no_answer_counts_until_a_later_reconcile_settles_it(bot, monkeypatch):
+def test_an_order_that_got_no_answer_counts_until_two_later_lookups_do_not_find_it(bot, monkeypatch):
     async def lost(_request):
         raise TimeoutError
 
@@ -252,13 +252,13 @@ def test_an_order_that_got_no_answer_counts_until_a_later_reconcile_settles_it(b
             patched.setattr(bot.executor, "create_order", lost)
             assert await place(bot, "KXFILLS-T1") is None
         room = [bot._room(0)]
-        for wait_s in (1, MAY_STILL_BOOK_S):
+        for wait_s in (1, MAY_STILL_BOOK_S, 1):
             seconds_later(bot, wait_s)
             await reconcile(bot, CASH)
             room.append(bot._room(0))
         return room
 
-    assert asyncio.run(scenario()) == [CASH - RESERVE - ORDER, CASH - RESERVE - ORDER, CASH - RESERVE]
+    assert asyncio.run(scenario()) == [CASH - RESERVE - ORDER] * 3 + [CASH - RESERVE]
 
 
 def test_an_order_the_hourly_cap_held_back_does_not_count(bot):

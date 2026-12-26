@@ -192,6 +192,7 @@ def cmd_sbe_demo(args, cfg) -> None:
         bankroll_usd=args.bankroll,
         max_quote_usd=args.max_quote,
         max_lp_quotes=args.max_lp_quotes,
+        shares_account=True,
         duration_s=args.seconds if args.seconds > 0 else None,
     )
     hb = asyncio.run(SBEDemoGateRunner(dcfg).run())

@@ -72,6 +72,9 @@ MAY_STILL_BOOK_S = 15.0
 FEE_GUARD_RETRY_S = 60.0
 CRYPTO_SERIES = ("KXBTCD",)
 MAX_CONTRACT_COST_USD = 1.0
+FINAL_ORDER_STATUSES = ("canceled", "cancelled", "executed", "expired")
+LOOKUPS_BEFORE_AN_ORDER_IS_GIVEN_UP = 2
+MAX_LOOKUP_WAIT_S = 10.0
 
 DEMO_SCHEMA = """
 CREATE TABLE IF NOT EXISTS sbe_demo_orders (
@@ -225,6 +228,7 @@ class DemoGateConfig:
     heartbeat_s: float = 60.0
     duration_s: float | None = None
     client_prefix: str = SBE_CLIENT_PREFIX
+    shares_account: bool = False
     enable_lip: bool = True
     enable_crypto: bool = True
     enable_weather: bool = True
@@ -464,8 +468,23 @@ class DemoGateStore:
 
     def orders_left_resting(self, now_ts: float) -> list[sqlite3.Row]:
         return self.con.execute(
-            "SELECT * FROM sbe_demo_orders WHERE status = 'resting' AND expires_ts > ?", [now_ts]
+            "SELECT * FROM sbe_demo_orders WHERE status IN ('resting', 'unanswered') AND expires_ts > ?", [now_ts]
         ).fetchall()
+
+    def unanswered_orders(self) -> list[sqlite3.Row]:
+        return self.con.execute("SELECT * FROM sbe_demo_orders WHERE status = 'unanswered'").fetchall()
+
+    def update_unanswered_order(self, client_order_id: str, *, exchange_order_id: str, status: str) -> None:
+        self.con.execute(
+            """UPDATE sbe_demo_orders SET exchange_order_id = ?, status = ?, closed_ts = CASE WHEN ? THEN NULL ELSE ? END
+               WHERE client_order_id = ? AND status = 'unanswered'""",
+            [exchange_order_id, status, status == "unanswered", time.time(), client_order_id],
+        )
+
+    def contracts_filled(self, client_order_id: str) -> float:
+        return self.con.execute(
+            "SELECT COALESCE(SUM(contracts), 0.0) FROM sbe_demo_fills WHERE client_order_id = ?", [client_order_id]
+        ).fetchone()[0]
 
     def existing_fill_ids(self) -> set[str]:
         return {str(r[0]) for r in self.con.execute("SELECT fill_id FROM sbe_demo_fills").fetchall()}
@@ -843,13 +862,35 @@ class _LiveOrder:
     delta_cancel_usd: float = math.inf
     adverse_sign: int = 1
 
+    @classmethod
+    def from_ledger(cls, row: sqlite3.Row) -> _LiveOrder:
+        return cls(
+            client_order_id=row["client_order_id"],
+            exchange_order_id=row["exchange_order_id"] or "",
+            engine=row["engine"],
+            ticker=row["ticker"],
+            side=row["side"],
+            price=row["price"],
+            contracts=row["contracts"],
+            remaining=row["contracts"],
+            closing=bool(row["closing"]),
+            placed_ts=row["placed_ts"],
+            expires_ts=row["expires_ts"],
+            exchange_index=2 if row["engine"] == "cry" else 0,
+        )
+
 
 @dataclass
 class _AwaitedFill:
+    order: _LiveOrder
     since: float
-    shard: int
-    price: float
     contracts: float
+    ended_as: str = "filled"
+    times_not_found: int = 0
+
+    @property
+    def cost(self) -> float:
+        return 0.0 if self.order.closing else self.order.price * self.contracts
 
 
 def load_demo_clients(
@@ -980,6 +1021,16 @@ class SBEDemoGateRunner:
             for ts, ticker, cost in self.store.opening_fills_since(time.time() - MAY_STILL_BOOK_S)
         ]
         self._fills_awaited: dict[str, _AwaitedFill] = {}
+        for row in self.store.unanswered_orders():
+            order = _LiveOrder.from_ledger(row)
+            order.remaining -= self.store.contracts_filled(order.client_order_id)
+            self._fills_awaited[order.client_order_id] = _AwaitedFill(
+                order, order.placed_ts - wall_minus_monotonic, order.remaining
+            )
+        self._order_lookup: tuple[float, dict[str, _AwaitedFill], asyncio.Future] | None = None
+        self._account_positions: dict[str, float] | None = None
+        self._positions_off_record: dict[str, float] = {}
+        self._position_difference: tuple[int | None, float | None] = (None, None)
         self._exchange_portfolio_value_usd: float | None = None
         self._rfq_timestamps: collections.deque[float] = collections.deque()
         self.rfq_game_exposure: rfq_pricer.GameExposureTracker = rfq_pricer.GameExposureTracker()
@@ -1071,17 +1122,176 @@ class SBEDemoGateRunner:
 
     def _may_have_filled(self, order: _LiveOrder, contracts: float) -> None:
         self._holdings_are_unsure()
-        if not order.closing:
-            self._fills_awaited[order.client_order_id] = _AwaitedFill(
-                time.monotonic(), order.exchange_index, order.price, contracts
-            )
+        self._fills_awaited[order.client_order_id] = _AwaitedFill(order, time.monotonic(), contracts)
 
     def _awaited_fill_arrived(self, client_order_id: str, contracts: float) -> None:
         awaited = self._fills_awaited.get(client_order_id)
         if awaited is not None:
             awaited.contracts -= contracts
-            if awaited.contracts <= EPS:
-                del self._fills_awaited[client_order_id]
+            self._record_awaited(awaited)
+
+    def _record_awaited(self, awaited: _AwaitedFill) -> None:
+        order = awaited.order
+        settled = awaited.contracts <= EPS
+        if settled:
+            del self._fills_awaited[order.client_order_id]
+        self.store.update_unanswered_order(
+            order.client_order_id,
+            exchange_order_id=order.exchange_order_id,
+            status=awaited.ended_as if settled else "unanswered",
+        )
+
+    def _remember_exchange_order(self, order: _LiveOrder, exchange_order_id: str) -> None:
+        order.exchange_order_id = exchange_order_id
+        self.by_exchange_id[exchange_order_id] = order.client_order_id
+        self._known_ex_orders[exchange_order_id] = {
+            "exchange_order_id": exchange_order_id,
+            "client_order_id": order.client_order_id,
+            "engine": order.engine,
+            "ticker": order.ticker,
+            "side": order.side,
+            "price": order.price,
+            "contracts": order.contracts,
+            "closing": int(order.closing),
+        }
+
+    def _exchange_says_of_awaited(
+        self, client_order_id: str, exchange_order_id: str, status: str, filled: float | None
+    ) -> None:
+        awaited = self._fills_awaited.get(client_order_id)
+        if awaited is None:
+            return
+        if exchange_order_id and not awaited.order.exchange_order_id:
+            self._remember_exchange_order(awaited.order, exchange_order_id)
+        awaited.times_not_found = 0
+        if status.lower() in FINAL_ORDER_STATUSES and filled is not None:
+            awaited.ended_as = status.lower()
+            awaited.contracts = filled - self.store.contracts_filled(client_order_id)
+        self._record_awaited(awaited)
+
+    def _look_up_orders_sync(self, orders: Sequence[_LiveOrder]) -> tuple[dict[str, dict[str, dict[str, Any]]], list[str]]:
+        oldest: dict[str, float] = {}
+        for order in orders:
+            oldest[order.ticker] = min(order.placed_ts, oldest.get(order.ticker, math.inf))
+        read: dict[str, dict[str, dict[str, Any]]] = {}
+        errors: list[str] = []
+        for ticker, placed_ts in oldest.items():
+            if self._stopping:
+                break
+            try:
+                listed = list(self.client.orders(ticker=ticker, min_ts=int(placed_ts) - 120, limit=1000))
+                read[ticker] = {str(o.get("client_order_id") or ""): o for o in listed}
+            except Exception as exc:
+                errors.append(repr(exc)[:200])
+        return read, errors
+
+    async def _look_up_awaited_orders(self) -> None:
+        if self._stopping:
+            return
+        if self._order_lookup is None and self._fills_awaited:
+            asked = dict(self._fills_awaited)
+            answer = asyncio.get_running_loop().run_in_executor(
+                None, self._look_up_orders_sync, [awaited.order for awaited in asked.values()]
+            )
+            self._order_lookup = (time.monotonic(), asked, answer)
+        if self._order_lookup is None:
+            return
+        began, asked, answer = self._order_lookup
+        done, _ = await asyncio.wait([answer], timeout=MAX_LOOKUP_WAIT_S)
+        if not done:
+            return
+        self._order_lookup = None
+        read, errors = answer.result()
+        if errors:
+            self.store.log_event("order_lookup_error", {"failed": len(errors), "first": errors[0]})
+        for coid, awaited in asked.items():
+            listed = read.get(awaited.order.ticker)
+            if listed is None or self._fills_awaited.get(coid) is not awaited:
+                continue
+            if found := listed.get(coid):
+                filled = found.get("fill_count_fp")
+                self._exchange_says_of_awaited(
+                    coid, str(found.get("order_id") or ""), str(found.get("status") or ""), None if filled is None else count(filled)
+                )
+            elif self._was_never_booked(awaited, began):
+                del self._fills_awaited[coid]
+                self.store.update_unanswered_order(coid, exchange_order_id="", status="never_booked")
+        self.store.commit()
+
+    def _was_never_booked(self, awaited: _AwaitedFill, looked_up_from: float) -> bool:
+        if awaited.since > looked_up_from - MAY_STILL_BOOK_S:
+            return False
+        awaited.times_not_found += 1
+        if awaited.times_not_found < LOOKUPS_BEFORE_AN_ORDER_IS_GIVEN_UP:
+            return False
+        if self.cfg.shares_account or awaited.order.closing:
+            return True
+        positions_say_so = (
+            self._exchange_positions is not None and awaited.since < self._exchange_positions_from - MAY_STILL_BOOK_S
+        )
+        order = awaited.order
+        held = (self._account_positions or {}).get(order.ticker, 0.0)
+        on_this_side = held > 0.0 if order.side == "yes" else held < 0.0
+        return positions_say_so and not (on_this_side and abs(held) - self._recorded_contracts(order.ticker, order.side) > EPS)
+
+    def _recorded_contracts(self, ticker: str, side: str) -> float:
+        return max(0.0, self.net_positions.get(ticker, 0.0) * (1.0 if side == "yes" else -1.0))
+
+    def _contracts_off_record(self) -> dict[str, float]:
+        awaited: dict[tuple[str, str], float] = collections.defaultdict(float)
+        for fill in self._fills_awaited.values():
+            if not fill.order.closing:
+                awaited[(fill.order.ticker, fill.order.side)] += fill.contracts
+        off_record = {}
+        for ticker, qty in (self._account_positions or {}).items():
+            if self.cfg.shares_account and not self._is_crypto(ticker):
+                continue
+            side = "yes" if qty > 0.0 else "no"
+            contracts = abs(qty) - self._recorded_contracts(ticker, side) - awaited[(ticker, side)]
+            if contracts > EPS:
+                off_record[ticker] = contracts
+        return off_record
+
+    def _markets_maybe_held(self) -> set[str]:
+        return {fill.order.ticker for fill in self._fills_awaited.values()} | set(self._contracts_off_record())
+
+    def _markets_closing_unanswered(self) -> set[str]:
+        return {fill.order.ticker for fill in self._fills_awaited.values() if fill.order.closing}
+
+    def _markets_not_to_open(self) -> set[str]:
+        recorded = {t for t, qty in self.net_positions.items() if abs(qty) >= 0.5} if self.cfg.skip_held_markets else set()
+        return recorded | self._markets_maybe_held()
+
+    def _event_places_used(self, event_ticker: str) -> int:
+        quoted = [o.ticker for o in self.live_orders.values() if o.engine == "wth" and not o.closing]
+        return sum(t.rsplit("-", 1)[0] == event_ticker for t in (*quoted, *self._markets_not_to_open()))
+
+    def _exchange_was_read(self) -> bool:
+        if self._orders_were_read if self.cfg.shares_account else self._account_positions is not None:
+            return True
+        self.store.log_event("waits_for_first_read", {})
+        self.store.commit()
+        return False
+
+    def _compare_positions(self) -> None:
+        if self.cfg.shares_account or self._exchange_positions is None:
+            self._position_difference = (None, None)
+            return
+        differences = [
+            abs(self._exchange_positions.get(t, 0.0) - self.net_positions.get(t, 0.0))
+            for t in {*self._exchange_positions, *self.net_positions}
+            if not self._positions_may_miss_a_fill(t, self._positions_read_from)
+        ]
+        differences = [d for d in differences if d >= 0.5]
+        self._position_difference = (len(differences), round(sum(differences), 2))
+        off_record = {
+            t: round(qty, 2)
+            for t, qty in self._contracts_off_record().items()
+            if not self._positions_may_miss_a_fill(t, self._positions_read_from)
+        }
+        if off_record != self._positions_off_record:
+            self._positions_off_record = off_record
+            self.store.log_event("position_off_record", off_record)
 
     def _keep_balances(self, balances: dict[int, float], read_from: float) -> None:
         if read_from >= self._shard_balances_from:
@@ -1092,17 +1302,23 @@ class SBEDemoGateRunner:
         oldest = self._shard_balances_from - MAY_STILL_BOOK_S
         return [fill for fill in self._fills_maybe_not_in_balances if fill[0] > oldest]
 
-    def _room(self, shard: int, held_off_record: float = 0.0) -> float:
+    def _room(self, shard: int) -> float:
         opening = [o for o in (*self.live_orders.values(), *self._being_sent.values()) if not o.closing]
         resting = sum(o.price * o.remaining for o in opening)
         resting_on_shard = sum(o.price * o.remaining for o in opening if o.exchange_index == shard)
-        awaited = [(fill.shard, fill.price * fill.contracts) for fill in self._fills_awaited.values()]
+        awaited = [(fill.order.exchange_index, fill.cost) for fill in self._fills_awaited.values()]
         filled = awaited + [(filled_shard, cost) for _, filled_shard, cost in self._fills_not_in_balances_yet()]
         filled_on_shard = sum(cost for filled_shard, cost in filled if filled_shard == shard)
         cash = self._shard_balances.get(shard, 0.0) - filled_on_shard - resting_on_shard - self.cfg.min_free_cash_usd
         bought = self._total_open_inventory_cost() + sum(cost for _, cost in awaited)
-        budget = self.cfg.bankroll_usd - resting - bought - held_off_record
+        budget = self.cfg.bankroll_usd - resting - bought
+        if not self.cfg.shares_account or shard == self._shard_of(CRYPTO_SERIES[0]):
+            budget -= MAX_CONTRACT_COST_USD * sum(self._contracts_off_record().values())
         return min(cash, budget)
+
+    def _room_beside_crypto_quotes(self) -> float:
+        resting = sum(o.price * o.remaining for o in self.live_orders.values() if not o.closing)
+        return min(self._room(0), self._shard_balances.get(0, 0.0) - resting - self.cfg.min_free_cash_usd)
 
     def _record_fill_inventory(
         self, ticker: str, side: str, price: float, contracts: float, *, fee: float = 0.0, seconds_ago: float = 0.0
@@ -1119,6 +1335,8 @@ class SBEDemoGateRunner:
                 (time.monotonic() - seconds_ago, self._shard_of(ticker), price * opened + fee)
             )
         self.net_positions[ticker] = nxt
+        if self._account_positions is not None:
+            self._account_positions[ticker] = self._account_positions.get(ticker, 0.0) + delta
         if abs(nxt) < 0.5:
             self.open_inventory_cost.pop(ticker, None)
         elif (prev >= 0 and delta > 0) or (prev <= 0 and delta < 0):
@@ -1250,6 +1468,10 @@ class SBEDemoGateRunner:
                 return None
             og_id = self.order_group_id
         self._last_place_error_status = None
+        if not closing and ticker in self._markets_maybe_held():
+            self.store.log_event("market_may_be_held", {"engine": engine, "ticker": ticker})
+            self.store.commit()
+            return None
         room = self._room(exchange_index)
         if not closing and price * contracts > room + EPS:
             self.store.log_event(
@@ -1300,10 +1522,14 @@ class SBEDemoGateRunner:
             self.store.commit()
             refused = isinstance(exc, OrderRateLimitError) or (isinstance(exc, KalshiError) and exc.status < 500)
             if not refused:
-                self._may_have_filled(lo, lo.contracts)
-            if refused or not self._stopping:
+                if lo.remaining > EPS:
+                    self._may_have_filled(lo, lo.remaining)
+                self._recent_orders[coid] = lo
+                self._record_order(lo, status="unanswered" if lo.remaining > EPS else "filled")
+                self.store.commit()
+            if refused or not self._stopping or lo.remaining <= EPS:
                 return None
-            resp = {}
+            resp = {"status": "unanswered"}
         finally:
             del self._unanswered_posts[coid], self._being_sent[coid]
             answered.set_result(None)
@@ -1314,24 +1540,17 @@ class SBEDemoGateRunner:
         self._place_rtts.append(rtt_ms)
         self.orders_placed += 1
 
-        lo.exchange_order_id = ex_id
-        self.live_orders[coid] = lo
         self._recent_orders[coid] = lo
         if len(self._recent_orders) > 512:
             oldest_k = next(iter(self._recent_orders))
             self._recent_orders.pop(oldest_k, None)
         if ex_id:
-            self.by_exchange_id[ex_id] = coid
-            self._known_ex_orders[ex_id] = {
-                "exchange_order_id": ex_id,
-                "client_order_id": coid,
-                "engine": engine,
-                "ticker": ticker,
-                "side": side,
-                "price": price,
-                "contracts": contracts,
-                "closing": int(closing),
-            }
+            self._remember_exchange_order(lo, ex_id)
+        if lo.remaining <= EPS:
+            self._record_order(lo, status="filled", place_rtt_ms=rtt_ms)
+            self.store.commit()
+            return lo
+        self.live_orders[coid] = lo
         if engine == "lip":
             tq = TrackedQuote(
                 client_order_id=coid,
@@ -1351,22 +1570,25 @@ class SBEDemoGateRunner:
                 prog = self.shield._programs.get(ticker)
                 if book is not None and prog is not None:
                     self.shield.accrual.update(tq, book, prog, self.shield.tick_for(ticker), now_ts)
-        self.store.upsert_order(
-            client_order_id=coid,
-            exchange_order_id=ex_id,
-            engine=engine,
-            ticker=ticker,
-            side=side,
-            price=price,
-            contracts=contracts,
-            closing=closing,
-            status=status,
-            placed_ts=now_ts,
-            expires_ts=float(exp_ts),
-            place_rtt_ms=rtt_ms,
-        )
+        self._record_order(lo, status=status, place_rtt_ms=rtt_ms)
         self.store.commit()
         return lo
+
+    def _record_order(self, lo: _LiveOrder, *, status: str, place_rtt_ms: float | None = None) -> None:
+        self.store.upsert_order(
+            client_order_id=lo.client_order_id,
+            exchange_order_id=lo.exchange_order_id,
+            engine=lo.engine,
+            ticker=lo.ticker,
+            side=lo.side,
+            price=lo.price,
+            contracts=lo.contracts,
+            closing=lo.closing,
+            status=status,
+            placed_ts=lo.placed_ts,
+            expires_ts=lo.expires_ts,
+            place_rtt_ms=place_rtt_ms,
+        )
 
     def _enqueue_cancel(self, coid: str, reason: str) -> None:
         if coid in self._pending_cancel_cids or coid not in self.live_orders:
@@ -1673,9 +1895,8 @@ class SBEDemoGateRunner:
         fam_counts: dict[str, set[str]] = collections.defaultdict(set)
         for o in active_lp:
             fam_counts[self.shield.family_of(o.ticker)].add(o.ticker)
-        for t, qty in self.net_positions.items():
-            if abs(qty) >= 0.5:
-                fam_counts[self.shield.family_of(t)].add(t)
+        for t in {t for t, qty in self.net_positions.items() if abs(qty) >= 0.5} | self._markets_maybe_held():
+            fam_counts[self.shield.family_of(t)].add(t)
         return fam_counts
 
     async def _lp_refresh_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
@@ -1684,15 +1905,9 @@ class SBEDemoGateRunner:
                 read_from = time.monotonic()
                 balances = await asyncio.to_thread(self._refresh_balances_sync)
                 self._keep_balances(balances, read_from)
-                shard0_bal = balances.get(0, 0.0)
                 active_lp = [o for o in self.live_orders.values() if o.engine == "lip" and not o.closing]
-                resting_risk = sum(o.price * o.remaining for o in self.live_orders.values() if not o.closing)
-                inv_cost = self._total_open_inventory_cost()
-                total_exposure = resting_risk + inv_cost
-                cash_headroom = max(0.0, shard0_bal - resting_risk - self.cfg.min_free_cash_usd)
-                budget_headroom = max(0.0, self.cfg.bankroll_usd - total_exposure)
-                deployable = min(cash_headroom, budget_headroom)
-                if len(active_lp) < self.cfg.max_lp_quotes and deployable >= 0.50:
+                deployable = self._room_beside_crypto_quotes()
+                if len(active_lp) < self.cfg.max_lp_quotes and deployable >= 0.50 and self._exchange_was_read():
                     if self._allow_prod:
                         accrual_snap = tuple(self._lp_accrual_entries)
                         programs, cands = await asyncio.to_thread(
@@ -1704,9 +1919,7 @@ class SBEDemoGateRunner:
                     else:
                         demo_cands = await asyncio.to_thread(self._select_demo_lip_candidates_sync)
                         cands = [(t, s, p, q, sc, 0.0) for t, s, p, q, sc in demo_cands]
-                    held_tickers = {o.ticker for o in self.live_orders.values()}
-                    if self.cfg.skip_held_markets:
-                        held_tickers |= {t for t, qty in self.net_positions.items() if abs(qty) >= 0.5}
+                    held_tickers = {o.ticker for o in self.live_orders.values()} | self._markets_not_to_open()
                     fam_counts = self._lp_family_counts(active_lp)
                     new_tickers: list[str] = []
                     spent_this_pass = 0.0
@@ -1716,6 +1929,7 @@ class SBEDemoGateRunner:
                         if ticker in held_tickers or self.shield.is_ticker_cooling(ticker) or self.shield.is_family_cooling(ticker):
                             continue
                         fam = self.shield.family_of(ticker)
+                        fam_counts[fam] |= {t for t in self._markets_maybe_held() if self.shield.family_of(t) == fam}
                         if self._allow_prod and ticker not in fam_counts[fam] and len(fam_counts[fam]) >= self.cfg.lp_max_markets_per_family:
                             continue
                         risk = price * qty
@@ -1765,14 +1979,6 @@ class SBEDemoGateRunner:
     def _shard_of(cls, ticker: str) -> int:
         return 2 if cls._is_crypto(ticker) else 0
 
-    def _unrecorded_crypto_contracts(self, ex_positions: dict[str, float]) -> float:
-        contracts = 0.0
-        for ticker, qty in ex_positions.items():
-            if self._is_crypto(ticker):
-                recorded_same_side = max(0.0, math.copysign(1.0, qty) * self.net_positions.get(ticker, 0.0))
-                contracts += max(0.0, abs(qty) - recorded_same_side)
-        return contracts
-
     def _positions_for_crypto(self) -> dict[str, float] | None:
         known = self._exchange_positions
         if known is None or self._holdings_unsure_from >= self._exchange_positions_from - MAY_STILL_BOOK_S:
@@ -1798,9 +2004,8 @@ class SBEDemoGateRunner:
                     if ex_positions is None:
                         surfaces, ex_positions = [], {}
                     active_cry = [o for o in self.live_orders.values() if o.engine == "cry"]
-                    held = {o.ticker for o in self.live_orders.values()}
+                    held = {o.ticker for o in self.live_orders.values()} | self._markets_not_to_open()
                     if self.cfg.skip_held_markets:
-                        held |= {t for t, qty in self.net_positions.items() if abs(qty) >= 0.5}
                         held |= {t for t, qty in ex_positions.items() if abs(qty) >= 0.5}
                     stop_this_pass = False
                     for surf in surfaces:
@@ -1819,12 +2024,11 @@ class SBEDemoGateRunner:
                                 break
                             if opp.ticker in held:
                                 continue
-                            ex_positions = self._positions_for_crypto()
-                            if ex_positions is None:
+                            if self._positions_for_crypto() is None:
                                 stop_this_pass = True
                                 break
                             qty = float(min(self.cfg.contracts_per_side, max(1, int(self.cfg.max_quote_usd / price))))
-                            room = self._room(2, MAX_CONTRACT_COST_USD * self._unrecorded_crypto_contracts(ex_positions))
+                            room = self._room(2)
                             if price * qty > room:
                                 self.store.log_event(
                                     "crypto_shard2_unfunded_skip",
@@ -1934,24 +2138,11 @@ class SBEDemoGateRunner:
                         max_ladder_disagreement=self.cfg.weather_max_ladder_disagreement,
                     )
                     self.weather_signals_evaluated += len(cands)
-                    shard0_bal = self._shard_balances.get(0, 0.0)
-                    resting_risk = sum(o.price * o.remaining for o in self.live_orders.values() if not o.closing)
-                    inv_cost = self._total_open_inventory_cost()
-                    cash_headroom = max(0.0, shard0_bal - resting_risk - self.cfg.min_free_cash_usd)
-                    budget_headroom = max(0.0, self.cfg.bankroll_usd - (resting_risk + inv_cost))
-                    deployable = min(cash_headroom, budget_headroom)
+                    if not self._exchange_was_read():
+                        cands = []
+                    deployable = self._room_beside_crypto_quotes()
                     active_wth = [o for o in self.live_orders.values() if o.engine == "wth" and not o.closing]
-                    held_tickers = {o.ticker for o in self.live_orders.values()}
-                    event_counts: dict[str, int] = collections.defaultdict(int)
-                    for o in active_wth:
-                        if "-" in o.ticker:
-                            event_counts[o.ticker.rsplit("-", 1)[0]] += 1
-                    if self.cfg.skip_held_markets:
-                        for t, qty in self.net_positions.items():
-                            if abs(qty) >= 0.5:
-                                held_tickers.add(t)
-                                if "-" in t:
-                                    event_counts[t.rsplit("-", 1)[0]] += 1
+                    held_tickers = {o.ticker for o in self.live_orders.values()} | self._markets_not_to_open()
                     spent = 0.0
                     new_tickers: list[str] = []
                     for sig, side, price, ev in cands:
@@ -1959,7 +2150,7 @@ class SBEDemoGateRunner:
                             break
                         if sig.ticker in held_tickers:
                             continue
-                        if event_counts[sig.event_ticker] >= self.cfg.weather_max_quotes_per_event:
+                        if self._event_places_used(sig.event_ticker) >= self.cfg.weather_max_quotes_per_event:
                             continue
                         qty = float(min(self.cfg.contracts_per_side, int(self.cfg.max_quote_usd / max(price, 0.01))))
                         if qty < self.cfg.min_contracts or (spent + price * qty) > deployable:
@@ -1976,7 +2167,6 @@ class SBEDemoGateRunner:
                         if lo is not None:
                             active_wth.append(lo)
                             held_tickers.add(sig.ticker)
-                            event_counts[sig.event_ticker] += 1
                             spent += price * qty
                             self.weather_orders_placed += 1
                             if sig.ticker not in self._subscribed_tickers:
@@ -2099,8 +2289,9 @@ class SBEDemoGateRunner:
         empty_yet_worth_something = not ex_positions and self._exchange_portfolio_value_usd
         if ex_positions is None or empty_yet_worth_something:
             return
+        closing = self._markets_closing_unanswered()
         for t in list(self.net_positions.keys()):
-            if self._positions_may_miss_a_fill(t, self._positions_read_from):
+            if t in closing or self._positions_may_miss_a_fill(t, self._positions_read_from):
                 continue
             if abs(self.net_positions[t]) >= 0.5 and abs(ex_positions.get(t, 0.0)) < 0.5:
                 self.net_positions[t] = 0.0
@@ -2113,7 +2304,7 @@ class SBEDemoGateRunner:
         self._sync_settled_positions(ex_positions)
 
         active_closing_orders = [o for o in self.live_orders.values() if o.closing]
-        active_closing = {o.ticker for o in active_closing_orders}
+        active_closing = {o.ticker for o in active_closing_orders} | self._markets_closing_unanswered()
         now_ts = time.time()
 
         need_close: list[tuple[str, str, float]] = []
@@ -2191,7 +2382,13 @@ class SBEDemoGateRunner:
         return True
 
     async def _reconcile_once(self) -> None:
+        await self._read_and_reconcile()
+        await self._look_up_awaited_orders()
+
+    async def _read_and_reconcile(self) -> None:
         min_ts = max(0, int(self._last_fill_sync_ts) - 120) if self._last_fill_sync_ts > 0 else 0
+        if self._fills_awaited:
+            min_ts = max(0, min(min_ts, int(min(fill.order.placed_ts for fill in self._fills_awaited.values())) - 120))
         pre_reconcile_cids = set(self.live_orders.keys())
         self._positions_read_from = time.monotonic()
         try:
@@ -2266,12 +2463,10 @@ class SBEDemoGateRunner:
                 ts=now_ts,
             )
         self._last_fill_sync_ts = now_ts
-        self._fills_awaited = {
-            coid: awaited
-            for coid, awaited in self._fills_awaited.items()
-            if awaited.since > self._positions_read_from - MAY_STILL_BOOK_S
-        }
         self._sync_settled_positions(ex_positions)
+        if (positions := self._believable_positions(ex_positions)) is not None:
+            self._account_positions = dict(positions)
+        self._compare_positions()
         self._sync_rfq_held_settlements(ex_positions, now_ts)
 
         local_settled = {
@@ -2426,8 +2621,12 @@ class SBEDemoGateRunner:
             coid = item.client_order_id or self.by_exchange_id.get(item.order_id, "")
             if not coid.startswith(self.cfg.client_prefix):
                 return
-            lo = self.live_orders.get(coid) or self._recent_orders.get(coid)
-            engine = lo.engine if lo else "unknown"
+            lo = self.live_orders.get(coid) or self._being_sent.get(coid) or self._recent_orders.get(coid)
+            if lo is None and coid in self._fills_awaited:
+                lo = self._fills_awaited[coid].order
+            if lo is not None and not lo.exchange_order_id and item.order_id:
+                self._remember_exchange_order(lo, item.order_id)
+            engine = lo.engine if lo else self._known_ex_orders.get(item.order_id, {}).get("engine", "unknown")
             side = (item.purchased_side or (lo.side if lo else "yes")).lower()
             side_price = item.yes_price if side == "yes" else round(1.0 - item.yes_price, 4)
             fid = item.trade_id or f"sbe-{uuid.uuid4().hex[:12]}"
@@ -2469,13 +2668,14 @@ class SBEDemoGateRunner:
             if item.status.lower() in ("canceled", "cancelled", "executed", "expired"):
                 lo = self.live_orders.pop(coid, None)
                 self._recently_closed_cids[coid] = now_ts
+                self._exchange_says_of_awaited(coid, item.order_id, item.status, item.fill_count)
                 if lo is not None:
                     unrecorded = item.fill_count - (lo.contracts - lo.remaining)
                     if unrecorded > EPS:
                         self._may_have_filled(lo, unrecorded)
                     self.shield.remove_quote(coid, now=now_ts)
                     self.store.mark_order_closed(coid, status=item.status.lower(), closed_ts=now_ts)
-                    self.store.commit()
+                self.store.commit()
 
         elif isinstance(item, sbe.OrderGroupUpdateEvent):
             self.store.log_event(
@@ -2601,6 +2801,8 @@ class SBEDemoGateRunner:
             "cancel_rtt_p50_ms": c_rtts[len(c_rtts) // 2] if c_rtts else None,
             "fee_guard_ok": self._fee_guard_ok,
             "last_drift": self.last_drift,
+            "position_diff_markets": self._position_difference[0],
+            "position_diff_contracts": self._position_difference[1],
             "shard0_bal": self._shard_balances.get(0, 0.0),
             "shard2_bal": self._shard_balances.get(2, 0.0),
             "exchange_portfolio_value_usd": self._exchange_portfolio_value_usd,
@@ -2683,7 +2885,7 @@ class SBEDemoGateRunner:
             if isinstance(result, BaseException):
                 self.store.log_event("cancel_error", {"err": repr(result)[:300], "orders": len(sent)})
                 continue
-            refused = refused_cancels(result)
+            refused, left = refused_cancels(result), contracts_left_when_cancelled(result)
             if refused:
                 self.store.log_event("cancel_error", {"err": ", ".join(sorted(set(refused.values()))), "orders": len(refused)})
             for o in sent:
@@ -2697,33 +2899,27 @@ class SBEDemoGateRunner:
                 if self.live_orders.pop(o.client_order_id, None) is not None:
                     self._recently_closed_cids[o.client_order_id] = now_ts
                     self.shield.remove_quote(o.client_order_id, now=now_ts)
+                    its_end_is_unknown = not o.exchange_order_id or o.client_order_id in self._fills_awaited
+                    its_fill_may_be_missing = its_end_is_unknown and left.get(o.client_order_id, 0.0) < o.remaining - EPS
                     self.store.mark_order_closed(
-                        o.client_order_id, status="cancelled", cancel_reason="shutdown", closed_ts=now_ts
+                        o.client_order_id,
+                        status="unanswered" if its_fill_may_be_missing else "cancelled",
+                        cancel_reason="shutdown",
+                        closed_ts=now_ts,
                     )
         self.store.commit()
         return not self.live_orders and not self._unanswered_posts
 
-    def _track_orders_the_last_run_left(self) -> None:
+    def _track_orders_the_ledger_lists(self) -> None:
+        listed = [r for r in self.store.orders_left_resting(time.time()) if r["client_order_id"] not in self.live_orders]
         if self._orders_were_read:
-            return
-        left = [r for r in self.store.orders_left_resting(time.time()) if r["client_order_id"] not in self.live_orders]
-        for r in left:
-            self.live_orders[r["client_order_id"]] = _LiveOrder(
-                client_order_id=r["client_order_id"],
-                exchange_order_id=r["exchange_order_id"] or "",
-                engine=r["engine"],
-                ticker=r["ticker"],
-                side=r["side"],
-                price=r["price"],
-                contracts=r["contracts"],
-                remaining=r["contracts"],
-                closing=bool(r["closing"]),
-                placed_ts=r["placed_ts"],
-                expires_ts=r["expires_ts"],
-                exchange_index=2 if r["engine"] == "cry" else 0,
-            )
-        self.store.log_event("stop_before_orders_were_read", {"left_by_last_run": len(left)})
-        self.store.commit()
+            listed = [r for r in listed if r["status"] == "unanswered"]
+        else:
+            self.store.log_event("stop_before_orders_were_read", {"left_by_last_run": len(listed)})
+            self.store.commit()
+        for r in listed:
+            awaited = self._fills_awaited.get(r["client_order_id"])
+            self.live_orders[r["client_order_id"]] = awaited.order if awaited else _LiveOrder.from_ledger(r)
 
     def _track_orphans(self) -> None:
         now_ts = time.time()
@@ -2809,7 +3005,7 @@ class SBEDemoGateRunner:
             if not stop_event.is_set():
                 self._stopping = True
                 stop_event.set()
-                self._track_orders_the_last_run_left()
+                self._track_orders_the_ledger_lists()
                 winding_down.append(asyncio.create_task(self._cancel_then_end_tasks(tasks)))
                 asyncio.create_task(main_ws.close())
                 asyncio.create_task(feeds_ws.close())

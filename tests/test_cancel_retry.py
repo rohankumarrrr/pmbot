@@ -59,7 +59,7 @@ class FakeExchange:
             on_another_shard = self.shard.get(order_id, 0) != 0 and "market_ticker" not in request.url.params
             if on_another_shard or self.resting.pop(order_id, None) is None:
                 return httpx.Response(404, json={"error": {"code": "not_found"}})
-            return httpx.Response(200, json={})
+            return httpx.Response(200, json={"order_id": order_id, "reduced_by": "5.00", "ts_ms": 1})
         return httpx.Response(200, json={"orders": []})
 
     def _cancel_entry(self, order_id: str) -> dict[str, Any]:
