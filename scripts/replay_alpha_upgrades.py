@@ -17,22 +17,23 @@ import glob
 import gzip
 import json
 import math
-import random
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any
 
-from pmbot.engines.crypto_pricer import TickBuffer, is_pin_risk, pin_risk_zscore
+from pmbot.engines.crypto_pricer import TickBuffer, is_pin_risk
 from pmbot.microstructure import (
     SignedFlowVPIN,
     cross_strike_consistency,
     linear_reservation_price,
     logit_reservation_price,
 )
-from pmbot.web.collectors import fetch_public_markets
-
-POST_QUEUE_AHEAD_TS = 1796460840.0  # 2026-12-05 03:54 EST (matches collectors.py)
+from pmbot.web.collectors import (
+    POST_QUEUE_AHEAD_TS,
+    _event_cluster_bootstrap_roi as _event_bootstrap_roi,
+    fetch_public_markets,
+)
 
 
 def _asset_from_ticker(ticker: str) -> str:
@@ -46,74 +47,15 @@ def _asset_from_ticker(ticker: str) -> str:
     return "OTHER"
 
 
-def _event_bootstrap_roi(
-    rows: list[dict[str, Any]],
-    *,
-    n_boot: int = 2000,
-    seed: int = 42,
-) -> dict[str, Any]:
-    if not rows:
-        return {
-            "trades": 0,
-            "wins": 0,
-            "win_rate": 0.0,
-            "events": 0,
-            "staked_usd": 0.0,
-            "pnl_usd": 0.0,
-            "roi_pct": 0.0,
-            "ci95_low_pct": 0.0,
-            "ci95_high_pct": 0.0,
-            "sig_pos": False,
-        }
-    by_ev: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
-    for r in rows:
-        by_ev[r["event_ticker"]].append(r)
-    ev_totals = [
-        (sum(x["staked"] for x in grp), sum(x["pnl"] for x in grp))
-        for grp in by_ev.values()
-    ]
-    staked = sum(s for s, _ in ev_totals)
-    pnl = sum(p for _, p in ev_totals)
-    wins = sum(1 for r in rows if r["won"])
-    roi = (100.0 * pnl / staked) if staked > 0 else 0.0
-    rng = random.Random(seed)
-    k = len(ev_totals)
-    boots: list[float] = []
-    for _ in range(n_boot):
-        bs = 0.0
-        bp = 0.0
-        for _ in range(k):
-            s, p = ev_totals[rng.randrange(k)]
-            bs += s
-            bp += p
-        boots.append((100.0 * bp / bs) if bs > 0 else 0.0)
-    boots.sort()
-    lo = boots[int(0.025 * n_boot)]
-    hi = boots[int(0.975 * n_boot)]
-    return {
-        "trades": len(rows),
-        "wins": wins,
-        "win_rate": round(100.0 * wins / len(rows), 1),
-        "events": k,
-        "staked_usd": round(staked, 2),
-        "pnl_usd": round(pnl, 2),
-        "roi_pct": round(roi, 2),
-        "ci95_low_pct": round(lo, 2),
-        "ci95_high_pct": round(hi, 2),
-        "sig_pos": lo > 0.0,
-    }
-
-
 def _load_crypto_cohort(
     con: sqlite3.Connection,
     market_meta: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
     raw = con.execute(
         """SELECT f.id, f.signal_id, f.ticker, f.event_ticker, f.side, f.price, f.contracts,
-                  f.fill_ts, f.spot_at_fill, f.is_counterfactual,
+                  f.fill_ts, f.is_counterfactual,
                   s.ts AS sig_ts, s.index_id, s.spot, s.strike, s.tau_sec,
-                  s.realized_vol, s.implied_vol, s.fair_prob, s.market_bid, s.market_ask,
-                  s.edge, s.delta_cancel_usd
+                  s.realized_vol, s.fair_prob, s.market_bid, s.market_ask
            FROM sbe_crypto_fills f
            JOIN sbe_crypto_signals s ON f.signal_id = s.id
            WHERE f.fill_ts >= ? AND f.is_counterfactual = 0
@@ -141,36 +83,23 @@ def _load_crypto_cohort(
         pnl = (contracts - staked) if won else -staked
         # Elapsed time from signal placement to fill, so tau_at_fill is exact
         tau_at_fill = max(0.0, float(r["tau_sec"]) - max(0.0, float(r["fill_ts"]) - float(r["sig_ts"])))
-        spot_used = float(r["spot_at_fill"] or r["spot"])
         rvol = float(r["realized_vol"] or 0.0)
-        z_place = pin_risk_zscore(float(r["spot"]), float(r["strike"]), float(r["tau_sec"]), rvol)
-        z_fill = pin_risk_zscore(spot_used, float(r["strike"]), tau_at_fill, rvol)
         rows.append(
             {
                 "ticker": t,
                 "event_ticker": r["event_ticker"],
                 "asset": _asset_from_ticker(t),
                 "index_id": r["index_id"],
-                "side": side,
                 "price": price,
-                "contracts": contracts,
-                "staked": staked,
+                "cost": staked,
                 "won": won,
                 "pnl": pnl,
                 "sig_ts": float(r["sig_ts"]),
-                "fill_ts": float(r["fill_ts"]),
                 "spot": float(r["spot"]),
-                "spot_at_fill": spot_used,
                 "strike": float(r["strike"]),
                 "tau_sec": float(r["tau_sec"]),
                 "tau_at_fill": tau_at_fill,
                 "rvol": rvol,
-                "ivol": float(r["implied_vol"] or 0.0),
-                "iv_rv_gap": float(r["implied_vol"] or 0.0) - rvol,
-                "edge": float(r["edge"]),
-                "delta_cancel_usd": float(r["delta_cancel_usd"]),
-                "z_place": z_place,
-                "z_fill": z_fill,
             }
         )
     return rows
@@ -185,7 +114,7 @@ def analyze_engine3_filters(rows: list[dict[str, Any]]) -> dict[str, Any]:
         },
     }
 
-    # Diagnostic breakdown by tau_at_fill and |z_place|
+    # Diagnostic breakdown by tau_at_fill
     tau_buckets = [
         ("tau<15m", lambda r: r["tau_at_fill"] < 900),
         ("15m-30m", lambda r: 900 <= r["tau_at_fill"] < 1800),
@@ -342,7 +271,7 @@ def analyze_tape_jump_and_vpin(
                                                 "asset": flist[c]["asset"],
                                                 "won": flist[c]["won"],
                                                 "pnl": flist[c]["pnl"],
-                                                "staked": flist[c]["staked"],
+                                                "cost": flist[c]["cost"],
                                                 "rv_ratio": js.rv_ratio,
                                                 "jump_share": js.jump_share,
                                                 "max_abs_ret": js.max_abs_log_ret,
@@ -410,9 +339,9 @@ def analyze_tape_jump_and_vpin(
             for x in crypto_jump_snapshots
             if not ((x["rv_ratio"] or 0.0) > 1.75 or x["jump_share"] > 0.45)
         ]
-        tot_s = sum(x["staked"] for x in crypto_jump_snapshots)
+        tot_s = sum(x["cost"] for x in crypto_jump_snapshots)
         tot_p = sum(x["pnl"] for x in crypto_jump_snapshots)
-        ks = sum(x["staked"] for x in kept_j)
+        ks = sum(x["cost"] for x in kept_j)
         kp = sum(x["pnl"] for x in kept_j)
         jump_summary["tape_window_baseline_roi_pct"] = round(100.0 * tot_p / tot_s, 2) if tot_s else 0.0
         jump_summary["tape_window_filtered_trades"] = len(kept_j)

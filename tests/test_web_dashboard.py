@@ -3,6 +3,7 @@ from __future__ import annotations
 import gzip
 import json
 import re
+import shutil
 import socket
 import sqlite3
 import struct
@@ -139,23 +140,12 @@ def _build_synthetic_sbe_db(path: Path) -> None:
 def _build_synthetic_workspace(tmp_path: Path) -> Path:
     (tmp_path / "data" / "tape").mkdir(parents=True)
     (tmp_path / "logs").mkdir(parents=True)
-    (tmp_path / "config").mkdir(parents=True)
     (tmp_path / "docs").mkdir(parents=True)
     (tmp_path / "research" / "out").mkdir(parents=True)
 
     _build_synthetic_sbe_db(tmp_path / "data" / "sbe_shadow.sqlite")
 
-    for name in ("settings.yaml", "live.yaml", "twin.yaml", "demo.yaml"):
-        src = Path("config") / name
-        content = src.read_text(encoding="utf-8")
-        if name == "settings.yaml":
-            content = content.replace("data/ledger.sqlite", str(tmp_path / "data" / "ledger.sqlite"))
-        elif name == "twin.yaml":
-            content = content.replace("data/ledger_twin.sqlite", str(tmp_path / "data" / "ledger_twin.sqlite"))
-        elif name == "demo.yaml":
-            content = content.replace("data/ledger_demo.sqlite", str(tmp_path / "data" / "ledger_demo.sqlite"))
-        (tmp_path / "config" / name).write_text(content, encoding="utf-8")
-    (tmp_path / "config" / "gates.yaml").write_text(Path("config/gates.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+    shutil.copytree(Path("config"), tmp_path / "config")
 
     led = Ledger(tmp_path / "data" / "ledger.sqlite")
     ts = int(time.time())
@@ -316,9 +306,10 @@ def test_dashboard_http_and_sse_server_end_to_end(tmp_path):
                 assert r.status == 200, asset
                 assert r.read(), asset
 
-        with pytest.raises(urllib.error.HTTPError) as exc:
-            urllib.request.urlopen(f"{base}/static/../../pyproject.toml", timeout=5)
-        assert exc.value.code == 404
+        for bad_path in ("/static/../server.py", "/static/missing.js"):
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(f"{base}{bad_path}", timeout=5)
+            assert exc.value.code == 404
 
         with urllib.request.urlopen(f"{base}/api/health", timeout=5) as r:
             health = json.loads(r.read().decode("utf-8"))

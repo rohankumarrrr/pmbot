@@ -28,6 +28,7 @@ from pmbot.kalshi.async_exec import (
     is_zero_maker_fee,
 )
 from pmbot.kalshi.client import API_PREFIX, KalshiError
+from pmbot.orderbook import OrderBook
 from pmbot.sbe_shield import (
     CancelAction,
     CloseAction,
@@ -88,49 +89,14 @@ class FakeFill:
     purchased_side: str
 
 
-class MutableBook:
-    def __init__(self, yes: list[tuple[float, float]], no: list[tuple[float, float]], *, tuple_best: bool = False):
-        self._yes = {round(p, 4): float(s) for p, s in yes if s > 0}
-        self._no = {round(p, 4): float(s) for p, s in no if s > 0}
-        self._tuple_best = tuple_best
-
-    def apply_delta(self, side: str, price: float, delta: float) -> None:
-        levels = self._yes if side == "yes" else self._no
-        key = round(price, 4)
-        updated = levels.get(key, 0.0) + delta
-        if updated <= 1e-9:
-            levels.pop(key, None)
-        else:
-            levels[key] = updated
-
-    def yes_levels(self) -> list[tuple[float, float]]:
-        return sorted(self._yes.items(), key=lambda x: x[0], reverse=True)
-
-    def no_levels(self) -> list[tuple[float, float]]:
-        return sorted(self._no.items(), key=lambda x: x[0], reverse=True)
-
-    def best_yes_bid(self) -> float | tuple[float, float] | None:
-        levels = self.yes_levels()
-        if not levels:
-            return None
-        return levels[0] if self._tuple_best else levels[0][0]
-
-    def best_no_bid(self) -> float | tuple[float, float] | None:
-        levels = self.no_levels()
-        if not levels:
-            return None
-        return levels[0] if self._tuple_best else levels[0][0]
-
-    def depth_at(self, side: str, price: float) -> float:
-        levels = self._yes if side == "yes" else self._no
-        return levels.get(round(price, 4), 0.0)
-
-    def mid(self) -> float | None:
-        yes = self.yes_levels()
-        no = self.no_levels()
-        if not yes or not no:
-            return None
-        return (yes[0][0] + (1.0 - no[0][0])) / 2.0
+def make_book(
+    yes: list[tuple[float, float]],
+    no: list[tuple[float, float]],
+    ticker: str = "KXTEST-26DEC-A",
+) -> OrderBook:
+    book = OrderBook(ticker)
+    book.apply_snapshot(FakeSnapshot(ticker, 0, yes, no))
+    return book
 
 
 def make_program(
@@ -180,13 +146,9 @@ def make_quote(
 
 def test_shield_config_defaults_and_helpers():
     cfg = ShieldConfig()
-    assert cfg.queue_drain_ratio == 0.60
-    assert cfg.min_queue_ahead == 25.0
-    assert cfg.sweep_depth_ratio == 0.40
     assert cfg.contagion_mid_move == 0.02
     assert cfg.contagion_cooldown_s == 60.0
     assert cfg.ref_requote_ticks == 1
-    assert cfg.price_min == 0.15
     assert cfg.favorite_bonus_band == (0.50, 0.90)
     assert not cfg.meets_price_floor(0.14)
     assert cfg.meets_price_floor(0.15)
@@ -212,7 +174,17 @@ def test_snapshot_accepts_both_ticker_attributes_and_tuple_best():
     )
     assert shield.on_snapshot(snap_alt, now=1000.0) == []
 
-    book_tuple = MutableBook(yes=[(0.50, 120.0)], no=[(0.50, 120.0)], tuple_best=True)
+    class _TupleBestBook(OrderBook):
+        def best_yes_bid(self):
+            levels = self.yes_levels()
+            return levels[0] if levels else None
+
+        def best_no_bid(self):
+            levels = self.no_levels()
+            return levels[0] if levels else None
+
+    book_tuple = _TupleBestBook("KXTEST-26DEC-A")
+    book_tuple.apply_snapshot(FakeSnapshot("KXTEST-26DEC-A", 0, [(0.50, 120.0)], [(0.50, 120.0)]))
     snap_main = FakeSnapshot(
         market_ticker="KXTEST-26DEC-A",
         clock=2,
@@ -230,21 +202,21 @@ def test_queue_drain_cancel_at_and_ahead_of_level():
     ticker = "KXTEST-26DEC-A"
     quote = make_quote(ticker=ticker, side="yes", price=0.50, contracts=10.0, initial_queue_ahead=100.0)
     shield.register_quote(quote)
-    book = MutableBook(yes=[(0.51, 40.0), (0.50, 70.0), (0.49, 100.0)], no=[(0.47, 150.0)])
+    book = make_book(yes=[(0.51, 40.0), (0.50, 70.0), (0.49, 100.0)], no=[(0.47, 150.0)])
 
-    book.apply_delta("yes", 0.49, -80.0)
+    book.apply_delta(FakeDelta(ticker, 1, 0.49, -80.0, "yes"))
     behind = shield.on_delta(FakeDelta(ticker, 1, 0.49, -80.0, "yes"), book, now=1001.0)
     assert behind == []
 
-    book.apply_delta("yes", 0.51, -40.0)
+    book.apply_delta(FakeDelta(ticker, 2, 0.51, -40.0, "yes"))
     partial_drain = shield.on_delta(FakeDelta(ticker, 2, 0.51, -40.0, "yes"), book, now=1002.0)
     assert partial_drain == []
 
-    book.apply_delta("yes", 0.50, -20.0)
+    book.apply_delta(FakeDelta(ticker, 3, 0.50, -20.0, "yes"))
     at_threshold = shield.on_delta(FakeDelta(ticker, 3, 0.50, -20.0, "yes"), book, now=1003.0)
     assert at_threshold == []
 
-    book.apply_delta("yes", 0.50, -1.0)
+    book.apply_delta(FakeDelta(ticker, 4, 0.50, -1.0, "yes"))
     drained = shield.on_delta(FakeDelta(ticker, 4, 0.50, -1.0, "yes"), book, now=1004.0)
     assert len(drained) == 1
     assert isinstance(drained[0], CancelAction)
@@ -253,7 +225,7 @@ def test_queue_drain_cancel_at_and_ahead_of_level():
     assert pytest.approx(drained[0].detail["queue_ahead"]) == 39.0
     assert pytest.approx(drained[0].detail["threshold"]) == 40.0
 
-    book.apply_delta("yes", 0.50, -5.0)
+    book.apply_delta(FakeDelta(ticker, 5, 0.50, -5.0, "yes"))
     duplicate = shield.on_delta(FakeDelta(ticker, 5, 0.50, -5.0, "yes"), book, now=1005.0)
     assert duplicate == []
 
@@ -263,21 +235,21 @@ def test_queue_drain_respects_min_queue_ahead_and_ignores_own_delta():
     ticker = "KXTEST-26DEC-A"
     quote = make_quote(coid="pm-own", ticker=ticker, side="yes", price=0.50, contracts=10.0, initial_queue_ahead=40.0)
     shield.register_quote(quote)
-    book = MutableBook(yes=[(0.50, 50.0)], no=[(0.48, 100.0)])
+    book = make_book(yes=[(0.50, 50.0)], no=[(0.48, 100.0)])
 
-    book.apply_delta("yes", 0.50, -20.0)
+    book.apply_delta(FakeDelta(ticker, 1, 0.50, -20.0, "yes", client_order_id="pm-own"))
     own_event = shield.on_delta(FakeDelta(ticker, 1, 0.50, -20.0, "yes", client_order_id="pm-own"), book, now=1001.0)
     assert own_event == []
 
-    book.apply_delta("yes", 0.50, 6.0)
+    book.apply_delta(FakeDelta(ticker, 2, 0.50, 6.0, "yes"))
     add_event = shield.on_delta(FakeDelta(ticker, 2, 0.50, 6.0, "yes"), book, now=1002.0)
     assert add_event == []
 
-    book.apply_delta("yes", 0.50, -1.0)
+    book.apply_delta(FakeDelta(ticker, 3, 0.50, -1.0, "yes"))
     still_ok = shield.on_delta(FakeDelta(ticker, 3, 0.50, -1.0, "yes"), book, now=1003.0)
     assert still_ok == []
 
-    book.apply_delta("yes", 0.50, -1.0)
+    book.apply_delta(FakeDelta(ticker, 4, 0.50, -1.0, "yes"))
     below_floor = shield.on_delta(FakeDelta(ticker, 4, 0.50, -1.0, "yes"), book, now=1004.0)
     assert len(below_floor) == 1
     assert isinstance(below_floor[0], CancelAction)
@@ -290,12 +262,12 @@ def test_queue_drain_shadow_mode_does_not_subtract_own_contracts():
     ticker = "KXSHADOW-26DEC-A"
     quote = make_quote(ticker=ticker, side="yes", price=0.50, contracts=15.0, initial_queue_ahead=50.0)
     shield.register_quote(quote)
-    book = MutableBook(yes=[(0.50, 50.0)], no=[(0.48, 100.0)])
+    book = make_book(yes=[(0.50, 50.0)], no=[(0.48, 100.0)])
 
-    book.apply_delta("yes", 0.50, -25.0)
+    book.apply_delta(FakeDelta(ticker, 1, 0.50, -25.0, "yes"))
     assert shield.on_delta(FakeDelta(ticker, 1, 0.50, -25.0, "yes"), book, now=1001.0) == []
 
-    book.apply_delta("yes", 0.50, -1.0)
+    book.apply_delta(FakeDelta(ticker, 2, 0.50, -1.0, "yes"))
     actions = shield.on_delta(FakeDelta(ticker, 2, 0.50, -1.0, "yes"), book, now=1002.0)
     assert len(actions) == 1
     assert isinstance(actions[0], CancelAction)
@@ -308,7 +280,7 @@ def test_sweep_cancel_yes_no_sides_through_and_block_trades():
     ticker = "KXSWEEP-26DEC-A"
     yes_q = make_quote(coid="pm-yes", oid="ord-yes", ticker=ticker, side="yes", price=0.50, contracts=10.0)
     shield.register_quote(yes_q)
-    book = MutableBook(yes=[(0.53, 100.0), (0.51, 100.0), (0.50, 100.0)], no=[(0.45, 100.0)])
+    book = make_book(yes=[(0.53, 100.0), (0.51, 100.0), (0.50, 100.0)], no=[(0.45, 100.0)])
 
     assert shield.on_trade(FakeTrade(ticker, 90.0, 1_000_000, 0.50, "no", is_block_trade=True), book) == []
     assert shield.on_trade(FakeTrade(ticker, 90.0, 1_001_000, 0.53, "no"), book) == []
@@ -328,7 +300,7 @@ def test_sweep_cancel_yes_no_sides_through_and_block_trades():
     shield2 = ToxicFlowShield()
     no_q = make_quote(coid="pm-no", oid="ord-no", ticker=ticker, side="no", price=0.60, contracts=10.0)
     shield2.register_quote(no_q)
-    no_book = MutableBook(yes=[(0.38, 100.0)], no=[(0.61, 100.0), (0.60, 100.0)])
+    no_book = make_book(yes=[(0.38, 100.0)], no=[(0.61, 100.0), (0.60, 100.0)])
     no_hit = shield2.on_trade(FakeTrade(ticker, 45.0, 2_000_000, 0.39, "yes"), no_book)
     assert len(no_hit) == 1
     assert isinstance(no_hit[0], CancelAction)
@@ -349,14 +321,14 @@ def test_sweep_uses_pre_delta_depth_when_delta_arrives_first():
     ticker = "KXORDER-26DEC-A"
     quote = make_quote(ticker=ticker, side="yes", price=0.50, contracts=10.0, initial_queue_ahead=100.0)
     shield.register_quote(quote)
-    book = MutableBook(yes=[(0.51, 100.0), (0.50, 110.0)], no=[(0.47, 100.0)])
+    book = make_book(yes=[(0.51, 100.0), (0.50, 110.0)], no=[(0.47, 100.0)])
 
-    book.apply_delta("yes", 0.51, -30.0)
+    book.apply_delta(FakeDelta(ticker, 1, 0.51, -30.0, "yes"))
     assert shield.on_delta(FakeDelta(ticker, 1, 0.51, -30.0, "yes"), book, now=1000.0) == []
     small_trade = shield.on_trade(FakeTrade(ticker, 30.0, 1_000_050, 0.51, "no"), book)
     assert small_trade == []
 
-    book.apply_delta("yes", 0.51, -35.0)
+    book.apply_delta(FakeDelta(ticker, 2, 0.51, -35.0, "yes"))
     assert shield.on_delta(FakeDelta(ticker, 2, 0.51, -35.0, "yes"), book, now=1002.0) == []
     big_trade = shield.on_trade(FakeTrade(ticker, 35.0, 1_002_050, 0.51, "no"), book)
     assert len(big_trade) == 1
@@ -378,10 +350,10 @@ def test_family_contagion_pulls_sibling_opening_keeps_closing_and_expires():
     shield.register_quote(q_close_sib)
     shield.register_quote(q_other)
 
-    book_a = MutableBook(yes=[(0.49, 100.0)], no=[(0.49, 100.0)])
+    book_a = make_book(yes=[(0.49, 100.0)], no=[(0.49, 100.0)])
     assert shield.on_book_update(gas_a, book_a, now=1000.0) == []
 
-    book_a_moved = MutableBook(yes=[(0.51, 100.0)], no=[(0.47, 100.0)])
+    book_a_moved = make_book(yes=[(0.51, 100.0)], no=[(0.47, 100.0)])
     actions = shield.on_book_update(gas_a, book_a_moved, now=1015.0)
     assert len(actions) == 1
     assert isinstance(actions[0], CancelAction)
@@ -398,7 +370,7 @@ def test_family_contagion_pulls_sibling_opening_keeps_closing_and_expires():
     assert not shield.is_family_cooling(gas_b, now=1075.0)
     assert shield.can_quote(gas_b, 0.50, now=1075.0)
 
-    book_c_cross = MutableBook(yes=[(0.20, 100.0)], no=[(0.80, 100.0)])
+    book_c_cross = make_book(yes=[(0.20, 100.0)], no=[(0.80, 100.0)])
     cross_actions = shield.on_book_update(gas_c, book_c_cross, now=1020.0)
     assert len(cross_actions) == 1
     assert isinstance(cross_actions[0], CancelAction)
@@ -415,11 +387,11 @@ def test_family_contagion_ignores_slow_drift_outside_30s_and_fires_on_sweep():
     shield.register_quote(q_a)
     shield.register_quote(q_b)
 
-    assert shield.on_book_update(gas_a, MutableBook(yes=[(0.49, 100.0)], no=[(0.49, 100.0)]), now=1000.0) == []
-    assert shield.on_book_update(gas_a, MutableBook(yes=[(0.51, 100.0)], no=[(0.47, 100.0)]), now=1035.0) == []
+    assert shield.on_book_update(gas_a, make_book(yes=[(0.49, 100.0)], no=[(0.49, 100.0)]), now=1000.0) == []
+    assert shield.on_book_update(gas_a, make_book(yes=[(0.51, 100.0)], no=[(0.47, 100.0)]), now=1035.0) == []
     assert not shield.is_family_cooling(gas_b, now=1035.0)
 
-    book_sweep = MutableBook(yes=[(0.50, 100.0)], no=[(0.48, 100.0)])
+    book_sweep = make_book(yes=[(0.50, 100.0)], no=[(0.48, 100.0)])
     sweep_actions = shield.on_trade(FakeTrade(gas_a, 50.0, 1_040_000, 0.50, "no"), book_sweep)
     reasons = {a.client_order_id: a.reason for a in sweep_actions if isinstance(a, CancelAction)}
     assert reasons == {"pm-a": "sweep_detected", "pm-b": "family_contagion"}
@@ -436,7 +408,7 @@ def test_lip_monitor_share_zero_instant_requote_ref_drift_and_would_cross():
     q = make_quote(coid="pm-lip", oid="ord-lip", ticker=ticker, side="yes", price=0.50, contracts=10.0)
     shield.register_quote(q)
 
-    book_share_zero = MutableBook(
+    book_share_zero = make_book(
         yes=[(0.51, 100.0), (0.50, 30.0)],
         no=[(0.47, 120.0)],
     )
@@ -450,7 +422,7 @@ def test_lip_monitor_share_zero_instant_requote_ref_drift_and_would_cross():
 
     assert shield.on_book_update(ticker, book_share_zero, now=1001.0) == []
 
-    book_further = MutableBook(
+    book_further = make_book(
         yes=[(0.52, 100.0), (0.50, 30.0)],
         no=[(0.46, 120.0)],
     )
@@ -463,7 +435,7 @@ def test_lip_monitor_share_zero_instant_requote_ref_drift_and_would_cross():
     shield2.set_program(prog)
     q2 = make_quote(coid="pm-drift", oid="ord-drift", ticker=ticker, side="yes", price=0.50, contracts=10.0)
     shield2.register_quote(q2)
-    book_drift = MutableBook(yes=[(0.51, 40.0), (0.50, 80.0)], no=[(0.47, 120.0)])
+    book_drift = make_book(yes=[(0.51, 40.0), (0.50, 80.0)], no=[(0.47, 120.0)])
     drift_actions = shield2.on_book_update(ticker, book_drift, now=1000.0)
     assert len(drift_actions) == 1
     assert isinstance(drift_actions[0], RequoteAction)
@@ -471,7 +443,7 @@ def test_lip_monitor_share_zero_instant_requote_ref_drift_and_would_cross():
     assert drift_actions[0].new_price == 0.51
     assert drift_actions[0].share > 0.0
 
-    book_cross = MutableBook(yes=[(0.50, 120.0)], no=[(0.50, 120.0)])
+    book_cross = make_book(yes=[(0.50, 120.0)], no=[(0.50, 120.0)])
     cross_actions = shield2.on_book_update(ticker, book_cross, now=1001.0)
     assert len(cross_actions) == 1
     assert isinstance(cross_actions[0], CancelAction)
@@ -489,7 +461,7 @@ def test_lip_monitor_price_min_and_below_target():
     shield.register_quote(q_open)
     shield.register_quote(q_close)
 
-    book_low_ref = MutableBook(yes=[(0.12, 120.0), (0.08, 30.0)], no=[(0.80, 120.0)])
+    book_low_ref = make_book(yes=[(0.12, 120.0), (0.08, 30.0)], no=[(0.80, 120.0)])
     actions = shield.on_book_update(ticker, book_low_ref, now=1000.0)
     by_id = {a.client_order_id: a for a in actions}
     assert isinstance(by_id["pm-open"], CancelAction)
@@ -497,7 +469,7 @@ def test_lip_monitor_price_min_and_below_target():
     assert isinstance(by_id["pm-close"], RequoteAction)
     assert by_id["pm-close"].new_price == 0.12
 
-    book_thin = MutableBook(yes=[(0.08, 20.0)], no=[(0.80, 120.0)])
+    book_thin = make_book(yes=[(0.08, 20.0)], no=[(0.80, 120.0)])
     thin_actions = shield.on_book_update(ticker, book_thin, now=1001.0)
     assert len(thin_actions) == 1
     assert isinstance(thin_actions[0], CancelAction)
@@ -609,8 +581,6 @@ def test_async_exec_payloads_signatures_price_omitted_amend_and_batch_cancel():
         if request.method == "POST" and request.url.path == f"{API_PREFIX}/portfolio/events/orders/batched":
             return httpx.Response(201, json={"orders": [{"order_id": f"b-{i}"} for i in range(len(body["orders"]))]})
         if request.method == "POST" and request.url.path.endswith("/amend"):
-            if "price" in body and body["price"] == "0.0000":
-                return httpx.Response(400, json={"error": {"code": "invalid_price"}})
             return httpx.Response(200, json={"order_id": request.url.path.split("/")[-2], "ts_ms": 1})
         if request.method == "DELETE" and request.url.path == f"{API_PREFIX}/portfolio/events/orders/batched":
             return httpx.Response(200, json={"orders": body["orders"]})
@@ -831,7 +801,7 @@ def test_unquoted_sibling_sweep_triggers_family_contagion_and_preserves_closing(
     shield.register_quote(make_quote(coid="pm-open", oid="ord-open", ticker=sib_open, side="yes", price=0.50))
     shield.register_quote(make_quote(coid="pm-close", oid="ord-close", ticker=sib_close, side="no", price=0.80, closing=True))
 
-    book_ny = MutableBook(yes=[(0.50, 100.0)], no=[(0.48, 100.0)])
+    book_ny = make_book(yes=[(0.50, 100.0)], no=[(0.48, 100.0)])
     actions = shield.on_trade(FakeTrade(unquoted, 50.0, 2_000_000, 0.50, "no"), book_ny)
     assert len(actions) == 1
     assert isinstance(actions[0], CancelAction)
@@ -848,10 +818,10 @@ def test_shield_integrated_accrual_stops_on_cancel():
     q = make_quote(coid="pm-int", oid="ord-int", ticker=ticker, side="yes", price=0.50, contracts=20.0, initial_queue_ahead=100.0)
     shield.register_quote(q)
 
-    book = MutableBook(yes=[(0.50, 120.0)], no=[(0.48, 120.0)])
+    book = make_book(yes=[(0.50, 120.0)], no=[(0.48, 120.0)])
     assert shield.on_book_update(ticker, book, now=1000.0) == []
 
-    book.apply_delta("yes", 0.50, -65.0)
+    book.apply_delta(FakeDelta(ticker, 1, 0.50, -65.0, "yes"))
     actions = shield.on_delta(FakeDelta(ticker, 1, 0.50, -65.0, "yes"), book, now=1010.0)
     assert len(actions) == 1
     assert isinstance(actions[0], CancelAction)

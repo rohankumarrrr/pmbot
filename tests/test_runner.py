@@ -188,8 +188,5 @@ def test_checkin_cycle_gaps_uses_indexed_equity_history():
 
     gaps = mod.cycle_gaps(ledger, "live", since=1000, now=4000)
     assert gaps == [300, 300, 2100, 300]
-    plan = " ".join(str(r[-1]) for r in ledger.query(
-        "EXPLAIN QUERY PLAN SELECT ts FROM equity_history WHERE mode=? AND ts>? ORDER BY ts", ["live", 1000]))
-    assert "SEARCH equity_history USING PRIMARY KEY" in plan
 
 

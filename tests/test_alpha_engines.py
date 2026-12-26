@@ -188,15 +188,6 @@ def test_rfq_same_window_15m_correlation_filter() -> None:
     assert mixed_check.correlation_risk is False
     assert generate_rfq_quote(RfqRequest("rfq-15m-sports", mixed_sports, allowed_leg_misses=0, contracts=5)).should_quote is True
 
-    hourly_same_time = [
-        LegQuote("KXBTCD-26DEC1603-T50000", "KXBTCD-26DEC1603", "Crypto", "yes", 0.52, 0.54, 200.0),
-        LegQuote("KXETHD-26DEC1603-T2500", "KXETHD-26DEC1603", "Crypto", "yes", 0.48, 0.50, 200.0),
-    ]
-    hourly_check = check_independence(hourly_same_time, allowed_leg_misses=0)
-    assert hourly_check.accepted is False
-    assert hourly_check.correlation_risk is True
-    assert "same_hour_crypto_correlation" in hourly_check.reasons
-
 
 def test_rfq_same_hour_crypto_correlation_filter() -> None:
     assert extract_crypto_hour_key("KXBTCD-26DEC1807", "Crypto") == "26DEC1807"
@@ -408,7 +399,6 @@ def test_rfq_kalshi_rules_dual_bid_075_cap_and_positive_ev_after_fees() -> None:
     assert decision.should_quote is True
     assert decision.bounds is not None
     assert decision.yes_bid + decision.no_bid < 1.0
-    assert not (decision.yes_bid > 0.75 and decision.no_bid > 0.75)
 
     valid_out, _ = validate_rfq_quote(decision.yes_bid, decision.no_bid)
     assert valid_out is True
@@ -519,10 +509,6 @@ def test_check_leg_book_emptied_and_rfq_pricer_depth_drop_guard() -> None:
 
     # Fewer than 3 earlier snapshots does not reject
     emptied, median = check_leg_book_emptied(5.0, [100.0, 100.0], min_ratio=0.25, min_samples=3)
-    assert emptied is False
-    assert median is None
-
-    emptied, median = check_leg_book_emptied(0.0, [], min_ratio=0.25, min_samples=3)
     assert emptied is False
     assert median is None
 

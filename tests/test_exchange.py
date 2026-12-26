@@ -245,8 +245,6 @@ def test_fill_racing_with_cancel_is_still_synced_and_passes_self_check(rig):
     assert check(ledger, broker.client, "demo").ok
 
 
-# --- self-check ---------------------------------------------------------------
-
 def age(ledger, seconds=600):
     """Make every order old enough that listing lag no longer excuses a mismatch."""
     ledger.execute("UPDATE orders SET created_ts = created_ts - ?", [seconds])
@@ -302,8 +300,6 @@ def test_one_bad_check_warns_and_a_second_in_a_row_halts(rig):
     assert check_and_react(ledger, broker.client, "demo")[1] is False
     assert ledger.get_state("inconsistent_streak:demo") == 0
 
-
-# --- order leases ------------------------------------------------------------
 
 def test_orders_carry_a_short_lease_that_renew_pushes_forward(rig):
     exchange, broker, ledger = rig

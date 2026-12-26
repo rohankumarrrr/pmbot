@@ -8,7 +8,7 @@ import pytest
 from pmbot.kalshi import sbe
 from pmbot.lp import Program
 from test_graceful_stop import FakeExchange, _demo_runner
-from test_sbe_shield import MutableBook
+from test_sbe_shield import FakeDelta, make_book
 
 TICKER = "KXFAKE-T1"
 OTHERS_AHEAD = 60.0
@@ -30,21 +30,22 @@ async def fill_found_by_the_reconcile(runner, order, contracts):
 
 
 def others_add(runner, contracts):
-    runner.books[TICKER].apply_delta("yes", 0.5, contracts)
-    runner.handle_main_event(sbe.OrderbookDelta(
+    delta = sbe.OrderbookDelta(
         sid=1, seq=2, sending_ts_ms=0, request_id=None, clock=1, market_id="m", market_ticker=TICKER,
-        price=0.5, delta=contracts, side="yes", updated_ts_ms=None))
+        price=0.5, delta=contracts, side="yes", updated_ts_ms=None)
+    runner.books[TICKER].apply_delta(delta)
+    runner.handle_main_event(delta)
 
 
 @contextlib.asynccontextmanager
 async def resting_quote(tmp_path, contracts):
     runner = _demo_runner(tmp_path, FakeExchange())
-    runner.books = {TICKER: MutableBook([(0.5, OTHERS_AHEAD)], [(0.45, 300.0)])}
+    runner.books = {TICKER: make_book([(0.5, OTHERS_AHEAD)], [(0.45, 300.0)], TICKER)}
     runner.shield.set_program(Program(TICKER, "KXFAKE", 100.0, 20.0, 0.5, 0.0, 4e9))
     runner._unwind_open_inventory = lambda _positions: asyncio.sleep(0)
     order = await runner._place_live_order(
         engine="lip", ticker=TICKER, side="yes", price=0.5, contracts=contracts, initial_queue_ahead=OTHERS_AHEAD)
-    runner.books[TICKER].apply_delta("yes", 0.5, contracts)
+    runner.books[TICKER].apply_delta(FakeDelta(TICKER, 0, 0.5, contracts, "yes"))
     yield runner, order
     runner.store.close()
 
@@ -57,7 +58,7 @@ def share_of(runner, order):
 def test_a_part_filled_quote_is_credited_for_what_still_rests(tmp_path, fill):
     async def scenario():
         async with resting_quote(tmp_path, 50) as (runner, order):
-            runner.books[TICKER].apply_delta("yes", 0.5, -40)
+            runner.books[TICKER].apply_delta(FakeDelta(TICKER, 0, 0.5, -40, "yes"))
             await fill(runner, order, 40.0)
             assert order.remaining == 10
             assert share_of(runner, order) == pytest.approx(10 / (10 + OTHERS_AHEAD))
@@ -71,7 +72,7 @@ def test_a_part_filled_quote_is_credited_for_what_still_rests(tmp_path, fill):
 def test_a_part_fill_does_not_change_when_a_drained_queue_pulls_the_quote(tmp_path, fill):
     async def scenario():
         async with resting_quote(tmp_path, 50) as (runner, order):
-            runner.books[TICKER].apply_delta("yes", 0.5, -20)
+            runner.books[TICKER].apply_delta(FakeDelta(TICKER, 0, 0.5, -20, "yes"))
             await fill(runner, order, 20.0)
             others_add(runner, -(OTHERS_AHEAD - 25 - 20))
             assert not runner._pending_cancel_cids

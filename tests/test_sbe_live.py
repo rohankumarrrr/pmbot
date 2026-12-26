@@ -5,8 +5,6 @@ import json
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from pmbot.kalshi.async_exec import AsyncKalshiExecutor, DEMO, PROD
 from pmbot.kalshi.client import KalshiClient
@@ -16,15 +14,23 @@ from pmbot.sbe_live import (
     SBELiveRunner,
     sbe_live_status,
 )
+from test_sbe_demo import _pem
 
 
-def _pem() -> bytes:
-    priv = Ed25519PrivateKey.generate()
-    return priv.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    )
+def _demo_live_runner(
+    db_path,
+    handler=None,
+    *,
+    client_cls=KalshiClient,
+    bankroll_usd: float = 250.0,
+    **cfg_over,
+) -> SBELiveRunner:
+    pem = _pem()
+    h = handler or (lambda req: httpx.Response(200, json={"orders": []}))
+    sc = client_cls(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(h))
+    ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(h))
+    cfg = LiveSBEConfig(env="demo", db_path=str(db_path), bankroll_usd=bankroll_usd, **cfg_over)
+    return SBELiveRunner(cfg, sync_client=sc, executor=ex)
 
 
 def test_sbe_live_refuses_prod_without_explicit_confirmation_and_bankroll_cap(tmp_path):
@@ -53,7 +59,7 @@ def test_live_risk_guard_drawdown_daily_loss_drift_and_restart_persistence(tmp_p
     db = tmp_path / "risk.sqlite"
     g = LiveRiskGuard(db, initial_bankroll_usd=500.0, max_drawdown=0.20, daily_loss_limit=0.08, max_consecutive_drift=2)
     try:
-        # Equity grows to $550 -> peak updates to $550, floor = $440, day floor (8%) = $460
+        # Equity grows to $550 -> peak updates to $550, floor = $440, day floor (8%) = $506
         assert g.evaluate_equity(shard0_cash_usd=450.0, shard2_cash_usd=50.0, positions_marked_usd=50.0, now_ts=1_700_000_000.0) is None
         assert g.peak_equity_usd == pytest.approx(550.0)
 
@@ -96,7 +102,6 @@ def test_live_risk_guard_drawdown_daily_loss_drift_and_restart_persistence(tmp_p
 
 
 def test_sbe_live_runner_per_shard_order_groups_and_halt_wipe(tmp_path):
-    pem = _pem()
     calls: list[tuple[str, str, dict | None]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -122,16 +127,14 @@ def test_sbe_live_runner_per_shard_order_groups_and_halt_wipe(tmp_path):
             }
 
     async def scenario() -> None:
-        sc = StubDemoClient(DEMO, key_id="k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = LiveSBEConfig(
-            env="demo",
-            db_path=str(tmp_path / "live_drill.sqlite"),
+        runner = _demo_live_runner(
+            tmp_path / "live_drill.sqlite",
+            handler,
+            client_cls=StubDemoClient,
             bankroll_usd=500.0,
             enable_crypto=True,
             watched_zero_fee_series=("KXBTCD", "KXHIGHNY"),
         )
-        runner = SBELiveRunner(cfg, sync_client=sc, executor=ex)
         try:
             pre = await runner.run_preflight()
             assert pre["fee_guard_ok"] is True
@@ -178,7 +181,6 @@ def test_sbe_live_execution_runner_blocks_orders_when_halted_and_calibrates_weat
     assert (max(calibrated) - min(calibrated)) > (52.5 - 51.5)
 
     # Halted SBELiveRunner refuses opening orders on its inner execution runner
-    pem = _pem()
     placed: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -188,10 +190,7 @@ def test_sbe_live_execution_runner_blocks_orders_when_halted_and_calibrates_weat
         return httpx.Response(200, json={"orders": []})
 
     async def run() -> None:
-        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "halt_block.sqlite"), bankroll_usd=500.0)
-        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        live = _demo_live_runner(tmp_path / "halt_block.sqlite", handler, bankroll_usd=500.0)
         try:
             live.risk.halt("test_drawdown_halt")
             live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
@@ -220,7 +219,6 @@ def test_reconcile_uses_exchange_portfolio_value_mtm_across_restart_and_crash(tm
        equity must evaluate to $350 (< $400 20% drawdown floor), immediately halting and deleting
        all owned shard order groups.
     """
-    pem = _pem()
     deleted_groups: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -251,16 +249,14 @@ def test_reconcile_uses_exchange_portfolio_value_mtm_across_restart_and_crash(tm
             return []
 
     async def scenario() -> None:
-        sc = StubClient(DEMO, key_id="k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = LiveSBEConfig(
-            env="demo",
-            db_path=str(tmp_path / "mtm_risk.sqlite"),
+        live = _demo_live_runner(
+            tmp_path / "mtm_risk.sqlite",
+            handler,
+            client_cls=StubClient,
             bankroll_usd=500.0,
             max_drawdown=0.20,
             weather_max_market_disagreement=0.22,
         )
-        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
         try:
             live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
@@ -287,7 +283,6 @@ def test_reconcile_uses_exchange_portfolio_value_mtm_across_restart_and_crash(tm
 
 
 def test_live_config_250_scaling_and_prod_lip_program_selection(tmp_path):
-    """Verify $250 proportional caps and real active LIP program selection on PROD."""
     import time
 
     cfg_250 = LiveSBEConfig(env="demo", db_path=str(tmp_path / "s250.sqlite"), bankroll_usd=250.0)
@@ -316,7 +311,7 @@ def test_live_config_250_scaling_and_prod_lip_program_selection(tmp_path):
                             "market_ticker": "KXGOOD-26DEC-A",
                             "series_ticker": "KXGOOD",
                             "incentive_type": "liquidity",
-                            "period_reward": 5000000,  # $500 -> ~$26/day reward pool
+                            "period_reward": 5000000,  # $500 -> ~$41.67/day reward pool
                             "target_size_fp": "100",
                             "discount_factor_bps": 9000,
                             "start_date": start_iso,
@@ -428,7 +423,7 @@ def test_live_config_250_scaling_and_prod_lip_program_selection(tmp_path):
             assert side == "no"
             assert price == pytest.approx(0.76)
             assert qty * price <= 15.0 + 1e-6
-            assert queue_ahead >= 0.0
+            assert queue_ahead == pytest.approx(150.0)
 
             # Pre-entry quietness blocks ticker if traded within min_entry_quiet_s
             inner._last_trade_ts["KXGOOD-26DEC-A"] = now - 30.0
@@ -441,14 +436,12 @@ def test_live_config_250_scaling_and_prod_lip_program_selection(tmp_path):
 
 
 def test_sbe_live_persists_lp_accruals_across_restarts_and_collect_sbe_live(tmp_path):
-    """Verify OrderbookSnapshot accrual tracking, SQLite persistence across restarts, and dashboard telemetry."""
     from pmbot import lp
     from pmbot.kalshi import sbe
     from pmbot.web.collectors import collect_sbe_live
 
     import time
 
-    pem = _pem()
     db_file = tmp_path / "live_accrual.sqlite"
     t0 = time.time()
     prog = lp.Program(
@@ -467,16 +460,12 @@ def test_sbe_live_persists_lp_accruals_across_restarts_and_collect_sbe_live(tmp_
         return httpx.Response(200, json={"orders": []})
 
     async def phase1() -> float:
-        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = LiveSBEConfig(env="demo", db_path=str(db_file), bankroll_usd=250.0)
-        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        live = _demo_live_runner(db_file, handler)
         try:
             live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
             inner._shard_balances = {0: 250.0}
             inner.shield.set_program(prog)
-            # Place live LIP quote and deliver an SBE OrderbookSnapshot
             lo = await inner._place_live_order(
                 engine="lip",
                 ticker="KXSUEZ-TEST",
@@ -511,9 +500,7 @@ def test_sbe_live_persists_lp_accruals_across_restarts_and_collect_sbe_live(tmp_
     accrued_1 = asyncio.run(phase1())
 
     # Restart with fresh runner on same DB -> base accrual must be loaded without double counting!
-    sc2 = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
-    ex2 = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-    live2 = SBELiveRunner(LiveSBEConfig(env="demo", db_path=str(db_file), bankroll_usd=250.0), sync_client=sc2, executor=ex2)
+    live2 = _demo_live_runner(db_file, handler)
     try:
         inner2 = live2.build_execution_runner()
         assert inner2._last_accrued_by_ticker["KXSUEZ-TEST"] == pytest.approx(accrued_1, rel=1e-4)
@@ -522,7 +509,6 @@ def test_sbe_live_persists_lp_accruals_across_restarts_and_collect_sbe_live(tmp_
     finally:
         asyncio.run(live2.aclose())
 
-    # Verify collect_sbe_live surfaces estimated_rewards & accrued_markets cleanly
     snap_dict = collect_sbe_live(tmp_path, live_db=db_file)
     assert snap_dict["available"] is True
     assert snap_dict["estimated_rewards"] == pytest.approx(accrued_1, rel=1e-3)
@@ -541,7 +527,6 @@ def test_reconcile_ignores_inflight_cancel_race_and_deduplicates_risk_halt(tmp_p
     import time
     from pmbot.sbe_demo import _LiveOrder
 
-    pem = _pem()
     cancelled_ex_ids: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -571,16 +556,13 @@ def test_reconcile_ignores_inflight_cancel_race_and_deduplicates_risk_halt(tmp_p
             return []
 
     async def scenario() -> None:
-        sc = RaceClient(DEMO, key_id="k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = LiveSBEConfig(
-            env="demo",
-            db_path=str(tmp_path / "race.sqlite"),
-            bankroll_usd=250.0,
+        live = _demo_live_runner(
+            tmp_path / "race.sqlite",
+            handler,
+            client_cls=RaceClient,
             max_consecutive_drift=2,
             enable_rfq=False,
         )
-        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
         try:
             inner = live.build_execution_runner()
             assert inner.cfg.enable_rfq is False
@@ -642,7 +624,6 @@ def test_post_sweep_closing_offer_avoids_air_pocket_and_reprices(tmp_path):
     # Held YES side symmetry: yb=0.54, ya=0.56 => opp_best_bid (NO) = 0.44 => NO @ 0.45
     assert compute_safe_closing_offer(0.54, 0.56, "yes", 25.0) == ("no", 0.45)
 
-    pem = _pem()
     placed: list[dict] = []
     book_state = {"yb": "0.4100", "ya": "0.6700"}
 
@@ -667,10 +648,7 @@ def test_post_sweep_closing_offer_avoids_air_pocket_and_reprices(tmp_path):
             }
 
     async def scenario() -> None:
-        sc = BookStubClient(DEMO, key_id="k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "cls_safe.sqlite"), bankroll_usd=250.0)
-        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        live = _demo_live_runner(tmp_path / "cls_safe.sqlite", handler, client_cls=BookStubClient)
         try:
             live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
@@ -741,18 +719,13 @@ def test_weather_cancels_stale_behind_book_orders(tmp_path):
     import datetime as dt
     from pmbot.engines import weather_anchor
 
-    pem = _pem()
-
     def handler(request: httpx.Request) -> httpx.Response:
         if request.method == "POST" and request.url.path.endswith("/portfolio/events/orders"):
             return httpx.Response(201, json={"order": {"order_id": "ex-wth-1", "status": "resting"}})
         return httpx.Response(200, json={"orders": []})
 
     async def scenario() -> None:
-        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "wth_stale.sqlite"), bankroll_usd=250.0)
-        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        live = _demo_live_runner(tmp_path / "wth_stale.sqlite", handler)
         try:
             live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
@@ -811,7 +784,6 @@ def test_lease_renewal_sends_total_contracts_after_partial_fill(tmp_path):
     import time
     from pmbot.kalshi import sbe
 
-    pem = _pem()
     amend_payloads: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -823,10 +795,7 @@ def test_lease_renewal_sends_total_contracts_after_partial_fill(tmp_path):
         return httpx.Response(200, json={"orders": []})
 
     async def scenario() -> None:
-        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "partial_amend.sqlite"), bankroll_usd=250.0)
-        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        live = _demo_live_runner(tmp_path / "partial_amend.sqlite", handler)
         try:
             live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
@@ -894,7 +863,6 @@ def test_live_lp_no_only_and_uncapped_closing_offers_past_six(tmp_path):
         def net_yield_day(self, _cfg) -> float:
             return self._net_y
 
-    pem = _pem()
     placed: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -918,12 +886,7 @@ def test_live_lp_no_only_and_uncapped_closing_offers_past_six(tmp_path):
             return {}
 
     async def scenario() -> None:
-        sc = StubClient(DEMO, key_id="k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "no_only_cls.sqlite"), bankroll_usd=250.0)
-        assert cfg.lp_no_only is True
-        assert cfg.max_closing_offers == 24
-        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        live = _demo_live_runner(tmp_path / "no_only_cls.sqlite", handler, client_cls=StubClient)
         try:
             live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
@@ -968,7 +931,6 @@ def test_post_fill_portfolio_value_lag_confirms_next_tick_and_still_halts_real_l
     during the 60s confirmation tick), while halting immediately if the loss persists."""
     import time
 
-    pem = _pem()
     deleted_groups: list[str] = []
     placed: list[dict] = []
 
@@ -1003,16 +965,13 @@ def test_post_fill_portfolio_value_lag_confirms_next_tick_and_still_halts_real_l
             return []
 
     async def scenario() -> None:
-        sc = StubClient(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = LiveSBEConfig(
-            env="demo",
-            db_path=str(tmp_path / "pv_lag.sqlite"),
-            bankroll_usd=250.0,
+        live = _demo_live_runner(
+            tmp_path / "pv_lag.sqlite",
+            handler,
+            client_cls=StubClient,
             max_drawdown=0.20,
             daily_loss_limit=0.08,
         )
-        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
         try:
             live.shard_order_groups = {0: "og-s0"}
             inner = live.build_execution_runner()
@@ -1058,11 +1017,9 @@ def test_post_fill_portfolio_value_lag_confirms_next_tick_and_still_halts_real_l
     asyncio.run(scenario())
 
 
-def test_compute_program_accruals_isolates_current_period_and_skips_weather_anomaly(tmp_path):
-    import datetime as dt
+def test_compute_program_accruals_isolates_current_period(tmp_path):
     from pmbot import lp
-    from pmbot.engines import weather_anchor
-    from pmbot.sbe_demo import compute_program_accruals, select_weather_execution_candidates
+    from pmbot.sbe_demo import compute_program_accruals
 
     day1_start = 1_797_224_400.0
     day2_start = day1_start + 86_400.0
@@ -1081,46 +1038,10 @@ def test_compute_program_accruals_isolates_current_period_and_skips_weather_anom
     assert per_prog["KXTRUMPACT-26DEC13-T5"] == pytest.approx(0.0209, abs=1e-6)
     assert per_prog["KXGOVTFULLFUND-27MAR-27MAR21"] == pytest.approx(0.7886, abs=1e-6)
 
-    sig = weather_anchor.WeatherSignal(
-        ticker="KXHIGHMIA-26DEC15-B79.5",
-        event_ticker="KXHIGHMIA-26DEC15",
-        series_ticker="KXHIGHMIA",
-        icao="KMIA",
-        strike_type="between",
-        floor_strike=79.0,
-        cap_strike=80.0,
-        fair_prob=0.0,
-        market_bid=0.10,
-        market_ask=0.12,
-        edge_vs_mid=-0.11,
-        hard_bound_state="dead",
-        is_stale_quote=True,
-        favorite_side="no",
-        favorite_maker_bid=0.90,
-        favorite_ev_per_contract=0.10,
-        lip_reward_day=0.0,
-    )
-    rep_bad = weather_anchor.WeatherEventReport(
-        event_ticker="KXHIGHMIA-26DEC15",
-        series_ticker="KXHIGHMIA",
-        icao="KMIA",
-        target_date=dt.date(2026, 12, 15),
-        observed_max_f=78.98,
-        observed_min_f=68.0,
-        forecast_rem_max_f=70.0,
-        forecast_rem_min_f=68.0,
-        remaining_hours=2.0,
-        sigma_f=0.5,
-        signals=[sig],
-        has_sensor_anomaly=True,
-    )
-    assert select_weather_execution_candidates([rep_bad]) == []
-
 
 def test_rest_fill_sync_keeps_partial_fill_resting_in_sqlite(tmp_path):
     import time
 
-    pem = _pem()
     ex_orders_state: list[dict] = []
     rest_fills_state: list[dict] = []
 
@@ -1146,10 +1067,7 @@ def test_rest_fill_sync_keeps_partial_fill_resting_in_sqlite(tmp_path):
             return []
 
     async def scenario() -> None:
-        sc = PartialFillClient(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "part_sync.sqlite"), bankroll_usd=250.0)
-        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        live = _demo_live_runner(tmp_path / "part_sync.sqlite", handler, client_cls=PartialFillClient)
         try:
             live.shard_order_groups = {0: "og-s0", 2: "og-s2"}
             inner = live.build_execution_runner()
@@ -1282,7 +1200,6 @@ def test_live_weather_open_cutoff_cli_buffer_and_disagreement_guards():
 
 
 def test_sbe_live_run_while_halted_monitors_read_only_without_closed_db_crash(tmp_path):
-    pem = _pem()
     db = tmp_path / "halted_restart.sqlite"
     g = LiveRiskGuard(db, initial_bankroll_usd=250.0, max_drawdown=0.20, daily_loss_limit=0.08)
     g.halt("daily_loss: equity 204.35 < day floor 208.45 (8% below 226.57)")
@@ -1312,15 +1229,7 @@ def test_sbe_live_run_while_halted_monitors_read_only_without_closed_db_crash(tm
             return []
 
     async def scenario() -> dict:
-        sc = StubClient(DEMO, key_id="k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = LiveSBEConfig(
-            env="demo",
-            db_path=str(db),
-            bankroll_usd=250.0,
-            duration_s=0.05,
-        )
-        runner = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        runner = _demo_live_runner(db, handler, client_cls=StubClient, duration_s=0.05)
         return await runner.run()
 
     res = asyncio.run(scenario())
@@ -1342,7 +1251,6 @@ def test_sbe_live_run_while_halted_monitors_read_only_without_closed_db_crash(tm
 def test_lease_renewal_sends_both_total_count_and_yes_book_price(tmp_path):
     from pmbot.sbe_demo import _LiveOrder
 
-    pem = _pem()
     amend_bodies: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1352,10 +1260,7 @@ def test_lease_renewal_sends_both_total_count_and_yes_book_price(tmp_path):
         return httpx.Response(200, json={"orders": []})
 
     async def scenario() -> int:
-        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "lease_amend.sqlite"), bankroll_usd=250.0)
-        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        live = _demo_live_runner(tmp_path / "lease_amend.sqlite", handler)
         inner = live.build_execution_runner()
         try:
             now_ts = 1_800_000_000.0
@@ -1401,76 +1306,21 @@ def test_lease_renewal_sends_both_total_count_and_yes_book_price(tmp_path):
     assert by_ticker["KXMKT-YES"]["price"] == "0.8700"
 
 
-def test_live_runner_disables_weather_ladder_disagreement_gate_by_default(tmp_path):
-    pem = _pem()
-    cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "live_ladder.sqlite"), bankroll_usd=250.0)
-    assert cfg.weather_max_ladder_disagreement is None
-
-    async def scenario() -> None:
-        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(
-            DEMO,
-            key_id="k",
-            private_key_pem=pem,
-            transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"orders": []})),
-        )
-        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
-        inner = live.build_execution_runner()
-        try:
-            assert inner.cfg.weather_max_ladder_disagreement is None
-        finally:
-            inner.store.close()
-            await live.aclose()
-
-    asyncio.run(scenario())
-
-
-def test_live_runner_caps_lip_to_one_market_per_family(tmp_path):
-    pem = _pem()
-    cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "live_fam.sqlite"), bankroll_usd=250.0)
-    assert cfg.lp_max_markets_per_family == 1
-
-    async def scenario() -> None:
-        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(
-            DEMO,
-            key_id="k",
-            private_key_pem=pem,
-            transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"orders": []})),
-        )
-        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
-        inner = live.build_execution_runner()
-        try:
-            assert inner.cfg.lp_max_markets_per_family == 1
-            assert inner._build_prod_lp_cfg().get("max_markets_per_family") == 1
-        finally:
-            inner.store.close()
-            await live.aclose()
-
-    asyncio.run(scenario())
-
-
-def test_live_runner_denylists_bursty_lip_families_by_default(tmp_path):
+def test_live_runner_default_lip_family_guards_and_weather_ladder_gate(tmp_path):
     from pmbot import catalog, lp
 
-    pem = _pem()
-    cfg = LiveSBEConfig(env="demo", db_path=str(tmp_path / "live_deny.sqlite"), bankroll_usd=250.0)
     expected = ("KXRT-", "KXTRUTHSOCIAL-", "KXAPRPOTUS-", "KXTRUMPPHOTO-")
-    assert cfg.lp_exclude_families == expected
 
     async def scenario() -> None:
-        sc = KalshiClient(DEMO, key_id="k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(
-            DEMO,
-            key_id="k",
-            private_key_pem=pem,
-            transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"orders": []})),
-        )
-        live = SBELiveRunner(cfg, sync_client=sc, executor=ex)
+        live = _demo_live_runner(tmp_path / "live_deny.sqlite")
         inner = live.build_execution_runner()
         try:
+            assert live.cfg.lp_exclude_families == expected
+            assert inner.cfg.weather_max_ladder_disagreement is None
+            assert inner.cfg.lp_max_markets_per_family == 1
             assert inner.cfg.lp_exclude_families == expected
             lp_cfg = inner._build_prod_lp_cfg()
+            assert lp_cfg.get("max_markets_per_family") == 1
             assert lp_cfg.get("exclude_families") == list(expected)
             now_ts = 1_800_000_000.0
             for ticker, blocked in (

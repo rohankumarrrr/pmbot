@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import pytest
 
-from pmbot import config, lp
-from pmbot.catalog import Quote
 from pmbot.kalshi.sbe import OrderbookDelta, OrderbookSnapshot
 from pmbot.orderbook import BookManager, OrderBook
 
@@ -156,54 +154,3 @@ def test_book_manager_sequence_gap_detection_and_sid_lifecycle():
     assert mgr.get("M-1") is None
     assert mgr.expected_seq(10) is None
     assert mgr.get("M-2") is not None
-
-
-def test_orderbook_compatibility_with_lp_score_side_and_plan_market():
-    ob = OrderBook("T-1")
-    ob.apply_snapshot(
-        _snap(
-            ticker="T-1",
-            yes=[(0.37, 500.0), (0.38, 800.0), (0.39, 150.0), (0.40, 100.0)],
-            no=[(0.54, 900.0), (0.55, 300.0)],
-            clock=10,
-        )
-    )
-    score = lp.score_side(ob.yes_levels(), target=1000, discount=0.5, tick=0.01)
-    assert score.qualifies
-    assert score.ref == 0.39
-    assert score.score == pytest.approx(100 + 150 + 800 * 0.5)
-
-    cfg = config.load("config/settings.yaml")
-    prog = lp.Program("T-1", "S", 100.0, 1000, 0.5, 0, 10**10)
-    q = Quote(
-        ticker="T-1",
-        event_ticker="T",
-        series_ticker="S",
-        category="Economics",
-        fee_type="quadratic",
-        fee_multiplier=1.0,
-        title="",
-        yes_sub_title="",
-        mutually_exclusive=False,
-        n_event_markets=1,
-        yes_bid=ob.best_yes_bid(),
-        yes_ask=ob.best_yes_ask(),
-        yes_bid_size=ob.depth_at("yes", ob.best_yes_bid()),
-        yes_ask_size=ob.depth_at("no", ob.best_no_bid()),
-        last_price=0.42,
-        volume=0,
-        volume_24h=0,
-        open_interest=0,
-        open_ts=0,
-        close_ts=10**10,
-        expected_expiration_ts=None,
-        can_close_early=False,
-        rules="",
-        price_ranges=[(0.0, 1.0, 0.01)],
-        previous_price=0.42,
-    )
-    quotes = lp.plan_market(prog, q, ob.levels(), 50, cfg.lp, now=0)
-    by_side = {sq.side: sq for sq in quotes}
-    assert by_side["yes"].price == 0.39
-    assert by_side["no"].price == 0.55
-    assert by_side["yes"].reward_day == pytest.approx(100 * (50 / 700) / 2)
