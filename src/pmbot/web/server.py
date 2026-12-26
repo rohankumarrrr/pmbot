@@ -35,7 +35,6 @@ class DashboardStore:
         logs_dir: str | Path | None = None,
         fast_interval_s: float = 2.0,
         full_interval_s: float = 15.0,
-        live_interval_s: float = 120.0,
         allow_ssh: bool = True,
         market_cache: MarketMetaCache | None = None,
     ) -> None:
@@ -45,7 +44,6 @@ class DashboardStore:
         self.logs_dir = Path(logs_dir) if logs_dir is not None else self.root_dir / "logs"
         self.fast_interval_s = fast_interval_s
         self.full_interval_s = full_interval_s
-        self.live_interval_s = live_interval_s
         self.allow_ssh = allow_ssh
         self.market_cache = market_cache or MarketMetaCache()
         self.shadow_totals = ShadowTotals()
@@ -138,7 +136,7 @@ class DashboardStore:
             ("full", self.full_interval_s, self._refresh_full_after_first_pulse),
         ]
         if self.allow_ssh:
-            specs.append(("live", self.live_interval_s, self.refresh_live))
+            specs.append(("live", 120.0, self.refresh_live))
         for name, interval_s, fn in specs:
             th = threading.Thread(
                 target=self._run_loop,
@@ -199,10 +197,9 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self,
         server_address: tuple[str, int],
         store: DashboardStore,
-        static_dir: Path = STATIC_DIR,
     ) -> None:
         self.store = store
-        self.static_dir = static_dir.resolve()
+        self.static_dir = STATIC_DIR.resolve()
         super().__init__(server_address, DashboardRequestHandler)
 
 

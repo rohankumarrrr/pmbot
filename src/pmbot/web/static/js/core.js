@@ -33,10 +33,8 @@
     bad: cssToken("--error"),
     sky: cssToken("--sky"),
     teal: cssToken("--teal"),
-    cornflower: cssToken("--cornflower"),
     orchid: cssToken("--orchid"),
     rosewood: cssToken("--rosewood"),
-    sage: cssToken("--sage"),
     indigo: cssToken("--indigo"),
     muted: cssToken("--dim"),
   });
@@ -83,11 +81,31 @@
     return `${pfx}${n.toFixed(1)}%`;
   };
 
+  const wholePct = (v) => {
+    if (v == null || Number.isNaN(Number(v))) return "--";
+    const n = Number(v);
+    return Number.isInteger(n) ? `${n}%` : fmtPct(n);
+  };
+
   const fmtCents = (p) => {
     if (p == null || Number.isNaN(Number(p))) return "--";
     const cents = Number(p) * 100;
     const whole = Math.round(cents);
     return Math.abs(cents - whole) < 0.05 ? `${whole}¢` : `${cents.toFixed(1)}¢`;
+  };
+
+  const trimDecimal = (n) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+
+  const fmtBidAsk = (bid, ask) =>
+    bid == null || ask == null ? "--" : `${trimDecimal(Math.round(Number(bid) * 1000) / 10)}–${fmtCents(ask)}`;
+
+  const fmtOdds = (p) => (p == null ? "--" : `${trimDecimal(Math.round(Number(p) * 1000) / 10)}%`);
+
+  const fmtMispricing = (edge) => {
+    if (edge == null) return "--";
+    const cents = Math.abs(Number(edge)) * 100;
+    if (cents < 0.05) return "None";
+    return `${trimDecimal(Math.round(cents * 10) / 10)}¢ too ${Number(edge) < 0 ? "high" : "low"}`;
   };
 
   const fmtPrice = (v) => {
@@ -133,23 +151,7 @@
 
   const toneCls = (v) => (v == null || Math.abs(Number(v)) < 0.005 ? "neutral" : Number(v) > 0 ? "up" : "dn");
 
-  const BADGE_KINDS = Object.freeze({
-    neutral: "neutral",
-    estimate: "estimate",
-    sim: "sim",
-    good: "good",
-    bad: "bad",
-    warn: "warn",
-    muted: "neutral",
-    est: "estimate",
-    ver: "good",
-    pass: "good",
-    live: "good",
-    demo: "sim",
-    halt: "bad",
-  });
-
-  const badge = (text, kind = "neutral") => el("span", `badge badge-${BADGE_KINDS[kind] || "neutral"}`, text);
+  const badge = (text, kind = "neutral") => el("span", `badge badge-${kind}`, text);
 
   const statusChip = (word, dotCls = "dot-dim") => {
     const chip = el("span", "status-chip");
@@ -171,16 +173,16 @@
     return wrap;
   };
 
-  const sectionHead = (title, sub) => {
-    const head = el("div", "section-head");
-    const words = el("div");
-    words.append(el("h2", "section-title", title));
-    if (sub) words.append(el("p", "section-sub", sub));
-    head.append(words);
-    return head;
-  };
-
   const emptyState = (text) => el("div", "empty-state", text);
+
+  const keepScroll = (host, build) => {
+    const left = host.scrollLeft;
+    const top = host.scrollTop;
+    host.textContent = "";
+    host.append(build());
+    host.scrollLeft = left;
+    host.scrollTop = top;
+  };
 
   const dedupeSeries = (points) => {
     const map = new Map();
@@ -467,7 +469,11 @@
     fmtUsd,
     fmtSignedUsd,
     fmtPct,
+    wholePct,
     fmtCents,
+    fmtBidAsk,
+    fmtOdds,
+    fmtMispricing,
     fmtPrice,
     fmtNum,
     fmtDuration,
@@ -479,11 +485,10 @@
     statusChip,
     explain,
     term,
-    sectionHead,
     emptyState,
+    keepScroll,
     dedupeSeries,
     filterByTimeframe,
-    chartOptions,
     areaSeriesOptions,
     lineSeriesOptions,
     ensureChart,

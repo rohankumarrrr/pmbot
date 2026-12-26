@@ -13,6 +13,7 @@
     fmtSignedUsd,
     fmtCents,
     fmtPct,
+    wholePct,
     fmtNum,
     fmtTs,
     toneCls,
@@ -133,17 +134,9 @@
     never_booked: "Never reached the exchange",
   };
 
-  const DEMO_ENGINE_WORDS = {
-    lip: "Liquidity rewards",
-    cls: "Offers to sell what it holds",
-    wth: "Weather bets",
-    cry: "Crypto bets",
-  };
-
   const REAL_STATUS_WORDS = {
     resting: "Waiting on the board",
     filled: "Filled",
-    executed: "Filled",
     cancelled: "Taken down",
     expired: "Lapsed",
     closed_on_exchange: "Gone from Kalshi at a check",
@@ -935,7 +928,7 @@
     const lat = demo.latency_ms || {};
     const drift = Number(rec.drift || 0);
 
-    const kpis = el("div", "kpi-grid fleet-demo-kpis");
+    const kpis = el("div", "kpi-grid fleet-kpis");
     kpis.append(
       makeKpi("Running for", `${Number(demo.uptime_hours || 0).toFixed(1)} hours`, `About ${(Number(demo.uptime_hours || 0) / 24).toFixed(1)} days`),
       makeKpi("Orders placed", fmtNum(totalOrders), `${fmtNum(byStatus.resting || 0)} waiting now · ${fmtNum(demo.closing_resting || 0)} of them offers to sell`),
@@ -971,7 +964,7 @@
     const engines = Object.entries(demo.orders_by_engine || {}).sort((a, b) => b[1] - a[1]);
     if (engines.length) {
       ordersPanel.append(el("div", "sub-head", "Which strategy sent them"));
-      ordersPanel.append(meterList(engines.map(([k, v]) => ({ label: DEMO_ENGINE_WORDS[k] || humanize(k), value: Number(v || 0) })), { color: palette.sky }));
+      ordersPanel.append(meterList(engines.map(([k, v]) => ({ label: ENGINE_WORDS[k] || humanize(k), value: Number(v || 0) })), { color: palette.sky }));
     }
 
     const checksPanel = el("article", "panel");
@@ -1009,12 +1002,6 @@
 
     grid.append(ordersPanel, checksPanel);
     host.append(grid);
-  };
-
-  const wholePct = (v) => {
-    if (v == null) return "--";
-    const n = Number(v);
-    return Number.isInteger(n) ? `${n}%` : fmtPct(n);
   };
 
   const ROOM_LOW_SHARE = 25;
@@ -1326,10 +1313,6 @@
   };
 
   const renderReal = (bot) => {
-    if (bot.available === false) {
-      $("fleet-real-kpis").replaceChildren(emptyState("The real-money bot's records can't be read right now."));
-      return;
-    }
     renderRealKpis(bot);
     renderRealChart(bot);
     renderRealLimits(bot);

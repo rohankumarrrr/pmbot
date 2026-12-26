@@ -13,7 +13,7 @@ import threading
 import time
 import zlib
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
@@ -558,11 +558,7 @@ def collect_sbe_fast(sbe_db: Path, tape_dir: Path, logs_dir: Path) -> dict[str, 
     }
 
 
-def _event_cluster_bootstrap_roi(
-    trades: list[dict[str, Any]],
-    n_boot: int = 2000,
-    seed: int = 42,
-) -> dict[str, Any]:
+def _event_cluster_bootstrap_roi(trades: list[dict[str, Any]]) -> dict[str, Any]:
     if not trades:
         return {
             "trades": 0,
@@ -595,8 +591,8 @@ def _event_cluster_bootstrap_roi(
     if n_events >= 3 and staked > 0:
         ev_pnl = np.array([v[0] for v in by_event.values()], dtype=float)
         ev_cost = np.array([v[1] for v in by_event.values()], dtype=float)
-        rng = np.random.default_rng(seed)
-        idx = rng.integers(0, n_events, size=(n_boot, n_events))
+        rng = np.random.default_rng(42)
+        idx = rng.integers(0, n_events, size=(2000, n_events))
         boot_pnl = ev_pnl[idx].sum(axis=1)
         boot_cost = np.maximum(ev_cost[idx].sum(axis=1), 1e-9)
         boot_roi = 100.0 * boot_pnl / boot_cost
@@ -1924,16 +1920,8 @@ def _titles_for(market_cache: MarketMetaCache | None, tickers: list[str]) -> dic
 def _is_valid_iso_date(value: Any) -> bool:
     if not isinstance(value, str):
         return False
-    text = value.strip()
-    if not text:
-        return False
     try:
-        date.fromisoformat(text)
-        return True
-    except ValueError:
-        pass
-    try:
-        datetime.fromisoformat(text.replace("Z", "+00:00"))
+        datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
         return True
     except ValueError:
         return False
@@ -1983,7 +1971,6 @@ def collect_sbe_live(
     root_dir: Path,
     market_cache: MarketMetaCache | None = None,
     live_db: Path | None = None,
-    credits_path: Path | None = None,
 ) -> dict[str, Any]:
     path = live_db if live_db is not None else root_dir / "data" / "sbe_live.sqlite"
     identity = {"id": "sbe_live", "mode": "sbe_live", "provenance": "REAL_MONEY"}
@@ -2127,7 +2114,7 @@ def collect_sbe_live(
     payable_rows = [r for r in accrual_rows if float(r["accrued_usd"] or 0.0) >= 1.0]
     payable_subtotal = round(sum(float(r["accrued_usd"] or 0.0) for r in payable_rows), 4)
     verified_credits_usd, verified_credits_checked_at = _load_verified_credits(
-        credits_path if credits_path is not None else root_dir / "data" / SBE_LIVE_CREDITS_FILENAME
+        root_dir / "data" / SBE_LIVE_CREDITS_FILENAME
     )
     return {
         **identity,

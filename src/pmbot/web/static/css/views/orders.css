@@ -230,10 +230,6 @@
   color: var(--error-text);
 }
 
-.ord-stat-sub.neutral {
-  color: var(--secondary);
-}
-
 .ord-note {
   font: 500 var(--t-label) var(--font-ui);
   color: var(--secondary);
@@ -255,10 +251,6 @@
   white-space: normal;
 }
 
-.ord-table th .term {
-  display: inline-flex;
-}
-
 .ord-table th.num .term {
   justify-content: flex-end;
 }
@@ -271,11 +263,6 @@
   min-width: 240px;
   max-width: 420px;
   white-space: normal;
-}
-
-.ord-q {
-  color: var(--body);
-  font: 400 var(--t-body) var(--font-ui);
 }
 
 .ord-q-ticker,
@@ -538,14 +525,6 @@
     margin-top: 8px;
     font: 500 var(--t-label) var(--font-ui);
     color: var(--secondary);
-  }
-
-  .ord-accounts {
-    gap: 8px;
-  }
-
-  .ord-real-side {
-    gap: 8px;
   }
 
   .ord-acct {

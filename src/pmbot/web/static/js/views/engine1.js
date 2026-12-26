@@ -9,6 +9,7 @@
     palette,
     fmtUsd,
     fmtSignedUsd,
+    fmtCents,
     fmtNum,
     fmtTs,
     toneCls,
@@ -110,12 +111,7 @@
     return { group: "rules", name: plainCode(reason), fill: `Dodged: ${words}`, text: null };
   };
 
-  const fmtContractPrice = (p) => {
-    if (p == null || Number.isNaN(Number(p))) return "--";
-    const n = Number(p);
-    if (n >= 1) return "$1";
-    return `${Number((n * 100).toFixed(1))}¢`;
-  };
+  const fmtContractPrice = (p) => (p != null && Number(p) >= 1 ? "$1" : fmtCents(p));
 
   const sideBadge = (side) => badge(String(side || "").toLowerCase() === "yes" ? "Yes" : "No", "neutral");
 
@@ -210,7 +206,6 @@
       $("leg-e1-main").textContent = "";
       return;
     }
-    if (!state.charts["chart-e1-main"] && host.querySelector(".empty-state")) host.textContent = "";
     const ch = ensureChart(
       "chart-e1-main",
       (chart) => {

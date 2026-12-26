@@ -2,7 +2,7 @@
   "use strict";
 
   const PM = window.PM;
-  const { state, $, el, fmtPct, fmtNum, fmtClock, toneCls, badge, makeKpi, buildTable, emptyState } = PM;
+  const { state, $, el, fmtPct, fmtCents, fmtBidAsk, fmtOdds, fmtMispricing, fmtNum, fmtClock, toneCls, badge, makeKpi, buildTable, emptyState, keepScroll } = PM;
 
   const CITY_BY_ICAO = Object.freeze({
     KNYC: "New York City",
@@ -52,38 +52,13 @@
 
   const cityName = (icao) => CITY_BY_ICAO[icao] || icao;
 
-  const trimDecimal = (n) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
-
-  const fmtCentsPlain = (p) => (p == null ? "--" : `${trimDecimal(Math.round(Number(p) * 1000) / 10)}¢`);
-
-  const fmtBidAsk = (bid, ask) =>
-    bid == null || ask == null ? "--" : `${trimDecimal(Math.round(Number(bid) * 1000) / 10)}–${fmtCentsPlain(ask)}`;
-
-  const fmtOdds = (p) => (p == null ? "--" : `${trimDecimal(Math.round(Number(p) * 1000) / 10)}%`);
-
   const fmtTemp = (v) => (v == null ? "--" : `${Number(v).toFixed(1)}°F`);
-
-  const fmtMispricing = (edge) => {
-    if (edge == null) return "--";
-    const cents = Math.abs(Number(edge)) * 100;
-    if (cents < 0.05) return "None";
-    return `${trimDecimal(Math.round(cents * 10) / 10)}¢ too ${Number(edge) < 0 ? "high" : "low"}`;
-  };
 
   const fmtDay = (isoDate) => {
     if (!isoDate) return "today";
     const d = new Date(`${isoDate}T12:00:00`);
     if (Number.isNaN(d.getTime())) return isoDate;
     return d.toLocaleDateString([], { weekday: "short", month: "short", day: "numeric" });
-  };
-
-  const keepScroll = (host, build) => {
-    const left = host.scrollLeft;
-    const top = host.scrollTop;
-    host.textContent = "";
-    host.append(build());
-    host.scrollLeft = left;
-    host.scrollTop = top;
   };
 
   const accuracyTile = (label, bucket, options) => {
@@ -200,7 +175,7 @@
       parts.push(`${fmtNum(c.open_tickers || 0)} undecided`);
       const states = el("span", "e4-city-states", `Markets: ${parts.join(" · ")}`);
       states.dataset.explain = EXPLAIN.counts;
-      const gap = el("span", "e4-city-gap", `Biggest mispricing ${fmtCentsPlain(c.max_abs_edge)}`);
+      const gap = el("span", "e4-city-gap", `Biggest mispricing ${fmtCents(c.max_abs_edge)}`);
       gap.dataset.explain = EXPLAIN.gap;
       foot.append(states, gap);
 
@@ -219,7 +194,7 @@
     return badge("Not settled", "neutral");
   };
 
-  const suggestedText = (s) => (s.recommended_side ? `${s.recommended_side === "yes" ? "Yes" : "No"} at ${fmtCentsPlain(s.recommended_price)}` : null);
+  const suggestedText = (s) => (s.recommended_side ? `${s.recommended_side === "yes" ? "Yes" : "No"} at ${fmtCents(s.recommended_price)}` : null);
 
   const signalCard = (s) => {
     const card = el("div", "e4-card");

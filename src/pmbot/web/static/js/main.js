@@ -296,8 +296,7 @@
 
     const real = $("fpill-real");
     if (!real) return;
-    const fleet = (snapshot && snapshot.fleet) || {};
-    const reading = realMoneyReading(fleet.sbe_live, services["pmbot-sbe-live"]) || oldRealMoneyReading(fleet.live);
+    const reading = realMoneyReading(fleetNow.sbe_live, services["pmbot-sbe-live"]) || oldRealMoneyReading(fleetNow.live);
     if (!reading) return;
     real.dataset.state = reading.state;
     real.dataset.bot = reading.bot;

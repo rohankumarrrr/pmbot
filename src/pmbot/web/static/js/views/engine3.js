@@ -11,6 +11,10 @@
     fmtUsd,
     fmtSignedUsd,
     fmtPct,
+    fmtCents,
+    fmtBidAsk,
+    fmtOdds,
+    fmtMispricing,
     fmtPrice,
     fmtNum,
     fmtDuration,
@@ -20,6 +24,7 @@
     badge,
     explain,
     emptyState,
+    keepScroll,
     dedupeSeries,
     ensureChart,
     renderLegend,
@@ -34,8 +39,6 @@
     ETHUSD_RTI: { symbol: "ETH", name: "Ether" },
     SOLUSD_RTI: { symbol: "SOL", name: "Solana" },
   });
-
-  const COIN_BY_SYMBOL = Object.freeze({ BTC: "Bitcoin", ETH: "Ether", SOL: "Solana" });
 
   const EXPLAIN = Object.freeze({
     cohorts:
@@ -68,29 +71,13 @@
 
   const pctRange = (low, high) => (low != null && high != null ? `${fmtPct(low, true)} to ${fmtPct(high, true)}` : "not enough data yet");
 
-  const trimDecimal = (n) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
-
-  const fmtCentsPlain = (p) => (p == null ? "--" : `${trimDecimal(Math.round(Number(p) * 1000) / 10)}¢`);
-
-  const fmtBidAsk = (bid, ask) =>
-    bid == null || ask == null ? "--" : `${trimDecimal(Math.round(Number(bid) * 1000) / 10)}–${fmtCentsPlain(ask)}`;
-
   const marketCell = (ticker, sub) => {
     const wrap = el("div", "e3-market");
     wrap.append(el("span", "ticker", ticker), el("span", "e3-market-sub", sub));
     return wrap;
   };
 
-  const fmtOdds = (p) => (p == null ? "--" : `${trimDecimal(Math.round(Number(p) * 1000) / 10)}%`);
-
   const fmtPts = (v) => (v == null || Number.isNaN(Number(v)) ? "--" : `${v > 0 ? "+" : ""}${Number(v).toFixed(1)} pts`);
-
-  const fmtMispricing = (edge) => {
-    if (edge == null) return "--";
-    const cents = Math.abs(Number(edge)) * 100;
-    if (cents < 0.05) return "None";
-    return `${trimDecimal(Math.round(cents * 10) / 10)}¢ too ${Number(edge) < 0 ? "high" : "low"}`;
-  };
 
   const fmtAxisUsd = (v) => {
     const n = Number(v);
@@ -107,15 +94,6 @@
 
   const customFormat = (formatter, minMove = 0.01) => ({ type: "custom", formatter, minMove });
 
-  const keepScroll = (host, build) => {
-    const left = host.scrollLeft;
-    const top = host.scrollTop;
-    host.textContent = "";
-    host.append(build());
-    host.scrollLeft = left;
-    host.scrollTop = top;
-  };
-
   const toggleChart = (chartId, emptyId, hasData) => {
     const chart = $(chartId);
     const empty = $(emptyId);
@@ -124,12 +102,7 @@
   };
 
   const subWithExplain = (card, text, explainText, label) => {
-    let sub = card.querySelector(".kpi-sub");
-    if (!sub) {
-      sub = el("div", "kpi-sub");
-      card.append(sub);
-    }
-    sub.textContent = "";
+    const sub = card.querySelector(".kpi-sub");
     sub.classList.add("e3-sub-term");
     sub.append(el("span", null, text), explain(explainText, label));
     return card;
@@ -333,10 +306,10 @@
     const byAsset = (cohort.shielded || {}).by_asset || {};
     const ac = $("e3-asset-cards");
     ac.textContent = "";
-    for (const sym of ["BTC", "ETH", "SOL"]) {
+    for (const { symbol: sym, name } of Object.values(COINS)) {
       const m = byAsset[sym] || {};
       ac.append(
-        coinCard(COIN_BY_SYMBOL[sym], sym, m, [
+        coinCard(name, sym, m, [
           m.trades ? `${fmtSignedUsd(m.pnl_usd)} on ${fmtUsd(m.staked_usd)} bet` : "No settled bets yet",
           `Won ${fmtNum(m.wins || 0)} of ${fmtNum(m.trades || 0)}${m.trades ? ` (${fmtPct(m.win_rate)})` : ""}`,
           `Likely range ${pctRange(m.ci95_low_pct, m.ci95_high_pct)}`,
@@ -377,7 +350,6 @@
 
   const renderOhlc = (bar) => {
     const host = $("leg-e3-candle");
-    if (!host) return;
     host.textContent = "";
     if (!bar) return;
     host.append(el("span", "e3-ohlc-lead", "Last 5 minutes"));
@@ -616,7 +588,7 @@
             { text: f.ticker, cls: "ticker" },
             f.is_counterfactual ? { text: kindOf(f), cls: "e3-dim" } : kindOf(f),
             sideWord(f.side),
-            fmtCentsPlain(f.price),
+            fmtCents(f.price),
             f.contracts != null ? fmtNum(f.contracts) : "--",
             fillResultBadge(f),
             { text: pnlText(f), cls: toneCls(f.pnl) },
@@ -628,7 +600,7 @@
             title: f.ticker,
             right: pnlText(f),
             rightCls: toneCls(f.pnl),
-            lines: [`${sideWord(f.side)} at ${fmtCentsPlain(f.price)} · ${f.contracts != null ? fmtNum(f.contracts) : "--"} contracts · ${kindOf(f)}`],
+            lines: [`${sideWord(f.side)} at ${fmtCents(f.price)} · ${f.contracts != null ? fmtNum(f.contracts) : "--"} contracts · ${kindOf(f)}`],
             aside: fillResultBadge(f),
             foot: `Filled ${fmtTs(f.fill_ts)}`,
           })
@@ -686,12 +658,9 @@
       });
     }
 
-    const cohortExplain = $("e3-cohort-explain");
-    if (cohortExplain && !cohortExplain.childElementCount) cohortExplain.append(explain(EXPLAIN.cohorts, "Which bets to count"));
-    const ciExplain = $("e3-ci-explain");
-    if (ciExplain && !ciExplain.childElementCount) ciExplain.append(explain(EXPLAIN.range, "How sure are we"));
-    const swingExplain = $("e3-vol-explain");
-    if (swingExplain && !swingExplain.childElementCount) swingExplain.append(explain(EXPLAIN.swings, "Swings"));
+    $("e3-cohort-explain").append(explain(EXPLAIN.cohorts, "Which bets to count"));
+    $("e3-ci-explain").append(explain(EXPLAIN.range, "How sure are we"));
+    $("e3-vol-explain").append(explain(EXPLAIN.swings, "Swings"));
   };
 
   PM.registerView("engine3", { render: renderEngine3, onPulse: renderLiveMarket, wire: wireEngine3 });

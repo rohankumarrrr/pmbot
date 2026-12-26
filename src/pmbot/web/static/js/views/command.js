@@ -12,6 +12,8 @@
     fmtUsd,
     fmtSignedUsd,
     fmtPct,
+    wholePct,
+    fmtCents,
     fmtNum,
     fmtDuration,
     toneCls,
@@ -135,20 +137,7 @@
     return cell;
   };
 
-  const fmtEach = (p) => {
-    const n = num(p);
-    if (n == null) return "--";
-    const cents = n * 100;
-    return Math.abs(cents - Math.round(cents)) < 0.05 ? `${Math.round(cents)}¢` : `${cents.toFixed(1)}¢`;
-  };
-
   const clockOf = (ts) => (ts ? new Date(Number(ts) * 1000).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }) : null);
-
-  const wholePct = (v) => {
-    const n = num(v);
-    if (n == null) return "--";
-    return Number.isInteger(n) ? `${n}%` : fmtPct(n);
-  };
 
   const ROOM_LOW_SHARE = 25;
 
@@ -324,8 +313,8 @@
     const meta = el("div", "cmd-order-meta");
     const side = q.side === "yes" ? "Yes" : "No";
     meta.textContent = q.closing
-      ? `Selling our ${q.side === "yes" ? "No" : "Yes"} · ${fmtNum(contracts)} at ${fmtEach(1 - (num(q.price) || 0))} · ${ENGINE_WORDS[q.engine] || q.engine}`
-      : `${side} at ${fmtEach(q.price)} × ${fmtNum(contracts)} · ${fmtUsd(q.at_risk)} in if filled · pays ${fmtUsd(contracts)} if it wins · ${ENGINE_WORDS[q.engine] || q.engine}`;
+      ? `Selling our ${q.side === "yes" ? "No" : "Yes"} · ${fmtNum(contracts)} at ${fmtCents(1 - (num(q.price) || 0))} · ${ENGINE_WORDS[q.engine] || q.engine}`
+      : `${side} at ${fmtCents(q.price)} × ${fmtNum(contracts)} · ${fmtUsd(q.at_risk)} in if filled · pays ${fmtUsd(contracts)} if it wins · ${ENGINE_WORDS[q.engine] || q.engine}`;
     row.append(name, meta);
     return row;
   };
@@ -647,10 +636,7 @@
   const renderRewardsChart = (e1) => {
     const curve = filterByTimeframe(dedupeSeries(e1.curve || []), state.tf["cmd-e1"]);
     const pace = num(e1.pace_est_usd_day);
-    const sub = $("cmd-e1-sub");
-    if (sub) {
-      sub.textContent = `Rewards pile up while our practice orders wait${pace != null ? `, about ${fmtUsd(pace)} a day` : ""}. When one fills and the price moves against it, we lose money. The green line is what's left.`;
-    }
+    $("cmd-e1-sub").textContent = `Rewards pile up while our practice orders wait${pace != null ? `, about ${fmtUsd(pace)} a day` : ""}. When one fills and the price moves against it, we lose money. The green line is what's left.`;
     if (!curve.length) {
       showChartEmpty("chart-cmd-e1", "No practice rewards recorded yet.");
       renderLegend("leg-cmd-e1", []);
@@ -705,10 +691,7 @@
     const keptCurve = dedupeSeries(kept.pnl_curve || []);
     const pulledCurve = dedupeSeries(pulled.pnl_curve || []);
     const since = sinceDay(cohort.min_ts);
-    const sub = $("cmd-e3-sub");
-    if (sub) {
-      sub.textContent = `From the longer test${since ? `, since ${since}` : ""}, so it differs a little from the card above. Profit on settled practice bets, one bet per market, assuming no fee. The filter pulls a bet if the price turns against it before it fills.`;
-    }
+    $("cmd-e3-sub").textContent = `From the longer test${since ? `, since ${since}` : ""}, so it differs a little from the card above. Profit on settled practice bets, one bet per market, assuming no fee. The filter pulls a bet if the price turns against it before it fills.`;
     if (!keptCurve.length && !pulledCurve.length) {
       showChartEmpty("chart-cmd-e3", "No settled practice bets yet.");
       renderLegend("leg-cmd-e3", []);

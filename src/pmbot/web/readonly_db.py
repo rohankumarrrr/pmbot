@@ -12,7 +12,6 @@ from urllib.parse import quote
 class ReadOnlySQLite:
     def __init__(self, path: str | Path, *, timeout_s: float = 1.5) -> None:
         self.path = Path(path)
-        self.timeout_s = timeout_s
         uri = f"file:{quote(str(self.path.resolve()))}?mode=ro"
         self.conn = sqlite3.connect(uri, uri=True, timeout=timeout_s, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row

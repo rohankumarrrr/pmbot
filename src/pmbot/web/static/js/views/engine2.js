@@ -2,7 +2,7 @@
   "use strict";
 
   const PM = window.PM;
-  const { state, $, el, palette, withAlpha, fmtUsd, fmtPct, fmtNum, fmtClock, badge, term, emptyState, makeKpi, buildTable, renderLegend } = PM;
+  const { state, $, el, palette, withAlpha, fmtUsd, fmtPct, fmtCents, fmtNum, fmtClock, badge, term, emptyState, makeKpi, buildTable, renderLegend } = PM;
 
   const WORDS = Object.freeze({
     answerRate: "Of the distinct bundles we scored, the share where we found a price worth offering and a size that fits our limits.",
@@ -30,11 +30,6 @@
       text: "Answer requests on Kalshi's demo exchange, with fake money, to learn how often traders take our prices. Scoring requests alone can't show that.",
     },
   ]);
-
-  const PRICE_CHECK = Object.freeze({
-    name: "Price failed a check",
-    text: "Our price broke one of Kalshi's quoting rules, for example both prices adding up to $1 or more.",
-  });
 
   const RELATED_BETS = Object.freeze({
     name: "Related bets",
@@ -97,12 +92,6 @@
     duplicate_category: RELATED_BETS,
     missing_allowed_leg_misses: UNCLEAR_PAYOUT,
     invalid_allowed_leg_misses: UNCLEAR_PAYOUT,
-    negative_bid: PRICE_CHECK,
-    bid_at_or_above_one: PRICE_CHECK,
-    both_bids_zero: PRICE_CHECK,
-    invalid_tick_increment: PRICE_CHECK,
-    sum_ge_one: PRICE_CHECK,
-    dual_bid_exceeds_cap: PRICE_CHECK,
   });
 
   const plainCode = (raw) => {
@@ -137,11 +126,6 @@
       name: infos.map((i) => i.name).join(" + ") || "No reason given",
       text: infos.map((i) => i.text).filter(Boolean).join(" ") || null,
     };
-  };
-
-  const fmtContractPrice = (p) => {
-    if (p == null || Number.isNaN(Number(p))) return "--";
-    return `${Number((Number(p) * 100).toFixed(1))}¢`;
   };
 
   const readinessFor = (stage) => {
@@ -403,7 +387,7 @@
 
   const decisionBadge = (r) => (r.should_quote ? badge("Would answer", "good") : badge("Pass", "neutral"));
 
-  const priceOrDash = (p) => (p > 0 ? fmtContractPrice(p) : "--");
+  const priceOrDash = (p) => (p > 0 ? fmtCents(p) : "--");
 
   const fmtOdds = (p) => {
     const pct = Number(p) * 100;
@@ -440,7 +424,7 @@
           fmtOdds(r.p_mid),
           priceOrDash(r.yes_bid),
           priceOrDash(r.no_bid),
-          r.spread != null ? fmtContractPrice(r.spread) : "--",
+          r.spread != null ? fmtCents(r.spread) : "--",
           r.should_quote ? { text: "--", cls: "e2-muted" } : whyNode(r),
           { text: r.collection || "--", cls: "mono e2-muted" },
         ]),
@@ -454,7 +438,7 @@
         const cells = [
           { label: "Size asked", text: sizeAsked(r) },
           { label: "Our odds it wins", text: fmtOdds(r.p_mid) },
-          { label: "Gap", text: r.spread != null ? fmtContractPrice(r.spread) : "--" },
+          { label: "Gap", text: r.spread != null ? fmtCents(r.spread) : "--" },
           { label: "We'd pay for Yes", text: priceOrDash(r.yes_bid) },
           { label: "We'd pay for No", text: priceOrDash(r.no_bid) },
         ];
@@ -479,7 +463,6 @@
 
   const renderOutcomes = (e2) => {
     const host = $("e2-outcomes");
-    if (!host) return;
     host.textContent = "";
     const out = e2.outcomes || {};
     const cur = out.after_filter || {};
