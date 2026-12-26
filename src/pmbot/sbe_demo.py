@@ -462,6 +462,11 @@ class DemoGateStore:
         ).fetchall()
         return [(float(ts), str(ticker), float(cost)) for ts, ticker, cost in rows]
 
+    def orders_left_resting(self, now_ts: float) -> list[sqlite3.Row]:
+        return self.con.execute(
+            "SELECT * FROM sbe_demo_orders WHERE status = 'resting' AND expires_ts > ?", [now_ts]
+        ).fetchall()
+
     def existing_fill_ids(self) -> set[str]:
         return {str(r[0]) for r in self.con.execute("SELECT fill_id FROM sbe_demo_fills").fetchall()}
 
@@ -960,6 +965,8 @@ class SBEDemoGateRunner:
         self._subscribed_tickers: set[str] = set()
         self._pending_cancel_cids: set[str] = set()
         self._recently_closed_cids: dict[str, float] = {}
+        self._orders_were_read = False
+        self._orphans_to_cancel: dict[str, dict[str, Any]] = {}
         self._halt_shutdown_done: bool = False
         self._cancel_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
         self._cancel_failures: dict[str, int] = {}
@@ -2295,16 +2302,18 @@ class SBEDemoGateRunner:
         orphan_cids = ex_cids - set(self.live_orders.keys()) - grace_closed - pre_reconcile_cids
         if stale_cids or orphan_cids:
             self._holdings_are_unsure()
-        for coid in orphan_cids:
-            o = by_cid[coid]
-            oid = o.get("order_id")
-            if oid:
-                with contextlib.suppress(Exception):
-                    await self.executor.cancel_order(
-                        str(oid),
-                        market_ticker=o.get("ticker") if o.get("exchange_index") else None,
-                        ignore_not_found=True,
-                    )
+        self._orphans_to_cancel = {coid: by_cid[coid] for coid in orphan_cids if by_cid[coid].get("order_id")}
+        self._orders_were_read = True
+        for coid, o in list(self._orphans_to_cancel.items()):
+            if self._stopping:
+                break
+            with contextlib.suppress(Exception):
+                await self.executor.cancel_order(
+                    str(o["order_id"]),
+                    market_ticker=o.get("ticker") if o.get("exchange_index") else None,
+                    ignore_not_found=True,
+                )
+                self._orphans_to_cancel.pop(coid, None)
         self.last_drift = len(orphan_cids)
         self.store.insert_reconcile(
             ts=now_ts,
@@ -2694,6 +2703,56 @@ class SBEDemoGateRunner:
         self.store.commit()
         return not self.live_orders and not self._unanswered_posts
 
+    def _track_orders_the_last_run_left(self) -> None:
+        if self._orders_were_read:
+            return
+        left = [r for r in self.store.orders_left_resting(time.time()) if r["client_order_id"] not in self.live_orders]
+        for r in left:
+            self.live_orders[r["client_order_id"]] = _LiveOrder(
+                client_order_id=r["client_order_id"],
+                exchange_order_id=r["exchange_order_id"] or "",
+                engine=r["engine"],
+                ticker=r["ticker"],
+                side=r["side"],
+                price=r["price"],
+                contracts=r["contracts"],
+                remaining=r["contracts"],
+                closing=bool(r["closing"]),
+                placed_ts=r["placed_ts"],
+                expires_ts=r["expires_ts"],
+                exchange_index=2 if r["engine"] == "cry" else 0,
+            )
+        self.store.log_event("stop_before_orders_were_read", {"left_by_last_run": len(left)})
+        self.store.commit()
+
+    def _track_orphans(self) -> None:
+        now_ts = time.time()
+        for coid, o in self._orphans_to_cancel.items():
+            self.live_orders[coid] = _LiveOrder(
+                client_order_id=coid,
+                exchange_order_id=str(o["order_id"]),
+                engine="orphan",
+                ticker=str(o.get("ticker") or ""),
+                side=str(o.get("side") or ""),
+                price=0.0,
+                contracts=0.0,
+                remaining=0.0,
+                closing=True,
+                placed_ts=now_ts,
+                expires_ts=now_ts + self.cfg.order_lease_s,
+                exchange_index=int(o.get("exchange_index") or 0),
+            )
+        self._orphans_to_cancel = {}
+
+    async def _cancel_tracked_orders_until(self, deadline: float) -> None:
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout_at(deadline):
+                while not await self._cancel_tracked_orders_once():
+                    if self._unanswered_posts:
+                        await asyncio.wait(self._unanswered_posts.values(), timeout=1.0, return_when=asyncio.FIRST_COMPLETED)
+                    else:
+                        await asyncio.sleep(1.0)
+
     async def _cancel_then_end_tasks(self, tasks: Sequence[asyncio.Task[Any]]) -> None:
         loop = asyncio.get_running_loop()
         started = loop.time()
@@ -2701,36 +2760,30 @@ class SBEDemoGateRunner:
             *(self.executor.trigger_order_group(gid) for gid in self._own_group_ids()), return_exceptions=True
         )
         try:
-            with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(MAX_STOP_CANCEL_S):
-                    while not await self._cancel_tracked_orders_once():
-                        if self._unanswered_posts:
-                            await asyncio.wait(self._unanswered_posts.values(), timeout=1.0, return_when=asyncio.FIRST_COMPLETED)
-                        else:
-                            await asyncio.sleep(1.0)
-            if self.live_orders or self._unanswered_posts:
-                self.store.log_event(
-                    "stop_unconfirmed",
-                    {
-                        "resting": len(self.live_orders),
-                        "last_expiry_ts": max((o.expires_ts for o in self.live_orders.values()), default=None),
-                        "unanswered": list(self._unanswered_posts),
-                        "orders": list(self.live_orders),
-                    },
-                )
-                self.store.commit()
+            await self._cancel_tracked_orders_until(started + MAX_STOP_CANCEL_S)
         finally:
             _, late = await asyncio.wait([*tasks, triggers], timeout=max(0.0, started + MAX_STOP_READ_WAIT_S - loop.time()))
             for task in late:
                 task.cancel()
             await asyncio.gather(*late, return_exceptions=True)
+        self._track_orphans()
+        await self._cancel_tracked_orders_until(started + MAX_STOP_CANCEL_S)
+        if self.live_orders or self._unanswered_posts:
+            self.store.log_event(
+                "stop_unconfirmed",
+                {
+                    "resting": len(self.live_orders),
+                    "last_expiry_ts": max((o.expires_ts for o in self.live_orders.values()), default=None),
+                    "unanswered": list(self._unanswered_posts),
+                    "orders": list(self.live_orders),
+                },
+            )
+            self.store.commit()
 
     async def run(self) -> dict[str, Any]:
         stop_event = asyncio.Event()
-        asyncio.get_running_loop().set_default_executor(_DaemonThreadExecutor())
-        await self._init_order_group()
-        with contextlib.suppress(Exception):
-            await self._reconcile_once()
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(_DaemonThreadExecutor())
         ws_env = "prod" if self._allow_prod else "demo"
         main_ws = KalshiSBEStream(
             self.client,
@@ -2748,7 +2801,7 @@ class SBEDemoGateRunner:
         self._main_ws = main_ws
         self._feeds_ws = feeds_ws
 
-        loop = asyncio.get_running_loop()
+        tasks: list[asyncio.Task[None]] = []
         installed_sigs: list[signal.Signals] = []
         winding_down: list[asyncio.Task[None]] = []
 
@@ -2756,6 +2809,7 @@ class SBEDemoGateRunner:
             if not stop_event.is_set():
                 self._stopping = True
                 stop_event.set()
+                self._track_orders_the_last_run_left()
                 winding_down.append(asyncio.create_task(self._cancel_then_end_tasks(tasks)))
                 asyncio.create_task(main_ws.close())
                 asyncio.create_task(feeds_ws.close())
@@ -2767,32 +2821,47 @@ class SBEDemoGateRunner:
             except (NotImplementedError, RuntimeError):
                 pass
 
+        async def _start_up() -> None:
+            if self._open_missing_order_groups is not None:
+                self._shard_order_groups = await self._open_missing_order_groups(
+                    self._shard_order_groups, lambda: self._stopping
+                )
+            if self._shard_order_groups or not self._stopping:
+                await self._init_order_group()
+            with contextlib.suppress(Exception):
+                await self._reconcile_once()
+
         async def _timer() -> None:
             if self.cfg.duration_s is not None:
                 await asyncio.sleep(self.cfg.duration_s)
                 _request_graceful_stop()
 
-        tasks = [
-            asyncio.create_task(self._run_main_stream(main_ws, stop_event)),
-            asyncio.create_task(self._cancel_worker_loop(stop_event)),
-            asyncio.create_task(self._fee_guard_loop(stop_event)),
-            asyncio.create_task(self._lease_renew_loop(stop_event)),
-            asyncio.create_task(self._reconcile_loop(stop_event)),
-            asyncio.create_task(self._heartbeat_loop(stop_event)),
-        ]
-        if self.cfg.enable_crypto:
-            tasks.append(asyncio.create_task(self._run_feeds_stream(feeds_ws, stop_event)))
-        if self.cfg.enable_lip:
-            tasks.append(asyncio.create_task(self._lp_refresh_loop(main_ws, stop_event)))
-        if self.cfg.enable_crypto:
-            tasks.append(asyncio.create_task(self._crypto_loop(main_ws, stop_event)))
-        if self.cfg.enable_weather:
-            tasks.append(asyncio.create_task(self._weather_loop(main_ws, stop_event)))
-        if self.cfg.duration_s is not None:
-            tasks.append(asyncio.create_task(_timer()))
-
         try:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            starting = asyncio.create_task(_start_up())
+            tasks.append(starting)
+            await asyncio.wait([starting])
+            if not starting.cancelled():
+                starting.result()
+            if not stop_event.is_set():
+                tasks[:] = [
+                    asyncio.create_task(self._run_main_stream(main_ws, stop_event)),
+                    asyncio.create_task(self._cancel_worker_loop(stop_event)),
+                    asyncio.create_task(self._fee_guard_loop(stop_event)),
+                    asyncio.create_task(self._lease_renew_loop(stop_event)),
+                    asyncio.create_task(self._reconcile_loop(stop_event)),
+                    asyncio.create_task(self._heartbeat_loop(stop_event)),
+                ]
+                if self.cfg.enable_crypto:
+                    tasks.append(asyncio.create_task(self._run_feeds_stream(feeds_ws, stop_event)))
+                if self.cfg.enable_lip:
+                    tasks.append(asyncio.create_task(self._lp_refresh_loop(main_ws, stop_event)))
+                if self.cfg.enable_crypto:
+                    tasks.append(asyncio.create_task(self._crypto_loop(main_ws, stop_event)))
+                if self.cfg.enable_weather:
+                    tasks.append(asyncio.create_task(self._weather_loop(main_ws, stop_event)))
+                if self.cfg.duration_s is not None:
+                    tasks.append(asyncio.create_task(_timer()))
+                await asyncio.gather(*tasks, return_exceptions=True)
         finally:
             _request_graceful_stop()
             await asyncio.gather(*winding_down, return_exceptions=True)
