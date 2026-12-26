@@ -115,17 +115,9 @@ def test_cheap_bids_need_more_reward_than_bids_on_the_favourite():
 
 
 def test_market_is_left_alone_after_the_exchange_refuses_an_order():
-    import copy
+    from pmbot.ledger.db import now
 
-    from pmbot.execution.brokers import ShadowBroker
-    from pmbot.ledger.db import Ledger, now
-    from pmbot.lp_runner import LiquidityProvider
-    from pmbot.risk import RiskManager
-    from test_core import Tape
-
-    cfg = config.Config(copy.deepcopy(dict(config.load("config/settings.yaml"))))
-    ledger = Ledger(":memory:")
-    provider = LiquidityProvider(cfg, ledger, object(), ShadowBroker(ledger, Tape([])), RiskManager(ledger, cfg, "shadow", 1000.0), "shadow")
+    provider, ledger = sticky_provider()
     args = ({"T-1": program()}, {"T-1": quote()}, {"T-1": (YES, [(0.55, 300), (0.54, 900)])}, 0.0)
 
     ledger.insert("orders", {"client_order_id": "pm-x", "ticker": "T-1", "side": "yes", "price": 0.39, "contracts": 50,
@@ -136,17 +128,7 @@ def test_market_is_left_alone_after_the_exchange_refuses_an_order():
 
 
 def test_cancel_reasons_are_counted_for_the_cycle_log():
-    import copy
-
-    from pmbot.execution.brokers import ShadowBroker
-    from pmbot.ledger.db import Ledger
-    from pmbot.lp_runner import LiquidityProvider
-    from pmbot.risk import RiskManager
-    from test_core import Tape
-
-    cfg = config.Config(copy.deepcopy(dict(config.load("config/settings.yaml"))))
-    ledger = Ledger(":memory:")
-    provider = LiquidityProvider(cfg, ledger, object(), ShadowBroker(ledger, Tape([])), RiskManager(ledger, cfg, "shadow", 1000.0), "shadow")
+    provider, ledger = sticky_provider()
     programs, quotes, no = {"T-1": program()}, {"T-1": quote()}, [(0.55, 300), (0.54, 900)]
     assert provider.place(programs, quotes, {"T-1": (YES, no)}, 0.0) == 2        # yes at 0.39, no at 0.55
     # More size at 0.40 lifts the YES reference one tick above our bid: kept, scoring at the discount.
@@ -161,8 +143,6 @@ def test_cancel_reasons_are_counted_for_the_cycle_log():
     assert (row["side"], row["price"], row["reason"]) == ("yes", 0.39, "reference_moved")
     assert __import__("json").loads(row["detail"])["ref"] == 0.41
 
-
-# --- staying in a program until it pays ---------------------------------------
 
 def sticky_provider(**lp_over):
     import copy
@@ -427,9 +407,7 @@ def test_a_committed_quote_stays_through_the_programs_last_hours():
     assert {r["ticker"] for r in ledger.query("SELECT ticker FROM orders WHERE status='resting'")} == {"T-1"}   # T-2 is new: kept out
 
 
-# --- changing settings while the bot runs ---------------------------------------
-
-def test_a_setting_changed_at_run_time_applies_on_the_next_step_and_can_be_undone():
+def test_a_setting_changed_at_run_time_applies_on_the_next_step_and_can_be_undone(monkeypatch):
     from pmbot import overrides
 
     provider, ledger = sticky_provider()
@@ -438,13 +416,9 @@ def test_a_setting_changed_at_run_time_applies_on_the_next_step_and_can_be_undon
     assert overrides.put(ledger, "shadow", base, "lp.requote_ticks", 5, "test") == base["requote_ticks"]
     assert overrides.effective(base, ledger, "shadow").requote_ticks == 5
     assert provider.c.requote_ticks == base["requote_ticks"]           # not yet: the bot picks it up at its next step
-    provider.data = type("NoPrograms", (), {"get": lambda *a, **k: {"incentive_programs": []}, "paginate": lambda *a, **k: iter(())})()
     provider.programs = lambda: {"T-1": program()}                      # skip the exchange; the step still re-reads settings
-    lp.fetch_books, saved = (lambda data, tickers: {}), lp.fetch_books
-    try:
-        stats = provider.step({"T-1": quote()})
-    finally:
-        lp.fetch_books = saved
+    monkeypatch.setattr(lp, "fetch_books", lambda data, tickers: {})
+    stats = provider.step({"T-1": quote()})
     assert provider.c.requote_ticks == 5 and stats["lp_settings_changed_at_run_time"] == ["requote_ticks"]
     assert [r["kind"] for r in ledger.query("SELECT kind FROM risk_events")] == ["setting_changed"]   # logged with its reason
 

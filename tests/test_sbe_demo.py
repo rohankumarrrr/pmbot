@@ -35,6 +35,22 @@ def _pem() -> bytes:
     )
 
 
+def _demo_runner(
+    db_path,
+    handler=None,
+    *,
+    client_cls=KalshiClient,
+    risk_guard=None,
+    **cfg_over,
+) -> SBEDemoGateRunner:
+    pem = _pem()
+    h = handler or (lambda req: httpx.Response(200, json={"orders": []}))
+    sc = client_cls(DEMO, key_id="demo-k", private_key_pem=pem)
+    ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(h))
+    cfg = DemoGateConfig(db_path=str(db_path), **cfg_over)
+    return SBEDemoGateRunner(cfg, sync_client=sc, executor=ex, risk_guard=risk_guard)
+
+
 def test_demo_gate_refuses_prod_client(tmp_path):
     pem = _pem()
     prod_client = KalshiClient(PROD, key_id="k", private_key_pem=pem)
@@ -195,7 +211,6 @@ def test_crypto_replay_gates_enforce_asset_rvol_pin_and_monotonicity():
 
 
 def test_demo_gate_runner_order_group_fill_delta_cancel_and_safe_shutdown(tmp_path):
-    pem = _pem()
     calls: list[tuple[str, str, dict | None]] = []
     oid_seq = {"n": 0}
 
@@ -223,10 +238,7 @@ def test_demo_gate_runner_order_group_fill_delta_cancel_and_safe_shutdown(tmp_pa
             }
 
     async def scenario() -> dict:
-        sc = MarketStubClient(DEMO, key_id="demo-k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = DemoGateConfig(db_path=str(tmp_path / "demo_gate.sqlite"))
-        runner = SBEDemoGateRunner(cfg, sync_client=sc, executor=ex)
+        runner = _demo_runner(tmp_path / "demo_gate.sqlite", handler, client_cls=MarketStubClient)
         runner._shard_balances = {0: 500.0, 2: 500.0}
         try:
             await runner._init_order_group()
@@ -293,17 +305,17 @@ def test_demo_gate_runner_order_group_fill_delta_cancel_and_safe_shutdown(tmp_pa
             assert "MKT-A" in runner._last_opening_fill_ts
 
             # Once cooldown elapses, _unwind_open_inventory places the safe passive closing offer
-            runner._last_opening_fill_ts["MKT-A"] -= cfg.unwind_cooldown_s + 5.0
+            runner._last_opening_fill_ts["MKT-A"] -= runner.cfg.unwind_cooldown_s + 5.0
             await runner._unwind_open_inventory({"MKT-A": -5.0})
             assert any(o.engine == "cls" and o.closing for o in runner.live_orders.values())
 
             # Shutdown deletes ONLY our order group + cancels our orders (NEVER account-wide cancel_all!)
             await runner.shutdown_own_orders()
             assert len(runner.live_orders) == 0
-            return sbe_demo_status(cfg.db_path)
+            return sbe_demo_status(runner.cfg.db_path)
         finally:
-            await ex.aclose()
-            sc.close()
+            await runner.executor.aclose()
+            runner.client.close()
             runner.store.close()
 
     summary = asyncio.run(scenario())
@@ -387,7 +399,6 @@ def test_ws_idle_timeout_forces_zombie_reconnect():
 
 
 def test_demo_gate_rest_fill_backfill_and_inventory_bankroll_cap(tmp_path):
-    pem = _pem()
     db_path = tmp_path / "backfill.sqlite"
 
     class StubClient(KalshiClient):
@@ -423,10 +434,7 @@ def test_demo_gate_rest_fill_backfill_and_inventory_bankroll_cap(tmp_path):
         return httpx.Response(201, json={"order": {"order_id": "ex-1", "status": "resting"}})
 
     async def run() -> None:
-        sc = StubClient(DEMO, key_id="demo-k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = DemoGateConfig(db_path=str(db_path), bankroll_usd=40.0, min_free_cash_usd=25.0)
-        runner = SBEDemoGateRunner(cfg, sync_client=sc, executor=ex)
+        runner = _demo_runner(db_path, handler, client_cls=StubClient, bankroll_usd=40.0, min_free_cash_usd=25.0)
         runner._shard_balances = {0: 100.0}
         try:
             lo = await runner._place_live_order(engine="lip", ticker="MKT-HOLD", side="no", price=0.80, contracts=50)
@@ -440,30 +448,25 @@ def test_demo_gate_rest_fill_backfill_and_inventory_bankroll_cap(tmp_path):
             # Second reconcile is idempotent (no duplicate fill)
             await runner._reconcile_once()
             assert runner.fills_received == 1
-            # Bankroll cap exhausted ($40 inv_cost == $40 bankroll_usd) -> deployable == 0
-            assert max(0.0, runner.cfg.bankroll_usd - runner._total_open_inventory_cost()) == pytest.approx(0.0)
+            assert runner._total_open_inventory_cost() == pytest.approx(40.0)
         finally:
-            await ex.aclose()
-            sc.close()
+            await runner.executor.aclose()
+            runner.client.close()
             runner.store.close()
 
     asyncio.run(run())
     # Persistence across restart: a fresh runner reloads inventory cost & skips held market
-    sc2 = StubClient(DEMO, key_id="demo-k", private_key_pem=pem)
-    ex2 = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-    runner2 = SBEDemoGateRunner(DemoGateConfig(db_path=str(db_path), bankroll_usd=40.0), sync_client=sc2, executor=ex2)
+    runner2 = _demo_runner(db_path, handler, client_cls=StubClient, bankroll_usd=40.0)
     try:
         assert runner2.net_positions["MKT-HOLD"] == pytest.approx(-50.0)
         assert runner2._total_open_inventory_cost() == pytest.approx(40.0)
     finally:
-        asyncio.run(ex2.aclose())
-        sc2.close()
+        asyncio.run(runner2.executor.aclose())
+        runner2.client.close()
         runner2.store.close()
 
 
 def test_demo_gate_unwind_open_inventory_places_post_only_logit_closing_offers(tmp_path):
-    pem = _pem()
-    db_path = tmp_path / "unwind.sqlite"
     placed_payloads: list[dict] = []
 
     class UnwindClient(KalshiClient):
@@ -486,10 +489,14 @@ def test_demo_gate_unwind_open_inventory_places_post_only_logit_closing_offers(t
         return httpx.Response(200, json={"orders": []})
 
     async def run() -> None:
-        sc = UnwindClient(DEMO, key_id="demo-k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = DemoGateConfig(db_path=str(db_path), contracts_per_side=10, min_contracts=2, max_closing_offers=6)
-        runner = SBEDemoGateRunner(cfg, sync_client=sc, executor=ex)
+        runner = _demo_runner(
+            tmp_path / "unwind.sqlite",
+            handler,
+            client_cls=UnwindClient,
+            contracts_per_side=10,
+            min_contracts=2,
+            max_closing_offers=6,
+        )
         try:
             # Locally holding -20 NO on MKT-OPEN-NO, +15 YES on MKT-SETTLED, and -4 NO on hold-to-settlement Weather
             runner._record_fill_inventory("MKT-OPEN-NO", "no", 0.50, 20.0)
@@ -513,8 +520,8 @@ def test_demo_gate_unwind_open_inventory_places_post_only_logit_closing_offers(t
             await runner._unwind_open_inventory({"MKT-OPEN-NO": -7.0})
             assert len(placed_payloads) == 1
         finally:
-            await ex.aclose()
-            sc.close()
+            await runner.executor.aclose()
+            runner.client.close()
             runner.store.close()
 
     asyncio.run(run())
@@ -602,17 +609,9 @@ def test_pre_entry_quietness_filter_and_weather_execution_selector():
 
 
 def test_demo_rfq_game_exposure_tracker_lifecycle(tmp_path):
-    pem = _pem()
-    db_path = tmp_path / "demo_rfq_cap.sqlite"
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, json={"orders": []})
-
     async def run() -> None:
-        sc = KalshiClient(DEMO, key_id="demo-k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        cfg = DemoGateConfig(
-            db_path=str(db_path),
+        runner = _demo_runner(
+            tmp_path / "demo_rfq_cap.sqlite",
             rfq=rfq_pricer.RfqPricerConfig(
                 bankroll_usd=500.0,
                 max_notional_per_rfq_usd=25.0,
@@ -620,7 +619,6 @@ def test_demo_rfq_game_exposure_tracker_lifecycle(tmp_path):
                 max_bankroll_pct_per_game=0.01,
             ),
         )
-        runner = SBEDemoGateRunner(cfg, sync_client=sc, executor=ex)
         try:
             legs_a = [
                 rfq_pricer.LegQuote("IND-S", "KXNCAAFSPREAD-26DEC18INDBYU", "Sports", "yes", 0.50, 0.52, 500.0),
@@ -694,8 +692,8 @@ def test_demo_rfq_game_exposure_tracker_lifecycle(tmp_path):
             assert runner._sync_rfq_held_settlements({}, now_ts=1050.0) == 1
             assert runner.rfq_game_exposure.exposure_for("26DEC18INDBYU") == 0.0
         finally:
-            await ex.aclose()
-            sc.close()
+            await runner.executor.aclose()
+            runner.client.close()
             runner.store.close()
 
     asyncio.run(run())
@@ -775,16 +773,11 @@ def test_weather_ladder_disagreement_skips_miami_shape_event():
 def test_lease_renew_failed_logs_repr_when_exception_message_is_empty(tmp_path):
     from pmbot.sbe_demo import _LiveOrder
 
-    pem = _pem()
-    db_path = tmp_path / "lease_err.sqlite"
-
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.ReadTimeout("")
 
     async def run() -> None:
-        sc = KalshiClient(DEMO, key_id="demo-k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        runner = SBEDemoGateRunner(DemoGateConfig(db_path=str(db_path)), sync_client=sc, executor=ex)
+        runner = _demo_runner(tmp_path / "lease_err.sqlite", handler)
         try:
             now_ts = 1_800_000_000.0
             runner.live_orders["sbe-lip-timeout"] = _LiveOrder(
@@ -809,47 +802,32 @@ def test_lease_renew_failed_logs_repr_when_exception_message_is_empty(tmp_path):
             payload = json.loads(row["detail"])
             assert "ReadTimeout" in payload["err"]
         finally:
-            await ex.aclose()
-            sc.close()
+            await runner.executor.aclose()
+            runner.client.close()
             runner.store.close()
 
     asyncio.run(run())
 
 
 def test_lp_family_counts_include_held_inventory(tmp_path):
-    pem = _pem()
-    db_path = tmp_path / "fam_held.sqlite"
-    sc = KalshiClient(DEMO, key_id="demo-k", private_key_pem=pem)
-    ex = AsyncKalshiExecutor(
-        DEMO,
-        key_id="demo-k",
-        private_key_pem=pem,
-        transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"orders": []})),
-    )
-    runner = SBEDemoGateRunner(
-        DemoGateConfig(db_path=str(db_path), lp_max_markets_per_family=1),
-        sync_client=sc,
-        executor=ex,
-    )
+    runner = _demo_runner(tmp_path / "fam_held.sqlite", lp_max_markets_per_family=1)
     try:
         runner.net_positions["KXRT-JUM-30"] = -50.0
         runner.net_positions["KXPRECIPNIGHTSWEEKENDS-01DEC26-01JUN27-SEA"] = -22.0
         runner.net_positions["KXDUST-26DEC-A"] = -0.1
         fam_counts = runner._lp_family_counts([])
         assert "KXRT-JUM-30" in fam_counts["KXRT-JUM"]
-        assert len(fam_counts["KXRT-JUM"]) >= runner.cfg.lp_max_markets_per_family
         assert "KXPRECIPNIGHTSWEEKENDS-01DEC26-01JUN27-SEA" in fam_counts["KXPRECIP"]
         assert "KXDUST" not in fam_counts
     finally:
-        asyncio.run(ex.aclose())
-        sc.close()
+        asyncio.run(runner.executor.aclose())
+        runner.client.close()
         runner.store.close()
 
 
 def test_halted_reconcile_still_clears_settled_positions(tmp_path):
     from pmbot.sbe_live import LiveRiskGuard
 
-    pem = _pem()
     db_path = tmp_path / "halted_settle.sqlite"
     guard = LiveRiskGuard(db_path, initial_bankroll_usd=250.0, max_drawdown=0.20)
     guard.halt("drawdown: equity 199.00 < floor 200.00")
@@ -869,19 +847,7 @@ def test_halted_reconcile_still_clears_settled_positions(tmp_path):
             return [{"ticker": "KXRT-JUM-35", "position_fp": "-50.0"}]
 
     async def run() -> None:
-        sc = StubClient(DEMO, key_id="demo-k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(
-            DEMO,
-            key_id="demo-k",
-            private_key_pem=pem,
-            transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"orders": []})),
-        )
-        runner = SBEDemoGateRunner(
-            DemoGateConfig(db_path=str(db_path)),
-            sync_client=sc,
-            executor=ex,
-            risk_guard=guard,
-        )
+        runner = _demo_runner(db_path, client_cls=StubClient, risk_guard=guard)
         try:
             runner._halt_shutdown_done = True
             runner.net_positions["KXHIGHCHI-26DEC19-B42.5"] = -16.0
@@ -895,8 +861,8 @@ def test_halted_reconcile_still_clears_settled_positions(tmp_path):
             assert runner._total_open_inventory_cost() == 9.50
             assert guard.halted_reason is not None
         finally:
-            await ex.aclose()
-            sc.close()
+            await runner.executor.aclose()
+            runner.client.close()
             runner.store.close()
             guard.close()
 
@@ -959,11 +925,10 @@ def test_weather_ladder_disagreement_exempts_dead_brackets_without_sensor_anomal
         )
         == []
     )
+    assert select_weather_execution_candidates([anom_rep]) == []
 
 
 def test_lp_refresh_loop_bails_early_on_transient_503(tmp_path):
-    pem = _pem()
-    db_path = tmp_path / "lp_503.sqlite"
     post_calls: list[str] = []
     stop_event = asyncio.Event()
 
@@ -978,12 +943,12 @@ def test_lp_refresh_loop_bails_early_on_transient_503(tmp_path):
         connected = False
 
     async def run() -> None:
-        sc = KalshiClient(DEMO, key_id="demo-k", private_key_pem=pem)
-        ex = AsyncKalshiExecutor(DEMO, key_id="demo-k", private_key_pem=pem, transport=httpx.MockTransport(handler))
-        runner = SBEDemoGateRunner(
-            DemoGateConfig(db_path=str(db_path), bankroll_usd=200.0, min_free_cash_usd=10.0, lp_refresh_s=0.05),
-            sync_client=sc,
-            executor=ex,
+        runner = _demo_runner(
+            tmp_path / "lp_503.sqlite",
+            handler,
+            bankroll_usd=200.0,
+            min_free_cash_usd=10.0,
+            lp_refresh_s=0.05,
         )
         try:
             runner._refresh_balances_sync = lambda: {0: 500.0}
@@ -999,8 +964,8 @@ def test_lp_refresh_loop_bails_early_on_transient_503(tmp_path):
             ).fetchone()[0]
             assert rej == 1
         finally:
-            await ex.aclose()
-            sc.close()
+            await runner.executor.aclose()
+            runner.client.close()
             runner.store.close()
 
     asyncio.run(run())

@@ -19,6 +19,33 @@ from pmbot.sbe_shadow import (
 )
 
 
+def _engine(tmp_path, client=None, **settings) -> SBEShadowEngine:
+    cfg = ShadowConfig(
+        db_path=str(tmp_path / "shadow.sqlite"),
+        tape_dir=str(tmp_path / "tape"),
+        record_tape=False,
+        **settings,
+    )
+    return SBEShadowEngine(KalshiClient() if client is None else client, cfg)
+
+
+def _trade(ticker, yes_price, count, taker_side, ts) -> sbe.TradeEvent:
+    ts_ms = int(ts * 1000)
+    return sbe.TradeEvent(
+        sid=2,
+        seq=1,
+        sending_ts_ms=ts_ms,
+        request_id=0,
+        market_ticker=ticker,
+        count=count,
+        event_ts_ms=ts_ms,
+        yes_price=yes_price,
+        taker_side=taker_side,
+        is_block_trade=False,
+        trade_id=f"{ts_ms:032x}",
+    )
+
+
 def test_fast_rfq_independence_catches_same_game_and_allows_cross_match():
     same_game = sbe.RfqCreatedEvent(
         sid=1,
@@ -66,12 +93,7 @@ def test_fast_rfq_independence_catches_same_game_and_allows_cross_match():
 
 
 def test_sbe_shadow_counterfactual_shield_save_and_accrual(tmp_path):
-    cfg = ShadowConfig(
-        db_path=str(tmp_path / "shadow.sqlite"),
-        tape_dir=str(tmp_path / "tape"),
-        record_tape=False,
-    )
-    eng = SBEShadowEngine(KalshiClient(), cfg)
+    eng = _engine(tmp_path)
     ticker = "KXTEST-26DEC10-A"
     t0 = 1_796_370_000.0
     prog = Program(ticker, "KXTEST", 100.0, 100.0, 0.5, t0 - 3600, t0 + 86400)
@@ -114,19 +136,7 @@ def test_sbe_shadow_counterfactual_shield_save_and_accrual(tmp_path):
     assert eng.shadow_orders[cid].ghost_eligible
     assert cid not in eng.ghost_orders  # does not spawn ghost until 50ms cancel lands
 
-    sweep_trade = sbe.TradeEvent(
-        sid=2,
-        seq=1,
-        sending_ts_ms=int((t0 + 11.0) * 1000),
-        request_id=0,
-        market_ticker=ticker,
-        count=200.0,
-        event_ts_ms=int((t0 + 11.0) * 1000),
-        yes_price=0.58,
-        taker_side="no",
-        is_block_trade=False,
-        trade_id="1" * 32,
-    )
+    sweep_trade = _trade(ticker, 0.58, 200.0, "no", t0 + 11.0)
     eng.handle_main_event(sweep_trade, now_ts=t0 + 11.0)
     assert eng.lp_fills_count == 0
     assert eng.counterfactual_saves_count == 1
@@ -141,12 +151,7 @@ def test_sbe_shadow_counterfactual_shield_save_and_accrual(tmp_path):
 
 
 def test_sbe_shadow_rfq_evaluation_and_cf5hz_delta_cancel(tmp_path):
-    cfg = ShadowConfig(
-        db_path=str(tmp_path / "shadow.sqlite"),
-        tape_dir=str(tmp_path / "tape"),
-        record_tape=False,
-    )
-    eng = SBEShadowEngine(KalshiClient(), cfg)
+    eng = _engine(tmp_path)
     t0 = time.time()
     eng.leg_cache["LEG-A"] = (
         t0,
@@ -218,19 +223,7 @@ def test_sbe_shadow_rfq_evaluation_and_cf5hz_delta_cancel(tmp_path):
     assert eng.crypto_orders["KXBTCD-TEST"].ghost_eligible
     assert row_id not in eng.crypto_ghosts
 
-    hit_after_cancel = sbe.TradeEvent(
-        sid=2,
-        seq=1,
-        sending_ts_ms=int((t0 + 1.0) * 1000),
-        request_id=0,
-        market_ticker="KXBTCD-TEST",
-        count=15.0,
-        event_ts_ms=int((t0 + 1.0) * 1000),
-        yes_price=0.28,
-        taker_side="yes",
-        is_block_trade=False,
-        trade_id="2" * 32,
-    )
+    hit_after_cancel = _trade("KXBTCD-TEST", 0.28, 15.0, "yes", t0 + 1.0)
     eng.handle_main_event(hit_after_cancel, now_ts=t0 + 1.0)
     assert "KXBTCD-TEST" not in eng.crypto_orders
     assert eng.crypto_fills_count == 0
@@ -242,12 +235,7 @@ def test_sbe_shadow_rfq_evaluation_and_cf5hz_delta_cancel(tmp_path):
 
 
 def test_inflight_cancel_fill_does_not_double_count_as_ghost_and_kxrt_family_split(tmp_path):
-    cfg = ShadowConfig(
-        db_path=str(tmp_path / "shadow.sqlite"),
-        tape_dir=str(tmp_path / "tape"),
-        record_tape=False,
-    )
-    eng = SBEShadowEngine(KalshiClient(), cfg)
+    eng = _engine(tmp_path)
     assert eng.shield.family_of("KXRT-ZER-55") == "KXRT-ZER"
     assert eng.shield.family_of("KXRT-AVE-87") == "KXRT-AVE"
     assert eng.shield.family_of("KXHORMUZWEEKLY-26DEC06-T14") == "KXHORMUZ"
@@ -289,19 +277,7 @@ def test_inflight_cancel_fill_does_not_double_count_as_ghost_and_kxrt_family_spl
     eng.handle_main_event(drain, now_ts=t0 + 5.0)
 
     # Trade arrives 10ms later (< 50ms cancel latency): fills real order ONLY, never counterfactual ghost.
-    fast_trade = sbe.TradeEvent(
-        sid=2,
-        seq=1,
-        sending_ts_ms=int((t0 + 5.01) * 1000),
-        request_id=0,
-        market_ticker=ticker,
-        count=100.0,
-        event_ts_ms=int((t0 + 5.01) * 1000),
-        yes_price=0.58,
-        taker_side="no",
-        is_block_trade=False,
-        trade_id="3" * 32,
-    )
+    fast_trade = _trade(ticker, 0.58, 100.0, "no", t0 + 5.01)
     eng.handle_main_event(fast_trade, now_ts=t0 + 5.01)
     assert eng.lp_fills_count == 1
     assert eng.counterfactual_saves_count == 0
@@ -310,12 +286,7 @@ def test_inflight_cancel_fill_does_not_double_count_as_ghost_and_kxrt_family_spl
 
 
 def test_crypto_queue_ahead_blocks_partial_at_price_fills_and_fills_after_drain(tmp_path):
-    cfg = ShadowConfig(
-        db_path=str(tmp_path / "shadow.sqlite"),
-        tape_dir=str(tmp_path / "tape"),
-        record_tape=False,
-    )
-    eng = SBEShadowEngine(KalshiClient(), cfg)
+    eng = _engine(tmp_path)
     t0 = 1_796_370_000.0
     row_id = eng.store.insert_crypto_signal(
         t0, "KXBTCD-QTEST", "KXBTCD-EV", "BRTI", 50000.0, 50500.0, 3600.0, 0.8, 1.5, 0.15, 0.25, 0.27, -0.11, "no", 50.0
@@ -326,21 +297,13 @@ def test_crypto_queue_ahead_blocks_partial_at_price_fills_and_fills_after_drain(
         row_id, "KXBTCD-QTEST", "KXBTCD-EV", "BRTI", "no", 0.73, 50000.0, 50.0, t0, adverse_sign=1, queue_ahead=50.0
     )
     # Trade AT our price (yes=0.27 -> no=0.73) for 40 contracts: drains queue from 50 -> 10, 0 fill.
-    t1 = sbe.TradeEvent(
-        sid=2, seq=1, sending_ts_ms=int((t0 + 1.0) * 1000), request_id=0,
-        market_ticker="KXBTCD-QTEST", count=40.0, event_ts_ms=int((t0 + 1.0) * 1000),
-        yes_price=0.27, taker_side="yes", is_block_trade=False, trade_id="a" * 32,
-    )
+    t1 = _trade("KXBTCD-QTEST", 0.27, 40.0, "yes", t0 + 1.0)
     eng.handle_main_event(t1, now_ts=t0 + 1.0)
     assert eng.crypto_fills_count == 0
     assert eng.crypto_orders["KXBTCD-QTEST"].queue_ahead == 10.0
 
     # Next trade AT our price for 15 contracts: clears last 10 queue, fills 5 of our 10 contracts.
-    t2 = sbe.TradeEvent(
-        sid=2, seq=2, sending_ts_ms=int((t0 + 2.0) * 1000), request_id=0,
-        market_ticker="KXBTCD-QTEST", count=15.0, event_ts_ms=int((t0 + 2.0) * 1000),
-        yes_price=0.27, taker_side="yes", is_block_trade=False, trade_id="b" * 32,
-    )
+    t2 = _trade("KXBTCD-QTEST", 0.27, 15.0, "yes", t0 + 2.0)
     eng.handle_main_event(t2, now_ts=t0 + 2.0)
     assert eng.crypto_fills_count == 1
     assert eng.crypto_orders["KXBTCD-QTEST"].remaining == 5.0
@@ -385,12 +348,7 @@ def test_ws_consumers_retry_initial_connect_and_resubscribe_active_orders(tmp_pa
         async def close(self):
             self.closed = True
 
-    cfg = ShadowConfig(
-        db_path=str(tmp_path / "shadow.sqlite"),
-        tape_dir=str(tmp_path / "tape"),
-        record_tape=False,
-    )
-    eng = SBEShadowEngine(KalshiClient(), cfg)
+    eng = _engine(tmp_path)
     t0 = 1_796_370_000.0
     prog = Program("KXTEST-LP", "KXTEST", 100.0, 100.0, 0.5, t0 - 3600, t0 + 86400)
     eng.programs["KXTEST-LP"] = prog
@@ -542,12 +500,7 @@ def test_fetch_leg_quotes_real_depth_without_floor_or_default_rejects_thin_legs(
             },
         ]
     )
-    cfg = ShadowConfig(
-        db_path=str(tmp_path / "shadow.sqlite"),
-        tape_dir=str(tmp_path / "tape"),
-        record_tape=False,
-    )
-    eng = SBEShadowEngine(fake, cfg)  # type: ignore[arg-type]
+    eng = _engine(tmp_path, fake)
     rows = {lq.market_ticker: lq for lq in eng._fetch_leg_quotes(["LEG-MISSING", "LEG-THIN", "LEG-DEEP"])}
     assert rows["LEG-MISSING"].depth == 0.0
     assert rows["LEG-THIN"].depth == 4.0
@@ -587,12 +540,7 @@ def test_fetch_leg_quotes_real_depth_without_floor_or_default_rejects_thin_legs(
 def test_shadow_depth_drop_window_10min_and_legs_json_telemetry(tmp_path):
     import json
 
-    cfg = ShadowConfig(
-        db_path=str(tmp_path / "shadow.sqlite"),
-        tape_dir=str(tmp_path / "tape"),
-        record_tape=False,
-    )
-    eng = SBEShadowEngine(KalshiClient(), cfg)
+    eng = _engine(tmp_path)
     t0 = 1_796_400_000.0
 
     def snap(ticker: str, ev: str, cat: str, depth: float, ts: float, yb: float = 0.52, ya: float = 0.54) -> None:
@@ -720,12 +668,7 @@ def test_shadow_sports_leg_15s_freshness_and_series_category_fallback(tmp_path):
             {"ticker": "KXHIGHNY", "category": "Climate and Weather"},
         ],
     )
-    cfg = ShadowConfig(
-        db_path=str(tmp_path / "shadow.sqlite"),
-        tape_dir=str(tmp_path / "tape"),
-        record_tape=False,
-    )
-    eng = SBEShadowEngine(fake, cfg)  # type: ignore[arg-type]
+    eng = _engine(tmp_path, fake)
     rows = {
         lq.market_ticker: lq
         for lq in eng._fetch_leg_quotes(["KXNFLGAME-26DEC17SFLAC-SF", "KXFED-26DEC-T425", "KXHIGHNY-26DEC17-B45"])
@@ -806,14 +749,7 @@ def test_shadow_leg_fetcher_coalesces_batches_and_records_repeat_emptied_combo(t
             },
         ]
     )
-    cfg = ShadowConfig(
-        db_path=str(tmp_path / "shadow.sqlite"),
-        tape_dir=str(tmp_path / "tape"),
-        record_tape=False,
-        leg_fetch_coalesce_s=0.02,
-        leg_fetch_min_interval_s=0.0,
-    )
-    eng = SBEShadowEngine(fake, cfg)  # type: ignore[arg-type]
+    eng = _engine(tmp_path, fake, leg_fetch_coalesce_s=0.02, leg_fetch_min_interval_s=0.0)
 
     async def run_coalesce():
         stop = asyncio.Event()
@@ -911,14 +847,7 @@ def test_shadow_rfq_outcome_worker_records_traded_and_ambiguous(tmp_path):
             ],
         ]
     )
-    cfg = ShadowConfig(
-        db_path=str(tmp_path / "shadow.sqlite"),
-        tape_dir=str(tmp_path / "tape"),
-        record_tape=False,
-        rfq_outcome_delay_s=5.0,
-        rfq_outcome_min_interval_s=0.0,
-    )
-    eng = SBEShadowEngine(fake, cfg)
+    eng = _engine(tmp_path, fake, rfq_outcome_delay_s=5.0, rfq_outcome_min_interval_s=0.0)
     eng._record_leg_snapshot(rfq_pricer.LegQuote("LEG-A", "EVA-26DEC16AAA", "Sports", "yes", 0.54, 0.56, 200.0, "EVA"), t0)
     eng._record_leg_snapshot(rfq_pricer.LegQuote("LEG-B", "EVB-26DEC16BBB", "Politics", "yes", 0.59, 0.61, 200.0, "EVB"), t0)
 
@@ -1038,10 +967,9 @@ def test_shadow_rfq_game_exposure_cap_and_settlement_release(tmp_path):
         ],
         market_status={},
     )
-    cfg = ShadowConfig(
-        db_path=str(tmp_path / "shadow.sqlite"),
-        tape_dir=str(tmp_path / "tape"),
-        record_tape=False,
+    eng = _engine(
+        tmp_path,
+        fake,
         rfq_outcome_delay_s=5.0,
         rfq_outcome_min_interval_s=0.0,
         rfq=rfq_pricer.RfqPricerConfig(
@@ -1052,7 +980,6 @@ def test_shadow_rfq_game_exposure_cap_and_settlement_release(tmp_path):
             require_distinct_series=True,
         ),
     )
-    eng = SBEShadowEngine(fake, cfg)
     eng._record_leg_snapshot(rfq_pricer.LegQuote("IND-SPREAD", "KXNCAAFSPREAD-26DEC18INDBYU", "Sports", "yes", 0.50, 0.52, 500.0, "KXNCAAFSPREAD"), t0)
     eng._record_leg_snapshot(rfq_pricer.LegQuote("IND-TOTAL", "KXNCAAFTOTAL-26DEC18INDBYU", "Sports", "yes", 0.50, 0.52, 500.0, "KXNCAAFTOTAL"), t0)
     eng._record_leg_snapshot(rfq_pricer.LegQuote("ALA-SPREAD", "KXNCAAFSPREAD-26DEC18CINALA", "Sports", "yes", 0.50, 0.52, 500.0, "KXNCAAFSPREAD"), t0)
@@ -1199,7 +1126,7 @@ def test_shadow_store_migrates_and_records_weather_ladder_gap(tmp_path):
 
 def _ask_for(tmp_path, contracts, target_cost):
     t0 = 1_797_600_000.0
-    eng = SBEShadowEngine(KalshiClient(), ShadowConfig(db_path=str(tmp_path / "shadow.sqlite"), record_tape=False))
+    eng = _engine(tmp_path)
     eng._record_leg_snapshot(rfq_pricer.LegQuote("LEG-A", "EVA-26DEC18INDBYU", "Sports", "yes", 0.68, 0.70, 500.0, "EVA"), t0)
     eng._record_leg_snapshot(rfq_pricer.LegQuote("LEG-B", "EVB-26DEC18", "Politics", "yes", 0.78, 0.80, 500.0, "EVB"), t0)
     legs = [sbe.RfqLeg("yes", None, "EVA-26DEC18INDBYU", "LEG-A"), sbe.RfqLeg("yes", None, "EVB-26DEC18", "LEG-B")]
@@ -1229,17 +1156,6 @@ def test_rfq_for_a_large_dollar_amount_is_refused_by_the_size_cap(tmp_path):
 def test_rfq_with_a_contract_count_or_no_size_is_sized_as_before(tmp_path, contracts, target_cost, sized):
     row, _ = _ask_for(tmp_path, contracts, target_cost)
     assert (row["should_quote"], row["contracts"]) == (1, sized)
-
-
-def _engine(tmp_path, **settings):
-    return SBEShadowEngine(KalshiClient(), ShadowConfig(db_path=str(tmp_path / "shadow.sqlite"), record_tape=False, **settings))
-
-
-def _trade(ticker, yes_price, count, taker_side, ts):
-    return sbe.TradeEvent(
-        sid=2, seq=1, sending_ts_ms=int(ts * 1000), request_id=0, market_ticker=ticker, count=count,
-        event_ts_ms=int(ts * 1000), yes_price=yes_price, taker_side=taker_side, is_block_trade=False, trade_id="d" * 32,
-    )
 
 
 def _book(ticker, yes, no, ts):
