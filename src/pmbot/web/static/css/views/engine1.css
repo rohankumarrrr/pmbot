@@ -241,10 +241,6 @@
   color: var(--secondary);
 }
 
-#view-engine1 .badge[data-explain] {
-  cursor: help;
-}
-
 .e1-cards-host {
   display: none;
 }

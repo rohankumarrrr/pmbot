@@ -109,10 +109,6 @@
   font-variant-numeric: tabular-nums;
 }
 
-.cmd-hero-check > .dot {
-  flex: none;
-}
-
 .cmd-orders {
   display: flex;
   flex-direction: column;
@@ -233,14 +229,6 @@
   background: var(--raised);
   border: 1px solid var(--border);
   border-radius: var(--r-panel);
-}
-
-.cmd-tile-val {
-  margin-top: 8px;
-  font: 600 30px/36px var(--font-ui);
-  color: var(--white);
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
 }
 
 .cmd-tile-sub {
@@ -669,11 +657,6 @@
 
   .cmd-hero-note {
     padding-top: 20px;
-  }
-
-  .cmd-tile-val {
-    font-size: 26px;
-    line-height: 32px;
   }
 
   .cmd-quiet-head {

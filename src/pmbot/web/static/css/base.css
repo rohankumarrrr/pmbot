@@ -19,7 +19,6 @@
   --faint: #5E586B;
 
   --violet: #8A6CFF;
-  --primary: #7458E8;
   --lilac: #B9A6FF;
   --good: #7FE3C4;
   --error: #FF7A9A;
@@ -33,10 +32,8 @@
 
   --sky: #7FBDE4;
   --teal: #56AFB3;
-  --cornflower: #6A8BCF;
   --orchid: #B777BB;
   --rosewood: #D799B1;
-  --sage: #94B68C;
   --indigo: #706CBB;
 
   --rim-cyan: #45CFFF;
@@ -62,7 +59,6 @@
 
   --ease: cubic-bezier(0.23, 1, 0.32, 1);
 
-  --r-code: 4px;
   --r-tick: 6px;
   --r-control: 8px;
   --r-track: 10px;
@@ -167,8 +163,7 @@ button {
   color: var(--body);
 }
 
-.num,
-.figure {
+.num {
   font-variant-numeric: tabular-nums;
 }
 
@@ -581,8 +576,7 @@ button {
   color: var(--lilac);
 }
 
-.view-intro p,
-.view-intro-text {
+.view-intro p {
   font: 400 15px/24px var(--font-ui);
   color: var(--body);
 }
@@ -625,12 +619,6 @@ button {
 .split-2 {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--gap);
-}
-
-.grid-3 {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--gap);
 }
 
@@ -739,8 +727,7 @@ button {
   min-width: 0;
 }
 
-.panel-head h2,
-.panel-title {
+.panel-head h2 {
   font: 600 16px/24px var(--font-ui);
   color: var(--white);
   letter-spacing: -0.01em;
@@ -824,27 +811,21 @@ button {
   white-space: nowrap;
 }
 
-.badge-estimate,
-.badge-est {
+.badge-estimate {
   color: var(--lilac);
 }
 
-.badge-sim,
-.badge-demo {
+.badge-sim {
   background: var(--info-surface);
   color: var(--info);
 }
 
-.badge-good,
-.badge-ver,
-.badge-pass,
-.badge-live {
+.badge-good {
   background: var(--good-surface);
   color: var(--good);
 }
 
-.badge-bad,
-.badge-halt {
+.badge-bad {
   background: var(--error-surface);
   color: var(--error-text);
 }
@@ -1101,18 +1082,12 @@ td.num {
   background: var(--rim-on-plan);
 }
 
-.bar-fill.past,
-.meter-fill.past,
-.bar-fill.payable {
+.meter-fill.past {
   background: var(--rim-past);
 }
 
 .bar-fill.solid {
   background: var(--fill, var(--secondary));
-}
-
-.bar-fill.red {
-  background: var(--error);
 }
 
 .hbar-list {
@@ -1140,16 +1115,6 @@ td.num {
   text-align: right;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
-}
-
-.funnel-head {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  margin-bottom: 6px;
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--secondary);
 }
 
 .shield-box {
@@ -1200,23 +1165,9 @@ td.num {
   background: var(--warning);
 }
 
-.eng-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 8px;
-}
-
 .eng-title {
   font: 500 var(--t-body) var(--font-ui);
   color: var(--white);
-}
-
-.eng-metric {
-  font: 600 24px/32px var(--font-ui);
-  color: var(--white);
-  letter-spacing: -0.02em;
-  font-variant-numeric: tabular-nums;
 }
 
 .eng-detail {
@@ -1383,7 +1334,6 @@ td.num {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .grid-3,
   .kpi-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
@@ -1394,10 +1344,6 @@ td.num {
 }
 
 @media (max-width: 860px) {
-  .grid-3 {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .topbar {
     flex-direction: column;
     align-items: stretch;
@@ -1430,14 +1376,6 @@ td.num {
     --t-sub: 13px/18px;
   }
 
-  .main {
-    padding-top: 16px;
-  }
-
-  .grid-3 {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
@@ -1458,8 +1396,6 @@ td.num {
   }
 
   .kpi-hero .kpi-val {
-    font-size: 30px;
-    line-height: 36px;
     letter-spacing: -0.02em;
   }
 
@@ -1484,15 +1420,12 @@ td.num {
     padding-bottom: 4px;
   }
 
-  .view-intro p,
-  .view-intro-text {
-    font-size: 15px;
+  .view-intro p {
     line-height: 23px;
   }
 
   .section-title {
     font-size: 22px;
-    line-height: 28px;
   }
 
   .panel-head {
@@ -1504,11 +1437,6 @@ td.num {
     line-height: 20px;
   }
 
-  .badge {
-    font-size: 12px;
-    line-height: 16px;
-  }
-
   .chart-legend {
     gap: 6px 16px;
   }
@@ -1518,19 +1446,9 @@ td.num {
     row-gap: 0;
   }
 
-  th {
-    font-size: 12px;
-    line-height: 16px;
-  }
-
   .callout,
   .callout-info {
     padding: 12px 14px;
-  }
-
-  .log-console {
-    font-size: 12px;
-    line-height: 18px;
   }
 
   .explain-tip {
@@ -1601,10 +1519,6 @@ td.num {
   .brand-status .fpill-text {
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-
-  .tabs {
-    margin-bottom: -1px;
   }
 
   .phone-status {

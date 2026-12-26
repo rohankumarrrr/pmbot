@@ -103,9 +103,7 @@
           const day = since ? ` since ${MONTHS[since.getMonth()]} ${since.getDate()}` : "";
           return `Trading real money${day}, starting with ${fmtUsd(live.initial_bankroll)}. The stake can ${growth}.`;
         }
-        const amount = /\$(\d[\d,]*)/.exec(g.stage || "");
-        if (!amount) return g.stage || "";
-        return `$${amount[1]} to start, then ${growth}`;
+        return g.stage || "";
       },
       progress: (g) => {
         const live = g.live;
