@@ -9,7 +9,6 @@ that side. On Kalshi's single book, buying NO at q is an ask on YES at 1 - q.
 
 from __future__ import annotations
 
-import time
 from typing import Protocol
 
 from ..catalog import ts as parse_ts

@@ -1,7 +1,8 @@
-"""SBE Demo Execution Gate (Milestone 3).
+"""SBE Execution Core (Demo & Production).
 
-Runs real async order execution on Kalshi's DEMO exchange (fake money) driven by
-the binary SBE WebSocket feed (`external-api-ws` + `external-feeds`), validating:
+Runs real async order execution on Kalshi's DEMO exchange (or PROD when
+`allow_prod=True`, via `SBELiveRunner`) driven by the binary SBE WebSocket feed
+(`external-api-ws` + `external-feeds`), validating:
   - Real place/cancel/amend round-trip latency (ms) with single-RTT batch cancels.
   - Server-side 15-second rolling `order_group_id` protection + fail-closed
     `/series/fee_changes` maker-fee guard at startup and every 6h. Weather and
@@ -14,14 +15,14 @@ the binary SBE WebSocket feed (`external-api-ws` + `external-feeds`), validating
       * Engine 3 (Crypto 5 Hz VRP): BTC-first, zero-lookahead near-expiry pin-risk
         gate (`tau <= 1800s & |z| <= 2.0`), `rv >= 0.80` vol-regime gate, and 1D
         PAVA cross-strike monotonicity check.
-      * Engine 2 (RFQ): Barzykin-Gueant leg-count winner's-curse shading.
 
 Safety isolation:
-  - Strictly bound to Kalshi DEMO (`DEMO` base URL, `env="demo"`).
-  - All orders use the `sbe-` client_order_id prefix so legacy `pmbot-demo`
-    (`pm-` prefix) never observes orphans or consistency drift.
+  - Defaults to Kalshi DEMO (`DEMO` base URL) and refuses non-DEMO endpoints
+    unless `allow_prod=True` is passed explicitly.
+  - Orders use `cfg.client_prefix` (`sbe-` on demo, `sbel-` on live) so legacy
+    `pmbot-demo` (`pm-` prefix) never observes orphans or consistency drift.
   - Never calls account-wide `cancel_all()`; shutdown cancels only our own
-    `order_group_id` / tracked `sbe-` orders.
+    `order_group_id` / tracked `cfg.client_prefix` orders.
 """
 
 from __future__ import annotations
@@ -167,7 +168,6 @@ class DemoGateConfig:
     min_contracts: int = 2
     min_bid_price: float = 0.15
     max_bid_price: float = 0.88
-    prefer_no_side: bool = True
     lp_no_only: bool = False
     yes_yield_multiplier: float = 2.0
     logit_gamma: float = 0.006
@@ -562,7 +562,6 @@ def pick_engine1_side_with_optimism_tax(
     *,
     min_bid_price: float = 0.15,
     max_bid_price: float = 0.88,
-    prefer_no_side: bool = True,
     yes_yield_multiplier: float = 2.0,
 ) -> tuple[str, float] | None:
     """Apply Bartlett-O'Hara optimism-tax NO-preference to choose passive side & price.
@@ -579,18 +578,11 @@ def pick_engine1_side_with_optimism_tax(
     no_ok = min_bid_price - EPS <= no_bid <= max_bid_price + EPS
     if not yes_ok and not no_ok:
         return None
-    if prefer_no_side:
-        # Strongly prefer passive NO unless NO fails floor or market is a high-probability favorite
-        # where YES yield dominates by `yes_yield_multiplier`.
-        if no_ok and (not yes_ok or mid < 0.55 or (yes_bid * yes_yield_multiplier) < no_bid):
-            return ("no", no_bid)
-        if yes_ok and mid >= 0.55:
-            return ("yes", round(yes_bid, 4))
-        return ("no", no_bid) if no_ok else None
-    # Symmetric fallback: pick higher-probability side (favorite bias)
-    if no_ok and (not yes_ok or no_bid >= yes_bid):
+    if no_ok and (not yes_ok or mid < 0.55 or (yes_bid * yes_yield_multiplier) < no_bid):
         return ("no", no_bid)
-    return ("yes", round(yes_bid, 4))
+    if yes_ok and mid >= 0.55:
+        return ("yes", round(yes_bid, 4))
+    return ("no", no_bid) if no_ok else None
 
 
 def compute_logit_closing_offer(
@@ -795,7 +787,6 @@ def select_weather_execution_candidates(
     max_bid: float = 0.98,
     max_market_disagreement: float = 0.25,
     max_ladder_disagreement: float | None = None,
-    max_ticks_behind_best_bid: int = 0,
 ) -> list[tuple[weather_anchor.WeatherSignal, str, float, float]]:
     ranked: list[tuple[int, float, weather_anchor.WeatherSignal, str, float]] = []
     for rep in reports:
@@ -841,7 +832,7 @@ def select_weather_execution_candidates(
                 fav_best_bid = sig.market_bid
             else:
                 fav_best_bid = round(1.0 - sig.market_ask, 4) if 0.0 < sig.market_ask < 1.0 else 0.0
-            if fav_best_bid > price + max_ticks_behind_best_bid * 0.01 + 1e-9:
+            if fav_best_bid > price + 1e-9:
                 continue
             priority = 2 if sig.hard_bound_state in ("dead", "locked") else 1
             ranked.append((priority, sig.favorite_ev_per_contract, sig, side, price))
@@ -940,7 +931,7 @@ class _DaemonThreadExecutor(ThreadPoolExecutor):
 
 
 class SBEDemoGateRunner:
-    """Async SBE Demo execution engine for Engines 1 + 3 + 2."""
+    """Async SBE execution engine for Engines 1 + 3 + 4 (demo by default, or prod with allow_prod=True)."""
 
     def __init__(
         self,
@@ -948,7 +939,6 @@ class SBEDemoGateRunner:
         *,
         sync_client: KalshiClient | None = None,
         executor: AsyncKalshiExecutor | None = None,
-        store: DemoGateStore | None = None,
         allow_prod: bool = False,
         risk_guard: Any | None = None,
         shard_order_groups: dict[int, str] | None = None,
@@ -971,14 +961,10 @@ class SBEDemoGateRunner:
         if not self._allow_prod and ("demo" not in self.client.base_url or "demo" not in self.executor.base_url):
             raise ValueError("SBEDemoGateRunner refuses to run on non-DEMO endpoints")
 
-        self.store = store or DemoGateStore(cfg.db_path)
+        self.store = DemoGateStore(cfg.db_path)
         self.books = BookManager()
         self._prod_lp_cfg = self._build_prod_lp_cfg()
-        self.shield = ToxicFlowShield(
-            cfg.shield,
-            self._prod_lp_cfg if self._allow_prod else None,
-            in_book=True,
-        )
+        self.shield = ToxicFlowShield(cfg.shield)
         self.cf_buffers: dict[str, crypto_pricer.TickBuffer] = {
             idx: crypto_pricer.TickBuffer(idx)  # type: ignore[arg-type]
             for idx in ("BRTI", "ETHUSD_RTI", "SOLUSD_RTI")
@@ -1096,9 +1082,6 @@ class SBEDemoGateRunner:
         elif "game_exposure_cap" in decision.rejection_reasons:
             self.rfq_game_capped += 1
         return decision
-
-    def release_rfq_game(self, game_key: str) -> int:
-        return self.rfq_game_exposure.release_game(game_key)
 
     def release_settled_rfq_markets(self, settled_tickers: set[str]) -> int:
         return self.rfq_game_exposure.release_settled_markets(settled_tickers)
@@ -1949,7 +1932,6 @@ class SBEDemoGateRunner:
                     ya,
                     min_bid_price=self.cfg.min_bid_price,
                     max_bid_price=self.cfg.max_bid_price,
-                    prefer_no_side=self.cfg.prefer_no_side,
                     yes_yield_multiplier=self.cfg.yes_yield_multiplier,
                 )
                 if picked is None:
@@ -1970,32 +1952,24 @@ class SBEDemoGateRunner:
     def _build_prod_lp_cfg(self) -> Any:
         return Config(
             {
-                "enabled": True,
-                "capital_fraction": 1.0,
                 "contracts_per_side": self.cfg.contracts_per_side,
                 "min_contracts": self.cfg.min_contracts,
                 "max_at_risk_per_quote": self.cfg.max_quote_usd,
-                "max_quotes": self.cfg.max_lp_quotes,
                 "min_yield_day": self.cfg.lp_min_yield_day,
                 "fill_prob_day": 0.18,
                 "fill_return": [[0.15, -0.45], [0.50, -0.35], [0.85, -0.25], [1.01, 0.02]],
                 "min_expected_payout": self.cfg.lp_min_expected_payout,
-                "enter_after_cycles": 1,
-                "offer_out_positions": True,
                 "skip_held_markets": self.cfg.skip_held_markets,
                 "keep_committed_while_accrued": True,
                 "stay_until_payout": True,
                 "exclude_categories": list(self.cfg.lp_exclude_categories),
                 "exclude_families": list(self.cfg.lp_exclude_families),
                 "min_bid_price": self.cfg.min_bid_price,
-                "max_markets_per_family": self.cfg.lp_max_markets_per_family,
-                "family_prefix_len": self.cfg.shield.family_prefix_len,
                 "exchange_indexes": [0],
                 "min_hours_to_close": self.cfg.lp_min_hours_to_close,
                 "min_hours_left_in_program": self.cfg.lp_min_hours_left_in_program,
                 "max_day_move": self.cfg.max_day_move,
                 "max_volume_24h": self.cfg.max_volume_24h,
-                "requote_ticks": 1,
             }
         )
 
@@ -2033,7 +2007,6 @@ class SBEDemoGateRunner:
                     title=m.get("title") or "",
                     yes_sub_title=m.get("yes_sub_title") or "",
                     mutually_exclusive=False,
-                    n_event_markets=1,
                     yes_bid=dollars(m.get("yes_bid_dollars")),
                     yes_ask=dollars(m.get("yes_ask_dollars")),
                     yes_bid_size=count(m.get("yes_bid_size_fp")),
@@ -2092,8 +2065,6 @@ class SBEDemoGateRunner:
         lp_cfg = self._prod_lp_cfg
         out: list[tuple[str, str, float, float, float, float]] = []
         for sq in ranked:
-            if sq.closing:
-                continue
             last_tr = self._last_trade_ts.get(sq.ticker)
             if last_tr is not None and (now_ts - last_tr) < self.cfg.min_entry_quiet_s:
                 continue
@@ -2101,11 +2072,10 @@ class SBEDemoGateRunner:
             if sq.side == "yes":
                 if self.cfg.lp_no_only:
                     continue
-                if self.cfg.prefer_no_side:
-                    if sq.price < self.cfg.lp_yes_min_price:
-                        continue
-                    if net_y < self.cfg.lp_min_yield_day * self.cfg.yes_yield_multiplier:
-                        continue
+                if sq.price < self.cfg.lp_yes_min_price:
+                    continue
+                if net_y < self.cfg.lp_min_yield_day * self.cfg.yes_yield_multiplier:
+                    continue
             if sq.price < self.cfg.min_bid_price or sq.price > self.cfg.max_bid_price:
                 continue
             max_c = int(self.cfg.max_quote_usd / max(sq.price, 0.01))
@@ -2336,7 +2306,7 @@ class SBEDemoGateRunner:
         return cancelled
 
     async def _weather_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
-        """Engine 4 late-day ASOS weather maker execution on Kalshi Demo (shard 0)."""
+        """Engine 4 late-day ASOS weather maker execution (shard 0)."""
         await self._first_fee_check(stop_event)
         while not stop_event.is_set():
             try:
@@ -3274,9 +3244,8 @@ class SBEDemoGateRunner:
                 await self._reconcile_once()
 
         async def _timer() -> None:
-            if self.cfg.duration_s is not None:
-                await asyncio.sleep(self.cfg.duration_s)
-                _request_graceful_stop()
+            await asyncio.sleep(self.cfg.duration_s)
+            _request_graceful_stop()
 
         try:
             starting = asyncio.create_task(_start_up())

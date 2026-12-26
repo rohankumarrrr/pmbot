@@ -24,7 +24,6 @@ from pmbot.engines.rfq_pricer import (
     RfqRequest,
     check_independence,
     check_leg_book_emptied,
-    combo_win_probability,
     compute_fair_value_bounds,
     extract_crypto_hour_key,
     extract_game_key,
@@ -86,10 +85,7 @@ def test_poisson_binomial_matches_brute_force_enumeration() -> None:
         for allowed_misses in range(len(probs)):
             required = len(probs) - allowed_misses
             expected = _brute_force_at_least(probs, required)
-            actual = combo_win_probability(probs, allowed_misses)
-            assert math.isclose(actual, expected, abs_tol=1e-12)
             assert math.isclose(poisson_binomial_at_least(probs, required), expected, abs_tol=1e-12)
-        assert math.isclose(combo_win_probability(probs, 0), math.prod(probs), abs_tol=1e-12)
 
 
 def test_rfq_independence_filter_catches_correlation_and_missing_misses() -> None:

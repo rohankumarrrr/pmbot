@@ -51,7 +51,6 @@ class ControlMessage:
     id: int | None
     sid: int | None
     msg: dict[str, Any]
-    raw: dict[str, Any]
 
 
 @dataclass(slots=True)
@@ -87,7 +86,6 @@ def _parse_control(raw_text: str) -> ControlMessage:
         id=data.get("id"),
         sid=int(sid) if sid is not None else None,
         msg=msg,
-        raw=data,
     )
 
 
@@ -135,7 +133,6 @@ class KalshiSBEStream:
         self._resubscribed_sids: set[int] = set()
         self._client_unsubscribed_sids: set[int] = set()
         self._last_gap_resync: dict[int, float] = {}
-        self._reconnect_attempts = 0
 
     @property
     def connected(self) -> bool:
@@ -183,7 +180,6 @@ class KalshiSBEStream:
                 f"expected subprotocol {SUBPROTOCOL!r}, server negotiated {ws.subprotocol!r}"
             )
         self._ws = ws
-        self._reconnect_attempts = 0
 
     async def close(self) -> None:
         self._closed = True
@@ -413,7 +409,6 @@ class KalshiSBEStream:
         while not self._closed:
             delay = self._backoff_delay(attempt)
             attempt += 1
-            self._reconnect_attempts = attempt
             await asyncio.sleep(delay)
             if self._closed:
                 return
@@ -439,7 +434,6 @@ class KalshiSBEStream:
                     except Exception:
                         pass
                 continue
-            self._reconnect_attempts = 0
             return
 
     def __aiter__(self) -> AsyncIterator[StreamEvent]:

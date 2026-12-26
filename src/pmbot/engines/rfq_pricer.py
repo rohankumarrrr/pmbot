@@ -63,10 +63,6 @@ class LegQuote:
     def leg_spread(self) -> float:
         return self.leg_ask - self.leg_bid
 
-    @property
-    def is_two_sided(self) -> bool:
-        return 0.0 < self.yes_bid < self.yes_ask < 1.0
-
 
 @dataclass(frozen=True, slots=True)
 class RfqRequest:
@@ -276,25 +272,6 @@ class GameExposureTracker:
             return False
         self._remove_entry(rfq_id)
         return True
-
-    def release_game(self, game_key: str) -> int:
-        released = 0
-        for rfq_id, entry in list(self.entries.items()):
-            if game_key not in entry.games:
-                continue
-            self._add_amount((game_key,), -entry.max_loss_usd)
-            remaining_games = tuple(g for g in entry.games if g != game_key)
-            remaining_legs = tuple(pair for pair in entry.game_leg_tickers if pair[0] != game_key)
-            if not remaining_games:
-                self.entries.pop(rfq_id, None)
-            else:
-                self.entries[rfq_id] = replace(
-                    entry,
-                    games=remaining_games,
-                    game_leg_tickers=remaining_legs,
-                )
-            released += 1
-        return released
 
     def release_settled_markets(self, settled_tickers: set[str]) -> int:
         if not settled_tickers:
@@ -764,13 +741,6 @@ def poisson_binomial_at_least(probabilities: Sequence[float], min_wins: int) -> 
         return math.prod(min(max(float(p), 0.0), 1.0) for p in probabilities)
     pmf = poisson_binomial_pmf(probabilities)
     return min(1.0, max(0.0, sum(pmf[min_wins:])))
-
-
-def combo_win_probability(probabilities: Sequence[float], allowed_leg_misses: int) -> float:
-    n = len(probabilities)
-    if allowed_leg_misses < 0 or allowed_leg_misses >= n:
-        raise ValueError(f"allowed_leg_misses={allowed_leg_misses} invalid for n={n}")
-    return poisson_binomial_at_least(probabilities, n - allowed_leg_misses)
 
 
 def compute_fair_value_bounds(

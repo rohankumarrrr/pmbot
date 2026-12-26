@@ -15,8 +15,10 @@ Hard Safety Invariants (cannot be bypassed at runtime):
      then creates new order groups before its first order; one that was started
      halted stays read-only until it is restarted. The command says which it is.
   3. Daily-Loss Halt (`daily_loss_limit = 0.08` of UTC start-of-day equity):
-     Cancels all opening orders and halts opening quotes until explicitly resumed
-     or next UTC day (if peak-drawdown was not breached).
+     Persisted in SQLite (`sbe_live_state`); deletes owned order groups,
+     cancels remaining `sbel-` orders, and refuses to quote until explicitly
+     cleared by `pmbot sbe-live-resume` (it does not auto-clear on the next
+     UTC day).
   4. Consecutive Reconciliation-Drift Halt (`max_consecutive_drift = 2`):
      Two consecutive REST-vs-WS parity mismatches trip a durable halt and wipe
      all owned order groups.
@@ -46,7 +48,6 @@ from typing import Any, Literal
 
 from .kalshi.async_exec import AsyncKalshiExecutor, DEMO, PROD
 from .kalshi.client import KalshiClient, dollars
-from .kalshi.ws import KalshiSBEStream
 from .sbe_demo import (
     DemoGateConfig,
     SBEDemoGateRunner,
@@ -110,7 +111,6 @@ class LiveSBEConfig:
     contracts_per_side: int = 50
     min_contracts: int = 2
     # Engine 1 strictly NO-only opening LIP quotes + quietness (closing offers still use YES when unwinding NO)
-    prefer_no_side: bool = True
     lp_no_only: bool = True
     lp_max_markets_per_family: int = 1
     lp_exclude_families: tuple[str, ...] = (
@@ -212,10 +212,6 @@ class LiveRiskGuard:
 
         if self._get_state("peak_equity_usd") is None:
             self._set_state("peak_equity_usd", self.initial_bankroll_usd)
-        if self._get_state("consecutive_drift") is None:
-            self._set_state("consecutive_drift", 0)
-        if self._get_state("consecutive_equity_breaches") is None:
-            self._set_state("consecutive_equity_breaches", 0)
         self.con.commit()
 
     def close(self) -> None:
@@ -440,7 +436,6 @@ class SBELiveRunner:
             raise ValueError("env='prod' cannot use a DEMO client or executor")
 
         self.shard_order_groups: dict[int, str] = {}
-        self._halted_triggered_wipe = False
 
     async def init_shard_order_groups(
         self, open_groups: dict[int, str] | None = None, stopping: Callable[[], bool] = lambda: False
@@ -472,40 +467,6 @@ class SBELiveRunner:
                     raise
         return self.shard_order_groups
 
-    async def emergency_wipe_own_groups(self, reason: str) -> None:
-        """Delete all owned shard order groups (never calls account-wide cancel_all)."""
-        self.risk.halt(reason)
-        for ex_idx, gid in list(self.shard_order_groups.items()):
-            with contextlib.suppress(Exception):
-                await self.executor.delete_order_group(gid, ignore_not_found=True)
-            self.shard_order_groups.pop(ex_idx, None)
-        self._halted_triggered_wipe = True
-
-    def check_fee_guard_series(self) -> tuple[str, ...]:
-        return tuple(self.cfg.watched_zero_fee_series)
-
-    async def check_risk_and_halt_if_needed(
-        self,
-        *,
-        shard0_cash_usd: float,
-        shard2_cash_usd: float,
-        positions_marked_usd: float,
-        reconcile_drift: int = 0,
-        now_ts: float | None = None,
-    ) -> str | None:
-        """Evaluate Gate 2 drawdown, daily-loss, and consecutive-drift circuit breakers."""
-        reason = self.risk.evaluate_equity(
-            shard0_cash_usd=shard0_cash_usd,
-            shard2_cash_usd=shard2_cash_usd,
-            positions_marked_usd=positions_marked_usd,
-            now_ts=now_ts,
-        )
-        if not reason:
-            reason = self.risk.record_reconcile_drift(reconcile_drift, ts=now_ts)
-        if reason and not self._halted_triggered_wipe:
-            await self.emergency_wipe_own_groups(reason)
-        return reason
-
     def engines_enabled(self) -> dict[str, bool]:
         return {
             "weather": self.cfg.enable_weather,
@@ -516,7 +477,7 @@ class SBELiveRunner:
 
     async def run_preflight(self) -> dict[str, Any]:
         """Run a non-trading preflight check: risk state, fee guard, balances, shard groups."""
-        violations = await self.executor.check_maker_fee_guard(self.check_fee_guard_series())
+        violations = await self.executor.check_maker_fee_guard(self.cfg.watched_zero_fee_series)
         bal = await asyncio.to_thread(self.client.balance)
         shards: dict[int, float] = {}
         for row in bal.get("balance_breakdown") or []:
@@ -560,7 +521,6 @@ class SBELiveRunner:
             max_closing_offers=self.cfg.max_closing_offers,
             contracts_per_side=self.cfg.contracts_per_side,
             min_contracts=self.cfg.min_contracts,
-            prefer_no_side=self.cfg.prefer_no_side,
             lp_no_only=self.cfg.lp_no_only,
             lp_max_markets_per_family=self.cfg.lp_max_markets_per_family,
             lp_exclude_families=self.cfg.lp_exclude_families,
@@ -625,9 +585,8 @@ class SBELiveRunner:
                 pass
 
         async def _timer() -> None:
-            if self.cfg.duration_s is not None:
-                await asyncio.sleep(self.cfg.duration_s)
-                stop_event.set()
+            await asyncio.sleep(self.cfg.duration_s)
+            stop_event.set()
 
         timer_task = asyncio.create_task(_timer()) if self.cfg.duration_s is not None else None
 

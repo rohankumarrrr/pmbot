@@ -949,7 +949,6 @@ class SBEShadowEngine:
                     title=m.get("title") or "",
                     yes_sub_title=m.get("yes_sub_title") or "",
                     mutually_exclusive=False,
-                    n_event_markets=1,
                     yes_bid=dollars(m.get("yes_bid_dollars")),
                     yes_ask=dollars(m.get("yes_ask_dollars")),
                     yes_bid_size=count(m.get("yes_bid_size_fp")),

@@ -20,7 +20,6 @@ import pytest
 from pmbot.ledger.db import Ledger
 from pmbot.sbe_shadow import SCHEMA_SQL as SBE_SCHEMA
 from pmbot.web.collectors import (
-    POST_ADVERSE_ONLY_TS,
     POST_QUEUE_AHEAD_TS,
     MarketMetaCache,
     collect_bot_ledger,
