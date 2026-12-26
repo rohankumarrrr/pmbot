@@ -4,7 +4,8 @@ Runs real async order execution on Kalshi's DEMO exchange (fake money) driven by
 the binary SBE WebSocket feed (`external-api-ws` + `external-feeds`), validating:
   - Real place/cancel/amend round-trip latency (ms) with single-RTT batch cancels.
   - Server-side 15-second rolling `order_group_id` protection + fail-closed
-    `/series/fee_changes` maker-fee guard at startup and every 6h.
+    `/series/fee_changes` maker-fee guard at startup and every 6h. Weather and
+    crypto wait for a check that passed; one that errors is repeated a minute later.
   - Private SBE `fill` / `user_orders` / `order_group_updates` real-time tracking
     audited against periodic REST parity checks (`0`-drift gate).
   - Replay-validated alpha upgrades baked in from Day 1:
@@ -67,6 +68,7 @@ EPS = 1e-9
 MAX_STOP_CANCEL_S = 30.0
 MAX_STOP_READ_WAIT_S = 5.0
 MAY_STILL_BOOK_S = 15.0
+FEE_GUARD_RETRY_S = 60.0
 CRYPTO_SERIES = ("KXBTCD",)
 MAX_CONTRACT_COST_USD = 1.0
 
@@ -321,6 +323,14 @@ class DemoGateStore:
                WHERE client_order_id = ?""",
             [status, cancel_reason, cancel_rtt_ms, now_ts, client_order_id],
         )
+
+    def is_fully_filled(self, client_order_id: str) -> bool:
+        row = self.con.execute(
+            "SELECT o.contracts, (SELECT SUM(f.contracts) FROM sbe_demo_fills f WHERE f.client_order_id = o.client_order_id) "
+            "FROM sbe_demo_orders o WHERE o.client_order_id = ?",
+            [client_order_id],
+        ).fetchone()
+        return row is not None and (row[1] or 0.0) >= row[0] - EPS
 
     def update_order_expiry(self, client_order_id: str, expires_ts: float) -> None:
         self.con.execute(
@@ -706,9 +716,7 @@ def is_market_quiet_for_entry(
             return False
     yb = dollars(market.get("yes_bid_dollars"))
     ya = dollars(market.get("yes_ask_dollars"))
-    prev_px = dollars(market.get("previous_price_dollars"))
-    if prev_px <= 0.0:
-        prev_px = dollars(market.get("previous_yes_bid_dollars"))
+    prev_px = catalog.day_ago_price(market)
     if 0.0 < yb < ya < 1.0 and 0.0 < prev_px < 1.0:
         mid = 0.5 * (yb + ya)
         if abs(mid - prev_px) > max_day_move + 1e-9:
@@ -937,7 +945,8 @@ class SBEDemoGateRunner:
         self._halt_shutdown_done: bool = False
         self._cancel_queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
         self._cancel_failures: dict[str, int] = {}
-        self._fee_guard_ok: bool = True
+        self._fee_guard_ok = False
+        self._fee_guard_tried = asyncio.Event()
         self._fee_violations: list[FeeGuardViolation] = []
         self._shard_balances: dict[int, float] = {}
         self._shard_balances_from = -math.inf
@@ -1105,7 +1114,7 @@ class SBEDemoGateRunner:
         self.store.commit()
         return True
 
-    async def _run_fee_guard(self) -> None:
+    async def _run_fee_guard(self) -> bool:
         try:
             # Query production Kalshi series metadata so fee changes on live series are caught early
             async with AsyncKalshiExecutor() as prod_reader:
@@ -1121,9 +1130,23 @@ class SBEDemoGateRunner:
                 },
             )
             self.store.commit()
+            return True
         except Exception as exc:
             self.store.log_event("fee_guard_error", repr(exc))
             self.store.commit()
+            return False
+        finally:
+            self._fee_guard_tried.set()
+
+    async def _first_fee_check(self, stop_event: asyncio.Event) -> None:
+        if self._fee_guard_ok:
+            return
+        waits = [asyncio.ensure_future(e.wait()) for e in (self._fee_guard_tried, stop_event)]
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for w in waits:
+                w.cancel()
 
     def _refresh_balances_sync(self) -> dict[int, float]:
         bal = self.client.balance()
@@ -1695,6 +1718,7 @@ class SBEDemoGateRunner:
         return known
 
     async def _crypto_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
+        await self._first_fee_check(stop_event)
         while not stop_event.is_set():
             try:
                 if not self._fee_guard_ok:
@@ -1727,8 +1751,10 @@ class SBEDemoGateRunner:
                             max_monotone_viol=self.cfg.crypto_max_monotone_viol,
                         )
                         for opp, side, price, dc_usd in approved:
-                            if len(active_cry) >= self.cfg.crypto_max_quotes or opp.ticker in held:
+                            if len(active_cry) >= self.cfg.crypto_max_quotes:
                                 break
+                            if opp.ticker in held:
+                                continue
                             ex_positions = self._positions_for_crypto()
                             if ex_positions is None:
                                 stop_this_pass = True
@@ -1815,6 +1841,7 @@ class SBEDemoGateRunner:
 
     async def _weather_loop(self, main_ws: KalshiSBEStream, stop_event: asyncio.Event) -> None:
         """Engine 4 late-day ASOS weather maker execution on Kalshi Demo (shard 0)."""
+        await self._first_fee_check(stop_event)
         while not stop_event.is_set():
             try:
                 if not self._fee_guard_ok:
@@ -2158,7 +2185,8 @@ class SBEDemoGateRunner:
                 source="rest_reconcile",
             )
             lo = self.live_orders.get(coid)
-            if lo is None or self._fully_filled_by(lo, qty, now_ts):
+            filled = self.store.is_fully_filled(coid) if lo is None else self._fully_filled_by(lo, qty, now_ts)
+            if filled:
                 fully_filled_cids_this_pass.add(coid)
                 self.store.mark_order_closed(coid, status="filled", cancel_reason="rest_fill_sync", closed_ts=fts)
         if rest_synced_here > 0:
@@ -2277,9 +2305,9 @@ class SBEDemoGateRunner:
 
     async def _fee_guard_loop(self, stop_event: asyncio.Event) -> None:
         while not stop_event.is_set():
-            await self._run_fee_guard()
+            checked = await self._run_fee_guard()
             with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.fee_guard_s)
+                await asyncio.wait_for(stop_event.wait(), timeout=self.cfg.fee_guard_s if checked else FEE_GUARD_RETRY_S)
 
     def handle_main_event(self, item: sbe.SBEEvent | ControlMessage) -> None:
         now_ts = time.time()
