@@ -636,3 +636,41 @@ Every logged item must state **(a) Source**, **(b) Verified Finding**, **(c) Con
   - **`open` brackets (`n=682`):** **`ladder_gap <= 0.12` went `195/202` (`96.5%` WR, `+$15.44` on `$179.56` = `+8.60%` ROI) — positive on all 8/8 straight days** (`Dec 20: 29/29 +12.71%`, `Dec 21: 15/17 +1.08%`, `Dec 22: 28/30 +4.21%`, `Dec 23: 26/27 +8.79%`, `Dec 24: 18/18 +11.32%`, `Dec 25: 33/33 +12.70%`, `Dec 26: 17/18 +5.59%`, **`Dec 27: 29/30 +8.74%`**) — versus **`ladder_gap > 0.12` `436/480` (`90.8%` WR, `−$2.22` on `$438.22` = `−0.51%` ROI; `Dec 27: 54/60 −1.14%`)**, filtering **`44/51` (`86.3%`) of all `open` losses**.
   - **`dead` brackets (`n=262`):** **`262/262` (`100.0%` WR, `+$5.24` on `$256.76` = `+2.04%` ROI)** across all 8/8 days (`Dec 27: 29/29 = 100.0%`; `71/71 <= 0.12`, **`191/191 > 0.12`**).
   - **Combined `2348955` policy (`open <= 0.12` + `dead` ALL, `n=464`):** **`457/464` (`98.5%` WR, `+$20.68` on `$436.32` = `+4.74%` ROI)**.
+
+
+---
+
+## 2026-12-29 (Day 22 — T-3 Day Q1-2027 LIP Rollover Still `0/3,000` Past Jan 1 & Post-Auction Empty `/dlp_programs`, 3 New Dec 31 Margin Corporate-Action Changelog Entries, Spain DGOJ €5M Kalshi Fine, Fill-Model Realism & Placebo Controls (`arXiv:2612.43433`), L2-from-L3 Online Queue Estimation (`arXiv:2612.36065`), 1,926-Market Weather Calibration, & 9-Day Dec 20–28 `ladder_gap` Score)
+
+### 1. Kalshi API Changelog & T-3 Day Q1-2027 LIP / DLP Audit (Directly Verified)
+- **T-3 Day Q1-2027 LIP Rollover Probe (`GET /incentive_programs?status=active`, 3 pages / `3,000` programs fetched, `more=True`):** Still **`0/3,000` sampled active LIP pools extend past `2027-01-01`** (`2,613` end `2027-01-01`, `287` end `2026-12-30`, `100` end `2026-12-31`; yesterday's `400` `2026-12-29` pools rolled off with zero post-Jan-1 pools published yet).
+- **Post-Auction `GET /dlp_programs` Check:** Following the `2026-12-29T04:59:00Z` close of all `7` Q1-2027 Perpetuals DLP bidding periods, `GET /dlp_programs` now returns `{"bidding_periods": [], "incentivized_series": []}` (Q1-2027 awards/series not yet published). `GET /series/fee_changes` remains `[]`.
+- **Three New `December 31, 2026` Margin Changelog Entries (directly verified at `docs.kalshi.com/changelog.md`, `verified_no_breakage`):**
+  - Removed an unused enum value from `MarginCorporateAction.status`.
+  - `GET /margin/corporate_actions` lookback expanded from 7 to **30 days** (scheduled notices returned regardless of age).
+  - `GET /margin/corporate_actions` adds `halts_trading`, `halt_time`, `reopen_time`, and `cash.adjust_mark_price` on `cash` and `split` terms.
+  - All three are scoped to Margin/Single-Stock Perpetuals and do not affect Predictions spot markets, SBE feeds, or current bots.
+  - **Action (`monitoring`):** Continue daily `GET /incentive_programs?status=active` and `GET /dlp_programs` probes through `2027-01-02` to capture Q1-2027 LIP renewals and any caps/pool-size revisions before any live LIP restart decision.
+
+### 2. Prediction-Market Ecosystem & Regulatory Landscape
+- **International Enforcement — Spain DGOJ Sanction Against Kalshi:** Spain's gambling regulator (*Dirección General de Ordenación del Juego*) finalized a **€5 million fine**, a **four-year local disqualification**, and IP-blocking orders against Kalshi under Spanish Law 13/2011, illustrating widening divergence between U.S. CFTC federal derivatives preemption and European national gambling-law classification.
+- **Practitioner Microstructure Consensus (`validated`):** Late-December builder write-ups on Kalshi/Polymarket weather bots emphasize that naive GRIB2-to-book directional scripts have largely eroded under sharper latency competition, pointing to three structural survival constraints: station-specific bias/Kalman postprocessing, asymmetric volatility/adverse-selection skewing rather than static spread capture, and fast event-driven cancels on intermediate METAR updates (matching our ASOS-bound Engine 4 + SBE shield architecture).
+
+### 3. Academic & Quant Microstructure Literature (Directly Verified via `export.arxiv.org`)
+- ***"How Much Does the Fill Model Matter? Fill Realism, Volume Matching and Placebo Tests in Market-Making Simulations on Binance Perpetuals"*** (Anand Sisodiya, `arXiv:2612.43433v1`, Dec 27, 2026): Demonstrates on Tardis 5-level order-book data that a depth-imbalance quote-skewing market-making rule appears profitable (`+341 USDT`) under a naive fill model but **flips to `−191 USDT` loss** once quotes are tick-aware and queue position is modeled; moreover, volume-matched placebo controls show most apparent gain over a vanilla quoter simply reflects quoting less often.
+  - **Hypothesis / Action (`validated`):** Directly explains why naive passive backtests overstate LIP/maker profitability and validates requiring both live SBE fill realism and volume-matched controls before modifying Engine 1/3 quoting rules.
+- ***"Online Queue-Position Estimation from Level-2 Order Books Using Level-3 Supervision"*** (Nick Firoozye, Philip Treleaven, `arXiv:2612.36065v1`, Dec 22, 2026): Frames online queue-ahead estimation from aggregated L2 depth-by-price feeds as sequential imitation learning (`DAgger`) supervised by L3 ground-truth queue positions under an `O(1)` sub-microsecond per-event budget, outperforming fixed queue-fraction and ignore-cancel heuristics.
+  - **Hypothesis / Action (`queued`):** Because Kalshi's SBE book stream provides aggregated L2 depth-by-price while `GET /portfolio/orders/{order_id}/queue_position` exposes ground-truth queue-ahead for our own resting orders, logging paired L2 deltas vs. observed queue positions on Demo could improve our `queue_drained` shield accuracy without adding latency.
+- ***"Learning to Trade Efficiently with Financial World Models"*** (Humzah Merchant, Bradford Levy, Randall Balestriero, `arXiv:2612.41421v1`, Dec 24, 2026): Derives compute allocation between predictive world-modeling and direct policy learning in low-SNR financial markets.
+- ***"Diffusion-based Generative Modeling for Accelerating Atmospheric Data Assimilation"*** (Melissa Adrian et al., `arXiv:2612.38227v1`, Dec 23, 2026): Uses diffusion models to generate large 6-hourly ensemble forecasts to accelerate ensemble data assimilation.
+
+### 4. Day 22 Weather Calibration (1,926 Markets, 0 Incomplete) & 9-Day Dec 20–28 `ladder_gap` Score
+- **Multi-System Calibration (`scripts/calibrate_weather_ensembles.py --max-date 2026-12-28`, `1,926` settled markets, `0` incomplete events):** Uncalibrated global gridded NWP/AI ensembles continue to trail Kalshi's Brier across all three horizons:
+  - `day_ahead`: `grand_ensemble` `0.15361` vs Kalshi **`0.07890`** (`+0.07471`, `n=1,643`; `grand_consensus` `0.14552` vs `0.07639`, `n=494`)
+  - `morning`: `grand_ensemble` `0.14866` vs Kalshi **`0.07677`** (`+0.07190`, `n=1,707`; `grand_consensus` `0.13472` vs `0.07983`, `n=551`)
+  - `midday`: `grand_ensemble` `0.15288` vs Kalshi **`0.06797`** (`+0.08490`, `n=1,813`; `grand_consensus` `0.14051` vs `0.06771`, `n=597`)
+  - `ncep_aigefs025` maintains `−3.73°F` to `−4.02°F` cold bias (`cov80 = 0.30–0.32`); `ssRat = 0.24–0.59` across all systems.
+- **9-Day Dec 20–28 `ladder_gap` Empirical Score (`899/911` unique settled across 17 cities; `6` San Diego Dec 24 + `6` Dec 28 markets still unsettled; `1,054` settled `(ticker, hard_state)` first-entry pairs with `ladder_gap IS NOT NULL`):**
+  - **`open` brackets (`n=764`):** **`ladder_gap <= 0.12` went `216/225` (`96.0%` WR, `+$16.04` on `$199.96` = `+8.02%` ROI) — positive on all 9/9 straight days** (`Dec 20: 29/29 +12.71%`, `Dec 21: 15/17 +1.08%`, `Dec 22: 28/30 +4.21%`, `Dec 23: 26/27 +8.79%`, `Dec 24: 18/18 +11.32%`, `Dec 25: 33/33 +12.70%`, `Dec 26: 17/18 +5.59%`, `Dec 27: 29/30 +8.74%`, **`Dec 28: 21/23 +2.94%`**) — versus **`ladder_gap > 0.12` `491/539` (`91.1%` WR, `−$0.89` on `$491.89` = `−0.18%` ROI; `Dec 28: 55/59 +2.48%`)**, filtering **`48/57` (`84.2%`) of all `open` losses**.
+  - **`dead` brackets (`n=288`):** **`288/288` (`100.0%` WR, `+$5.76` on `$282.24` = `+2.04%` ROI)** across all 9/9 days (`Dec 28: 26/26 = 100.0%`; `79/79 <= 0.12`, **`209/209 > 0.12`**).
+  - **Combined `2348955` policy (`open <= 0.12` + `dead` ALL, `n=513`):** **`504/513` (`98.2%` WR, `+$21.80` on `$482.20` = `+4.52%` ROI)**.
